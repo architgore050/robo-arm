@@ -1,0 +1,101 @@
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from roboarm import intent
+from roboarm.perception import perceive
+from roboarm.sim import TableSim
+from roboarm.types import Action
+
+
+class SimulationTests(unittest.TestCase):
+    def setUp(self):
+        self.sim = TableSim()
+
+    def tearDown(self):
+        self.sim.close()
+
+    def test_virtual_camera_returns_rgb_metric_depth_and_segmentation(self):
+        frame = self.sim.capture()
+        self.assertEqual(frame.rgb.shape, (240, 320, 3))
+        self.assertEqual(frame.depth_m.shape, (240, 320))
+        self.assertEqual(frame.segmentation_ids.shape, (240, 320))
+        self.assertTrue(np.isfinite(frame.depth_m).all())
+        self.assertGreater(float(frame.depth_m.max()), float(frame.depth_m.min()))
+        ids = set(np.unique(frame.segmentation_ids).tolist())
+        self.assertTrue({obj.body_id for obj in self.sim.objects}.issubset(ids))
+        self.assertEqual(frame.camera.near_m, .05)
+
+    def test_perception_uses_depth_and_segmentation_to_localize_scene_objects(self):
+        observation = perceive(self.sim.capture())
+        blue = next(obj for obj in observation.objects if obj.color == "blue")
+        red = next(obj for obj in observation.objects if obj.color == "red")
+        self.assertAlmostEqual(blue.x_cm, 35, delta=1.5)
+        self.assertAlmostEqual(blue.y_cm, 16, delta=1.5)
+        self.assertAlmostEqual(blue.height_cm, 5, delta=1.0)
+        self.assertEqual(blue.segmentation_id, self.sim.objects[0].body_id)
+        self.assertAlmostEqual(red.height_cm, 8, delta=1.0)
+
+    def test_action_bounds_and_real_joint_motion(self):
+        before = self.sim.p.getJointState(self.sim.robot, 0, physicsClientId=self.sim.client)[0]
+        self.assertFalse(self.sim.execute(Action("move", 61, 20, 5)).accepted)
+        self.assertFalse(self.sim.execute(Action("move", 20, 20, 31)).accepted)
+        self.assertEqual(before, self.sim.p.getJointState(self.sim.robot, 0, physicsClientId=self.sim.client)[0])
+        result = self.sim.execute(Action("move", 35, 16, 15))
+        after = self.sim.p.getJointState(self.sim.robot, 0, physicsClientId=self.sim.client)[0]
+        self.assertTrue(result.accepted)
+        self.assertNotAlmostEqual(before, after, delta=.01)
+
+    def test_physics_grasp_transfer_release_is_visible_in_camera(self):
+        observation = perceive(self.sim.capture())
+        blue = next(obj for obj in observation.objects if obj.color == "blue")
+        for action in (
+            Action("move", blue.x_cm, blue.y_cm, blue.height_cm + 10),
+            Action("move", blue.x_cm, blue.y_cm, blue.height_cm),
+            Action("gripper", state="closed"),
+            Action("move", 42, 42, 15),
+            Action("move", 42, 42, 5),
+            Action("gripper", state="open"),
+            Action("move", 5, 55, 25),
+        ):
+            self.assertTrue(self.sim.execute(action).accepted)
+        self.assertIsNone(self.sim.held)
+        moved = next(obj for obj in perceive(self.sim.capture()).objects if obj.color == "blue")
+        self.assertAlmostEqual(moved.x_cm, 42, delta=3)
+        self.assertAlmostEqual(moved.y_cm, 42, delta=3)
+
+
+class ModelTurnTests(unittest.TestCase):
+    def test_next_action_request_includes_camera_image_sensor_metadata_and_defaults(self):
+        sim = TableSim()
+        try:
+            observation = perceive(sim.capture())
+            class Response:
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+                def read(self): return json.dumps({"choices": [{"message": {"content": '{"kind":"move","x_cm":40,"y_cm":40,"z_cm":15}'}}]}).encode()
+            with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}), \
+                 patch.object(intent, "_SESSION_ID", "ses_test_sim_turn"), \
+                 patch("roboarm.intent.urllib.request.urlopen", return_value=Response()) as call:
+                action = intent.choose_action("move blue to 40,40", observation)
+            self.assertEqual((action.x_cm, action.y_cm, action.z_cm), (40, 40, 15))
+            request = call.call_args.args[0]
+            self.assertEqual(request.get_header("X-opencode-session"), "ses_test_sim_turn")
+            payload = json.loads(request.data)
+            self.assertEqual(payload["model"], "muse-ember-1.1")
+            self.assertNotIn("temperature", payload)
+            self.assertNotIn("reasoning_effort", payload)
+            user = payload["messages"][1]["content"]
+            summary = json.loads(user[0]["text"])
+            self.assertEqual(summary["camera"]["depth_units"], "metres camera-space Z")
+            self.assertTrue(summary["objects_from_rgbd_segmentation"])
+            self.assertTrue(user[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+        finally:
+            sim.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

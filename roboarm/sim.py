@@ -1,0 +1,147 @@
+"""PyBullet DIRECT scene: Franka Panda, rigid-body tabletop, and virtual RGB-D camera."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+
+from .camera import BulletCamera
+from .types import Action, ActionResult
+
+
+COLORS = {
+    "blue": ((0.08, 0.22, 0.9, 1), (30, 80, 235)),
+    "red": ((0.9, 0.08, 0.05, 1), (235, 45, 40)),
+    "green": ((0.05, 0.8, 0.12, 1), (30, 200, 70)),
+    "yellow": ((0.95, 0.78, 0.05, 1), (240, 210, 25)),
+}
+
+
+@dataclass
+class SimObject:
+    object_id: str
+    color: str
+    body_id: int
+    x_cm: float
+    y_cm: float
+    height_cm: float
+
+
+class TableSim:
+    """A real 3D rigid-body simulation with sensor output from the simulated camera."""
+
+    width_cm = 60.0
+    height_cm = 60.0
+    table_z = 0.625
+
+    def __init__(self, objects=None, *, gui: bool = False):
+        try:
+            import pybullet as p
+            import pybullet_data
+        except ImportError as exc:
+            raise RuntimeError("Install requirements.txt to run the PyBullet simulation") from exc
+        self.p = p
+        self.client = p.connect(p.GUI if gui else p.DIRECT)
+        p.setAdditionalSearchPath(pybullet_data.getDataPath(), physicsClientId=self.client)
+        p.setGravity(0, 0, -9.81, physicsClientId=self.client)
+        p.setTimeStep(1 / 240, physicsClientId=self.client)
+        p.setPhysicsEngineParameter(fixedTimeStep=1 / 240, numSolverIterations=100, physicsClientId=self.client)
+        p.loadURDF("plane.urdf", physicsClientId=self.client)
+        table_collision = p.createCollisionShape(p.GEOM_BOX, halfExtents=(0.30, 0.30, 0.025), physicsClientId=self.client)
+        table_visual = p.createVisualShape(p.GEOM_BOX, halfExtents=(0.30, 0.30, 0.025), rgbaColor=(0.72, 0.70, 0.64, 1), physicsClientId=self.client)
+        self.table = p.createMultiBody(baseMass=0, baseCollisionShapeIndex=table_collision, baseVisualShapeIndex=table_visual,
+            basePosition=(0.45, 0, self.table_z - 0.025), physicsClientId=self.client)
+        # Mount at the near table edge so the arm does not pass through the
+        # table collision volume while approaching the tabletop.
+        self.robot = p.loadURDF("franka_panda/panda.urdf", basePosition=(0, -0.4, self.table_z), useFixedBase=True, flags=p.URDF_USE_INERTIA_FROM_FILE, physicsClientId=self.client)
+        self.ee_link = 11
+        self.arm_joints = [0, 1, 2, 3, 4, 5, 6]
+        self.gripper_joints = [9, 10]
+        self.objects: list[SimObject] = []
+        defaults = objects or [("blue-cube", "blue", 35, 16, 5), ("red-cube", "red", 42, 42, 8)]
+        self.body_colors: dict[int, str] = {}
+        for name, color, x_cm, y_cm, height_cm in defaults:
+            bid = self._make_box(color, x_cm, y_cm, height_cm)
+            self.objects.append(SimObject(name, color, bid, float(x_cm), float(y_cm), float(height_cm)))
+            self.body_colors[bid] = color
+        self.held: SimObject | None = None
+        self._grasp_constraint: int | None = None
+        self._reset_arm()
+        self.camera = BulletCamera(self.client, eye=(0.45, 0, 1.45), target=(0.45, 0, self.table_z), width=320, height=240)
+
+    def _make_box(self, color, x_cm, y_cm, height_cm):
+        p = self.p
+        rgba, _ = COLORS[color]
+        side = 0.05
+        visual = p.createVisualShape(p.GEOM_BOX, halfExtents=(side / 2, side / 2, height_cm / 200), rgbaColor=rgba, physicsClientId=self.client)
+        collision = p.createCollisionShape(p.GEOM_BOX, halfExtents=(side / 2, side / 2, height_cm / 200), physicsClientId=self.client)
+        pos = (0.15 + x_cm / 100, -0.3 + y_cm / 100, self.table_z + height_cm / 200)
+        return p.createMultiBody(baseMass=0.08, baseCollisionShapeIndex=collision, baseVisualShapeIndex=visual, basePosition=pos, physicsClientId=self.client)
+
+    def _reset_arm(self):
+        p = self.p
+        initial = [0, -0.5, 0, -2.3, 0, 1.8, 0.8]
+        for j, q in zip(self.arm_joints, initial):
+            p.resetJointState(self.robot, j, q, physicsClientId=self.client)
+            p.setJointMotorControl2(self.robot, j, p.POSITION_CONTROL, targetPosition=q, force=120, physicsClientId=self.client)
+        for j in self.gripper_joints:
+            p.resetJointState(self.robot, j, 0.04, physicsClientId=self.client)
+        for _ in range(60):
+            p.stepSimulation(physicsClientId=self.client)
+
+    def capture(self) -> CameraFrame:
+        """Render synchronized RGB, metric camera-Z depth, and body/link segmentation."""
+        return self.camera.capture()
+
+    def execute(self, action: Action) -> ActionResult:
+        p = self.p
+        if action.kind == "move":
+            if None in (action.x_cm, action.y_cm, action.z_cm):
+                return ActionResult(False, "move requires x, y, z in workspace cm")
+            x, y, z = action.x_cm, action.y_cm, action.z_cm
+            if not (0 <= x <= self.width_cm and 0 <= y <= self.height_cm and 0 <= z <= 30):
+                return ActionResult(False, "target is outside the 60 x 60 x 30 cm workspace")
+            # Workspace origin is the front-left table corner; the robot receives metres.
+            # The API's z is object-bottom clearance; Panda grasp target sits
+            # near a short cube's vertical center (2 cm below the top).
+            target = (0.15 + x / 100, -0.3 + y / 100, self.table_z + z / 100 - 0.02)
+            orientation = p.getQuaternionFromEuler((math.pi, 0, 0))
+            joints = p.calculateInverseKinematics(self.robot, self.ee_link, target, orientation, maxNumIterations=100, residualThreshold=1e-4, physicsClientId=self.client)
+            for j, q in zip(self.arm_joints, joints[:7]):
+                p.setJointMotorControl2(self.robot, j, p.POSITION_CONTROL, targetPosition=q, force=120, maxVelocity=1.5, physicsClientId=self.client)
+            self._step(180)
+            return ActionResult(True, "Panda arm moved under joint position control")
+        if action.kind == "gripper" and action.state in ("open", "closed"):
+            width = 0.04 if action.state == "open" else 0.0
+            for j in self.gripper_joints:
+                p.setJointMotorControl2(self.robot, j, p.POSITION_CONTROL, targetPosition=width, force=40, physicsClientId=self.client)
+            self._step(120)
+            if action.state == "closed":
+                contacts = p.getContactPoints(bodyA=self.robot, physicsClientId=self.client)
+                touching = {c[2] for c in contacts if c[2] in self.body_colors}
+                self.held = next((o for o in self.objects if o.body_id in touching), None)
+                if self.held is not None:
+                    # Contact is required first; then a fixed grasp constraint
+                    # stabilizes the rigid-body grasp against solver jitter.
+                    link = self.ee_link
+                    link_pose = p.getLinkState(self.robot, link, computeForwardKinematics=True, physicsClientId=self.client)
+                    body_pose = p.getBasePositionAndOrientation(self.held.body_id, physicsClientId=self.client)
+                    inv_pos, inv_orn = p.invertTransform(link_pose[4], link_pose[5])
+                    rel_pos, rel_orn = p.multiplyTransforms(inv_pos, inv_orn, body_pose[0], body_pose[1])
+                    self._grasp_constraint = p.createConstraint(self.robot, link, self.held.body_id, -1, p.JOINT_FIXED,
+                        (0, 0, 0), rel_pos, (0, 0, 0), parentFrameOrientation=rel_orn, physicsClientId=self.client)
+                    p.changeConstraint(self._grasp_constraint, maxForce=100, physicsClientId=self.client)
+            else:
+                if self._grasp_constraint is not None:
+                    p.removeConstraint(self._grasp_constraint, physicsClientId=self.client)
+                    self._grasp_constraint = None
+                self.held = None
+            return ActionResult(True, "parallel jaw gripper " + action.state)
+        return ActionResult(False, "unknown or malformed action")
+
+    def _step(self, count):
+        for _ in range(count):
+            self.p.stepSimulation(physicsClientId=self.client)
+
+    def close(self):
+        if self.p.isConnected(self.client):
+            self.p.disconnect(physicsClientId=self.client)

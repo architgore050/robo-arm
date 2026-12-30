@@ -1,198 +1,43 @@
-# Robotic Arm Vision & Actuation System — 3D Simulation
+# RoboArm simulated workspace
 
-A fully simulated environment for developing, testing, and iterating on an AI agent pipeline that controls a robotic arm. Replaces the physical ESP32-CAM + hardware arm with a PyBullet physics simulation that produces photorealistic camera feeds and executes every tool call through inverse kinematics.
+RoboArm is a software-only, closed-loop manipulation harness. A PyBullet 3D scene is the workspace: the standard Franka Panda arm, a rigid tabletop, and dynamic objects live in the same physics world. A virtual camera renders the scene on every turn. RGB, metric depth, segmentation IDs, and camera metadata feed both perception and the OpenCode Go model that selects the next bounded action.
 
-## Pipeline Overview
+There is no real robot or live-camera control path in this project.
 
-```
-User Command
-    │
-    ▼
-┌─────────────────┐
-│  orchestrator.py │  Rich TUI chat loop, coordinates the pipeline
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐     JPEG frame
-│  get_image.py   │ ───► from simulator HTTP endpoint (127.0.0.1:8080)
-└────────┬────────┘
-         │
-         ▼
-┌──────────────────┐
-│ sam2_processor.py│  SAM 2.1 segmentation + noise filtering + centroid calc
-└────────┬─────────┘
-         │
-         ▼
-┌──────────────────┐     tool call (move_arm / set_claw)
-│ agent_harness.py │  LLM reasoning via OpenAI-compatible API
-└────────┬─────────┘
-         │  HTTP POST
-         ▼
-┌──────────────────┐
-│   simulator.py   │  PyBullet physics + IK solver + FastAPI server
-└──────────────────┘
+## Setup and run
+
+Use Python 3.12 (PyBullet 3.2.7 currently publishes the most reliable wheel for this project):
+
+```sh
+python3.12 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env
+# Put your OpenCode Go credential in .env as OPENAI_API_KEY
+.venv/bin/python -m roboarm.cli --gui "pick up the blue cube and place it near x=42 cm, y=42 cm"
 ```
 
-## Quick Start
+Remove `--gui` for headless PyBullet DIRECT rendering. The default scene starts with a blue and a red cube. Each model turn receives a current RGB image plus a JSON sensor summary and returns one action: a bounded move, a gripper open/close, or completion. The harness captures another frame after every action. The model does not provide raw camera geometry; object coordinates in the prompt are estimated from the simulated sensor buffers.
 
-### Prerequisites
+The model turn uses model `muse-ember-1.1`, endpoint `https://opencode.ai/inference/go/openai/v1`, and credential variable `OPENAI_API_KEY`. A stable `x-opencode-session` is created once per process; set `OPENCODE_SESSION_ID` only to resume a deliberate existing conversation. The request identifies the client as `roboarm-demo/1.0`. Temperature and reasoning effort remain unset so provider/model defaults apply. The pinned model is sent an image with every action turn; if the provider rejects image content, the CLI reports a vision request error instead of silently omitting the camera image.
 
-- Python 3.10+
-- CUDA-capable GPU recommended (SAM 2.1 inference)
-- X11 / display server required for PyBullet GUI
+## Simulation and sensor contract
 
-### Installation
+- `roboarm/sim.py` loads `franka_panda/panda.urdf` from the installed `pybullet_data` package, creates the tabletop and rigid objects, steps the PyBullet physics engine, and exposes bounded joint-space IK motion and gripper control.
+- `roboarm/camera.py` is a separate virtual sensor module. It renders the actual current world state with PyBullet TinyRenderer. `CameraFrame` includes RGB `uint8[H,W,3]`, camera-Z depth in metres `float32[H,W]`, segmentation IDs `int32[H,W]`, frame time/ID, near/far planes, view/projection matrices, and camera pose.
+- `roboarm/perception.py` groups renderer segmentation IDs, classifies the saturated object materials, and unprojects depth pixels with the camera matrices into workspace coordinates and object height.
+- `roboarm/intent.py` sends one camera image and the derived sensor summary in each OpenCode Go action turn. It validates returned action fields and enforces workspace bounds before simulation execution.
+- `roboarm/cli.py` connects capture, perception, model action, physics stepping, and a fresh observation in a bounded loop.
 
-```bash
-# Clone the repository
-git clone <repo-url>
-cd 3D-simulation-testing
+The workspace coordinate range is 60 × 60 cm, with command Z from 0 to 30 cm above the table. Depth is metric camera-space Z, not Euclidean ray length. Segmentation values encode PyBullet body and link IDs; perception uses the low 24 bits for the body ID. The Panda is the standard model packaged with PyBullet's `pybullet_data` distribution. Install and retain the model assets according to the upstream [PyBullet project](https://github.com/bulletphysics/bullet3) and package terms.
 
-# Create virtual environment
-python -m venv venv
-source venv/bin/activate        # Linux/macOS
-# venv\Scripts\activate         # Windows
+The simulation has rigid-body gravity, collision geometry, joint position control, and actual finger/object contact. Once finger contact is detected, a fixed grasp constraint stabilizes the grasp against solver jitter; object/table/arm motion still runs in the physics engine. TinyRenderer gives deterministic software-rendered images, not sensor-grade optics: the scene does not model realistic camera noise, lens distortion, exposure, or broad material variation. This is suitable for software harness and perception/action plumbing, not sim-to-real claims.
 
-# Install dependencies
-pip install -r requirements.txt
+## Tests
+
+Run the automated suite with the same interpreter used for installation:
+
+```sh
+.venv/bin/python -m unittest discover -s tests -v
 ```
 
-### Running
-
-```bash
-# Start the simulator backend (must be running first)
-python simulator.py
-
-# Start the orchestrator TUI
-python orchestrator.py              # online mode (hits simulator on localhost:8080)
-python orchestrator.py --offline    # uses test_artifacts/*.jpg instead
-
-# Standalone modules
-python agent_harness.py             # standalone agent test
-python sam2_processor.py            # standalone SAM 2.1 processing
-python get_image.py                 # standalone camera fetch
-```
-
-## Architecture
-
-### Core Modules
-
-| Module | Purpose |
-|---|---|
-| `orchestrator.py` | Main entry point. Rich TUI chat loop that coordinates the full pipeline: fetch image → segment → reason → execute |
-| `simulator.py` | PyBullet physics world + FastAPI HTTP server. Receives tool calls, solves IK, renders camera frames |
-| `agent_harness.py` | LLM client (OpenAI-compatible). Manages conversation history, validates tool calls against workspace bounds, streams reasoning |
-| `sam2_processor.py` | SAM 2.1 segmentation module. Detects objects, computes centroids in cm, applies noise filtering and color-based calibration |
-| `get_image.py` | HTTP client that fetches JPEG frames from the simulator (or ESP32-CAM in hardware mode) |
-| `config.py` | All configuration: camera settings, SAM 2.1 params, agent/LLM settings, workspace bounds, simulator settings |
-
-### Simulator (`simulator.py`)
-
-The simulator is a drop-in replacement for the physical hardware backend:
-
-- **Physics Engine**: PyBullet with UR5 robot arm + Robotiq 140 gripper
-- **IK Solver**: PyBullet's `calculateInverseKinematics` with joint limits and orientation constraints
-- **Camera**: Top-down view (60° FOV, 640x480), renders to JPEG via `getCameraImage`
-- **HTTP API**: FastAPI server with `/capture` (JPEG frame) and `/execute_tool` (POST tool calls)
-- **Grasp Physics**: Fixed constraint attaches objects when gripper closes within proximity threshold
-- **ESP32 Noise Simulation**: Optional scanline artifacts to match real camera characteristics
-
-### Agent Pipeline
-
-1. **Capture**: Fetch latest frame from simulator
-2. **Perception**: SAM 2.1 detects objects, computes centroids calibrated against yellow corner markers
-3. **Reasoning**: LLM receives current frame + previous frame + SAM metadata + user command
-4. **Tool Call**: Agent outputs a single tool call (`move_arm` or `set_claw`)
-5. **Execution**: Orchestrator dispatches tool call to simulator via HTTP POST
-6. **Loop**: Auto-triggers next iteration (max 10 turns) until agent finishes or requests user input
-
-## Configuration
-
-All settings are in `config.py`:
-
-### `simulator_CONFIG`
-| Key | Default | Description |
-|---|---|---|
-| `HOST` | `127.0.0.1` | Simulator server address |
-| `PORT` | `8080` | HTTP server port |
-| `CAMERA_RESOLUTION` | `(640, 480)` | Render resolution |
-| `CAMERA_FOV` | `60.0` | Field of view in degrees |
-| `CAMERA_EYE_POSITION` | `[0.25, 0.25, 0.85]` | Camera position in world space (m) |
-| `CAMERA_TARGET_POSITION` | `[0.25, 0.25, 0.0]` | Camera look-at target (m) |
-| `ESP32_NOISE` | `False` | Enable scanline noise simulation |
-| `GUI_ENABLED` | `True` | Show PyBullet 3D window |
-
-### `agent_harness_CONFIG`
-| Key | Default | Description |
-|---|---|---|
-| `LM_STUDIO_URL` | `http://26.50.165.63:1234/v1` | OpenAI-compatible API endpoint |
-| `MODEL_NAME` | `gemma-4-12b-it@q4_k_m` | Model to use |
-| `TEMPERATURE` | `0.55` | Sampling temperature |
-| `BOUNDS` | X:[0,50] Y:[0,50] Z:[0,30] | Workspace limits in cm |
-
-### `sam2_processor_CONFIG`
-| Key | Default | Description |
-|---|---|---|
-| `MODEL_PATH` | `sam2.1_l.pt` | SAM 2.1 model weights |
-| `PIXELS_PER_CM` | `30.0` | Default scale factor |
-| `FILTER_SCANLINES` | `True` | Apply median blur for ESP32 noise |
-| `CONFIDENCE_THRESHOLD` | `0.85` | Minimum detection confidence |
-
-### `get_image_CONFIG`
-| Key | Default | Description |
-|---|---|---|
-| `ESP32_IP` | `127.0.0.1:8080` | Simulator endpoint (overrides ESP32 IP) |
-| `ENDPOINT` | `/capture` | HTTP endpoint for JPEG |
-| `TIMEOUT_SECONDS` | `5` | HTTP request timeout |
-| `MAX_RETRIES` | `3` | Retry attempts on failure |
-
-## Workspace
-
-- **Size**: 50cm x 50cm (X: 0–50cm, Y: 0–50cm), Z height ceiling: 30cm
-- **Camera**: Fixed top-down mount at 85cm above center
-- **Arm**: UR5 with Robotiq 140 gripper, mounted off-camera to the left
-- **Calibration**: 4 yellow corner markers at (5,5), (45,5), (5,45), (45,45) cm for dynamic pixel-to-cm scaling
-
-## File Structure
-
-```
-3D-simulation-testing/
-├── orchestrator.py          # Main entry, Rich TUI chat loop
-├── config.py                # All configuration (camera, SAM2, agent, simulator)
-├── agent_harness.py         # LLM client, tool validation, conversation history
-├── sam2_processor.py        # SAM 2.1 inference, centroid calculation, noise filtering
-├── get_image.py             # HTTP fetch from simulator/ESP32-CAM
-├── simulator.py             # PyBullet physics + FastAPI HTTP server
-├── sam2.1_l.pt              # SAM 2.1 large model weights (download separately)
-├── requirements.txt         # Python dependencies
-├── AGENTS.md                # Developer notes and architecture reference
-├── handshake/               # Runtime: raw frames and annotated outputs
-├── test_artifacts/          # Offline test images
-└── models/
-    └── ur5_pybullet/        # UR5 + Robotiq 140 3D model (auto-cloned on first run)
-```
-
-## Tool Calls
-
-The agent can issue two types of tool calls:
-
-### `move_arm(x_cm, y_cm, z_cm)`
-Moves the arm end-effector to specified 3D coordinates in centimeters.
-- X: [0.0, 50.0] cm — left to right
-- Y: [0.0, 50.0] cm — front to back
-- Z: [0.0, 30.0] cm — height (0 = table surface)
-
-### `set_claw(state)`
-Controls the gripper end-effector.
-- `state`: `"open"` or `"closed"`
-
-## Hardware Mode (ESP32-CAM)
-
-This simulation can be switched to hardware mode by updating `config.py`:
-- Set `simulator_CONFIG` port to ESP32-CAM IP
-- Update `get_image_CONFIG["ESP32_IP"]` to the camera's network address
-- The orchestrator and agent code remain **unchanged** — the simulator is a drop-in replacement
-
-## License
-
-Proprietary / Internal use.
+Tests use PyBullet DIRECT and cover rendered RGB/depth/segmentation, depth-based localization, motion bounds and joint motion, contact-conditioned grasp/transfer/release with camera verification, and the image-bearing OpenCode request shape and provider defaults.
