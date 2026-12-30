@@ -12,7 +12,7 @@ The baseline ratings above describe the earlier commit. The current code address
 - Move results include measured end-effector position error and reject misses above 2 cm. Empty gripper closes are reported as failures.
 - The native scripted catalog now has seven deterministic scenes and per-stage outcomes. On seed 4 with 2 cm variation, the scripted baseline succeeds on 5/7; `tall_and_short` and `edge_to_edge` currently reveal IK reach errors. This is a useful diagnostic, not evidence of model performance.
 
-These changes improve observability and reject several false successes. They do not yet establish robust VLA capability: there is no live-model evaluation, recovery policy, collision/path scoring, semantic history compaction, durable trace format, or independently verified interpretation of free-form task goals. Benchmark bridges remain provisional pending inspection of the upstream checkouts.
+Repeated native seeded evaluation now reports per-task and overall success rates with explicit denominators. Scripted episodes retain replayable action events, and the benchmark report CLI can persist them to JSON. These changes improve observability and reject several false successes, but they do not establish robust VLA capability: there is no live-model evaluation, recovery policy, collision/path scoring, semantic history compaction, durable live-model trace format, or independently verified interpretation of free-form task goals. The upstream checkouts have now been inspected. Their full runtimes and task oracles use distinct environments and controllers, so the existing image/action bridges remain schema helpers rather than official benchmark integrations.
 
 ## Summary judgment
 

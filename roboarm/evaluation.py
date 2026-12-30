@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from .perception import perceive
 from .scenarios import evaluate_placement, make_scenario, scenario_names
 from .sim import TableSim
-from .types import Action
+from .types import Action, ActionResult
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,36 @@ class TaskOutcome:
     action_count: int
     distance_cm: float | None
     detail: str
+    trace: tuple["ActionEvent", ...] = ()
+
+
+@dataclass(frozen=True)
+class ActionEvent:
+    """One executed action and the simulator's acceptance result."""
+
+    index: int
+    kind: str
+    x_cm: float | None
+    y_cm: float | None
+    z_cm: float | None
+    state: str | None
+    accepted: bool
+    detail: str
+
+    @classmethod
+    def record(cls, index: int, action: Action, result: ActionResult) -> "ActionEvent":
+        return cls(index, action.kind, action.x_cm, action.y_cm, action.z_cm,
+                   action.state, result.accepted, result.detail)
+
+    def as_dict(self) -> dict:
+        """Return JSON-ready replay input and observed result fields."""
+        action = {"kind": self.kind}
+        if self.kind == "move":
+            action.update(x_cm=self.x_cm, y_cm=self.y_cm, z_cm=self.z_cm)
+        elif self.kind == "gripper":
+            action["state"] = self.state
+        return {"index": self.index, "action": action,
+                "accepted": self.accepted, "detail": self.detail}
 
 
 def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gui: bool = False,
@@ -37,7 +67,7 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
         estimate = next((item for item in obs.objects if item.segmentation_id == target.body_id), None)
         if estimate is None:
             return TaskOutcome(name, seed, scene.target_id, False, False, False, False, True, 0, None,
-                               "target not visible to camera/perception")
+                               "target not visible to camera/perception", ())
         actions = (
             Action("move", estimate.x_cm, estimate.y_cm, estimate.height_cm + 10),
             Action("move", estimate.x_cm, estimate.y_cm, estimate.height_cm),
@@ -49,12 +79,14 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
         grasped = False
         released = False
         action_count = 0
+        trace = []
         for index, action in enumerate(actions[:max_actions]):
             result = sim.execute(action)
             action_count += 1
+            trace.append(ActionEvent.record(index, action, result))
             if not result.accepted:
                 return TaskOutcome(name, seed, scene.target_id, False, grasped, released, False, True,
-                                   action_count, None, result.detail)
+                                   action_count, None, result.detail, tuple(trace))
             if index == 2:
                 grasped = sim.held is target
             if index == 5:
@@ -62,14 +94,14 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
         terminated = action_count == len(actions)
         if not terminated:
             return TaskOutcome(name, seed, scene.target_id, False, grasped, released, False, False,
-                               action_count, None, f"action budget exhausted ({max_actions})")
+                               action_count, None, f"action budget exhausted ({max_actions})", tuple(trace))
         score = evaluate_placement(sim, scene.target_id, scene.goal_xy_cm)
         placed = released and score.success
         success = grasped and placed and terminated
         detail = ("grasped, released, and placed within tolerance" if success
                   else "episode terminated; one or more manipulation stages failed")
         return TaskOutcome(name, seed, scene.target_id, success, grasped, released, placed, terminated,
-                           action_count, score.distance_cm, detail)
+                           action_count, score.distance_cm, detail, tuple(trace))
     finally:
         sim.close()
 
