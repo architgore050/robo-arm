@@ -68,6 +68,11 @@ class TableSim:
         self._reset_arm()
         self.camera = BulletCamera(self.client, eye=(0.45, 0, 1.45), target=(0.45, 0, self.table_z), width=320, height=240)
 
+    @classmethod
+    def from_scenario(cls, scenario, *, gui: bool = False):
+        """Build a simulator from a :class:`roboarm.scenarios.Scenario`."""
+        return cls(scenario.objects, gui=gui)
+
     def _make_box(self, color, x_cm, y_cm, height_cm):
         p = self.p
         rgba, _ = COLORS[color]

@@ -8,6 +8,8 @@ import numpy as np
 from roboarm import intent
 from roboarm.perception import perceive
 from roboarm.sim import TableSim
+from roboarm.scenarios import evaluate_placement, make_scenario, scenario_names
+from roboarm.evaluation import evaluate_scenario, run_catalog
 from roboarm.types import Action
 
 
@@ -66,6 +68,41 @@ class SimulationTests(unittest.TestCase):
         moved = next(obj for obj in perceive(self.sim.capture()).objects if obj.color == "blue")
         self.assertAlmostEqual(moved.x_cm, 42, delta=3)
         self.assertAlmostEqual(moved.y_cm, 42, delta=3)
+
+    def test_catalog_scenarios_are_deterministic_and_camera_localizable(self):
+        self.assertEqual(len(scenario_names()), 4)
+        for name in scenario_names():
+            with self.subTest(scenario=name):
+                scene = make_scenario(name, seed=17, variation_cm=3)
+                self.assertEqual(scene, make_scenario(name, seed=17, variation_cm=3))
+                sim = TableSim.from_scenario(scene)
+                try:
+                    estimates = perceive(sim.capture()).objects
+                    self.assertEqual(len(estimates), len(scene.objects))
+                    self.assertEqual({item.color for item in estimates}, {obj[1] for obj in scene.objects})
+                    for expected in scene.objects:
+                        found = next(item for item in estimates if item.object_id == f"body-{next(o.body_id for o in sim.objects if o.object_id == expected[0])}")
+                        self.assertAlmostEqual(found.x_cm, expected[2], delta=2)
+                        self.assertAlmostEqual(found.y_cm, expected[3], delta=2)
+                finally:
+                    sim.close()
+
+    def test_placement_evaluator_scores_physics_state(self):
+        obj = self.sim.objects[0]
+        initial = evaluate_placement(self.sim, obj.object_id, (obj.x_cm, obj.y_cm))
+        self.assertTrue(initial.success)
+        self.assertLess(initial.distance_cm, 1)
+        failed = evaluate_placement(self.sim, obj.object_id, (54, 8), tolerance_cm=5)
+        self.assertFalse(failed.success)
+        with self.assertRaises(ValueError):
+            make_scenario("missing")
+
+    def test_offline_evaluation_is_bounded_and_cycles_catalog(self):
+        outcomes = run_catalog(seed=9, variation_cm=1, max_tasks=2)
+        self.assertEqual(len(outcomes), 2)
+        self.assertEqual([item.scenario for item in outcomes], list(scenario_names()[:2]))
+        self.assertTrue(all(item.distance_cm is not None for item in outcomes))
+        self.assertEqual(evaluate_scenario("occluded_pair", seed=1).scenario, "occluded_pair")
 
 
 class ModelTurnTests(unittest.TestCase):

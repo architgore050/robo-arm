@@ -13,10 +13,13 @@ python3.12 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env
 # Put your OpenCode Go credential in .env as OPENAI_API_KEY
-.venv/bin/python -m roboarm.cli --gui "pick up the blue cube and place it near x=42 cm, y=42 cm"
+.venv/bin/python -m roboarm.cli --scenario four_object_clutter --seed 4 --variation-cm 2
+.venv/bin/python -m roboarm.cli --evaluate-catalog --seed 4 --variation-cm 2
+# Model inference is explicit:
+.venv/bin/python -m roboarm.cli --model --gui "pick up the blue cube and place it near x=42 cm, y=42 cm"
 ```
 
-Remove `--gui` for headless PyBullet DIRECT rendering. The default scene starts with a blue and a red cube. Each model turn receives a current RGB image plus a JSON sensor summary and returns one action: a bounded move, a gripper open/close, or completion. The harness captures another frame after every action. The model does not provide raw camera geometry; object coordinates in the prompt are estimated from the simulated sensor buffers.
+Remove `--gui` for headless PyBullet DIRECT rendering. Without `--model`, the CLI runs a deterministic scripted pick/place baseline for the selected scene. `--evaluate-catalog` cycles through the scenario catalog and prints per-task outcome and a summary. With `--model`, each model turn receives a current RGB image plus a JSON sensor summary and returns one action: a bounded move, a gripper open/close, or completion. The harness captures another frame after every action. The model does not provide raw camera geometry; object coordinates in the prompt are estimated from the simulated sensor buffers.
 
 The model turn uses model `muse-ember-1.1`, endpoint `https://opencode.ai/inference/go/openai/v1`, and credential variable `OPENAI_API_KEY`. A stable `x-opencode-session` is created once per process; set `OPENCODE_SESSION_ID` only to resume a deliberate existing conversation. The request identifies the client as `roboarm-demo/1.0`. Temperature and reasoning effort remain unset so provider/model defaults apply. The pinned model is sent an image with every action turn; if the provider rejects image content, the CLI reports a vision request error instead of silently omitting the camera image.
 
@@ -40,4 +43,10 @@ Run the automated suite with the same interpreter used for installation:
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Tests use PyBullet DIRECT and cover rendered RGB/depth/segmentation, depth-based localization, motion bounds and joint motion, contact-conditioned grasp/transfer/release with camera verification, and the image-bearing OpenCode request shape and provider defaults.
+Tests use PyBullet DIRECT and cover rendered RGB/depth/segmentation, depth-based localization, motion bounds and joint motion, contact-conditioned grasp/transfer/release with camera verification, repeatable native scene variation, physics-state placement scoring, and the image-bearing OpenCode request shape and provider defaults.
+
+## Native scenario coverage
+
+`roboarm.scenarios.make_scenario(name, seed, variation_cm)` supplies deterministic `two_object_sort`, `four_object_clutter`, `tall_and_short`, and `occluded_pair` scenes. The last places objects close enough to create partial occlusion and contact. The optional position jitter is bounded to 0–6 cm and the fixed drop zone is `(54, 8)` cm. Pass a returned scenario to `TableSim.from_scenario(scene)` to run it through the same simulator and camera interface. `evaluate_placement(sim, object_id, target_xy_cm, tolerance_cm=5)` scores the final rigid-body XY position from simulator state, keeping outcome scoring independent from the perception pipeline. `roboarm.evaluation.run_catalog()` runs a bounded prefix of the catalog with a scripted baseline, without calling the model.
+
+These are deliberately small tabletop variations: they change object count, color, placement, and height but do not claim coverage of deformable objects, tools, articulated obstacles, or realistic gripper friction. Evaluation currently measures only final planar placement distance; it does not score collision safety, path quality, or task language compliance.
