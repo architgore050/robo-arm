@@ -70,7 +70,10 @@ class SimulationTests(unittest.TestCase):
         self.assertAlmostEqual(moved.y_cm, 42, delta=3)
 
     def test_catalog_scenarios_are_deterministic_and_camera_localizable(self):
-        self.assertEqual(len(scenario_names()), 4)
+        self.assertTrue({
+            "two_object_sort", "four_object_clutter", "tall_and_short", "occluded_pair",
+            "edge_to_edge", "dense_cluster", "height_variety",
+        }.issubset(set(scenario_names())))
         for name in scenario_names():
             with self.subTest(scenario=name):
                 scene = make_scenario(name, seed=17, variation_cm=3)

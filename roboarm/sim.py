@@ -32,6 +32,7 @@ class TableSim:
     width_cm = 60.0
     height_cm = 60.0
     table_z = 0.625
+    move_tolerance_m = 0.02
 
     def __init__(self, objects=None, *, gui: bool = False):
         try:
@@ -114,7 +115,12 @@ class TableSim:
             for j, q in zip(self.arm_joints, joints[:7]):
                 p.setJointMotorControl2(self.robot, j, p.POSITION_CONTROL, targetPosition=q, force=120, maxVelocity=1.5, physicsClientId=self.client)
             self._step(180)
-            return ActionResult(True, "Panda arm moved under joint position control")
+            actual = p.getLinkState(self.robot, self.ee_link, computeForwardKinematics=True,
+                                    physicsClientId=self.client)[4]
+            error = math.dist(actual, target)
+            if error > self.move_tolerance_m:
+                return ActionResult(False, f"move failed: end-effector position error {error * 100:.1f} cm exceeds 2.0 cm")
+            return ActionResult(True, f"Panda arm reached target (position error {error * 100:.1f} cm)")
         if action.kind == "gripper" and action.state in ("open", "closed"):
             width = 0.04 if action.state == "open" else 0.0
             for j in self.gripper_joints:
@@ -124,7 +130,9 @@ class TableSim:
                 contacts = p.getContactPoints(bodyA=self.robot, physicsClientId=self.client)
                 touching = {c[2] for c in contacts if c[2] in self.body_colors}
                 self.held = next((o for o in self.objects if o.body_id in touching), None)
-                if self.held is not None:
+                if self.held is None:
+                    return ActionResult(False, "grasp failed: gripper closed without contacting a scene object")
+                else:
                     # Contact is required first; then a fixed grasp constraint
                     # stabilizes the rigid-body grasp against solver jitter.
                     link = self.ee_link

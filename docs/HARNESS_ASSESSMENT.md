@@ -2,6 +2,18 @@
 
 Assessment of the baseline at commit `661049b`, before adding the expanded scenario suite and benchmark adapters.
 
+## Follow-up after the harness and evaluation upgrades
+
+The baseline ratings above describe the earlier commit. The current code addresses several listed gaps:
+
+- Each request includes up to six recent action/result summaries. This is bounded continuity, not semantic compaction or durable session history; the Go session header remains separate from the local transcript.
+- Transient network failures, HTTP 429, and selected 5xx responses receive one retry. Requests time out after 20 seconds. The loop reports phase timings, but does not yet write structured traces to disk.
+- The prompt can return a completion claim naming an object and goal. `roboarm/verification.py` checks release, placement distance, table support, and motion against physics state. The model supplies the goal coordinate, so arbitrary natural-language task compliance is not independently established.
+- Move results include measured end-effector position error and reject misses above 2 cm. Empty gripper closes are reported as failures.
+- The native scripted catalog now has seven deterministic scenes and per-stage outcomes. On seed 4 with 2 cm variation, the scripted baseline succeeds on 5/7; `tall_and_short` and `edge_to_edge` currently reveal IK reach errors. This is a useful diagnostic, not evidence of model performance.
+
+These changes improve observability and reject several false successes. They do not yet establish robust VLA capability: there is no live-model evaluation, recovery policy, collision/path scoring, semantic history compaction, durable trace format, or independently verified interpretation of free-form task goals. Benchmark bridges remain provisional pending inspection of the upstream checkouts.
+
 ## Summary judgment
 
 This is a useful simulator/perception/action plumbing demo. The virtual camera produces RGB, metric depth, and segmentation from a 3D scene, and the model sees a fresh image and sensor summary before choosing a bounded move or gripper action. The evidence does not yet support dependable autonomous manipulation: the only end-to-end task evidence is scripted, and a live model's decision quality has not been measured.

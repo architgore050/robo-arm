@@ -7,6 +7,7 @@ from .evaluation import evaluate_scenario, run_catalog
 from .perception import perceive
 from .scenarios import make_scenario, scenario_names
 from .sim import TableSim
+from .verification import verify_placement
 
 
 def run(task: str, *, gui=False, max_turns=24, scenario="two_object_sort", seed=0, variation_cm=0.0, model=False):
@@ -19,18 +20,37 @@ def run(task: str, *, gui=False, max_turns=24, scenario="two_object_sort", seed=
     sim = TableSim.from_scenario(scene, gui=gui)
     try:
         print("Simulation: PyBullet DIRECT" if not gui else "Simulation: PyBullet GUI")
-        for _ in range(max_turns):
+        history = []
+        for turn in range(1, max_turns + 1):
+            started = time.perf_counter()
+            phase = time.perf_counter()
             observation = perceive(sim.capture())
+            perception_s = time.perf_counter() - phase
             objects = ", ".join(f"{o.color} id={o.segmentation_id}@({o.x_cm:.1f},{o.y_cm:.1f},{o.height_cm:.1f}cm)" for o in observation.objects)
-            print(f"camera frame {observation.frame.frame_id}: {objects or 'no objects'}")
-            action = choose_action(task, observation)
-            if action is None:
-                print("Task reported complete from the latest rendered observation.")
-                return
+            print(f"turn={turn} frame={observation.frame.frame_id} objects={objects or 'no objects'}")
+            phase = time.perf_counter()
+            action = choose_action(task, observation, history)
+            inference_s = time.perf_counter() - phase
+            if action.kind == "done":
+                if action.object_id is None or action.goal_xy_cm is None:
+                    raise RuntimeError("completion claim did not include an object id and target")
+                verification = verify_placement(sim, action.object_id, action.goal_xy_cm)
+                print(f"turn={turn} action=done verified={verification.success} detail={verification.detail} "
+                      f"distance_cm={verification.distance_cm:.2f} perception_s={perception_s:.3f} "
+                      f"inference_s={inference_s:.3f} total_s={time.perf_counter()-started:.3f}")
+                if not verification.success:
+                    raise RuntimeError(f"model completion claim rejected: {verification.detail}")
+                return verification
+            phase = time.perf_counter()
             result = sim.execute(action)
-            print(f"{action} -> {result.detail}")
+            simulation_s = time.perf_counter() - phase
+            print(f"turn={turn} action={action} accepted={result.accepted} detail={result.detail} "
+                  f"perception_s={perception_s:.3f} inference_s={inference_s:.3f} "
+                  f"simulation_s={simulation_s:.3f} total_s={time.perf_counter()-started:.3f}")
             if not result.accepted:
                 raise RuntimeError(result.detail)
+            history.append(f"turn {turn}: action={action}; result={result.detail}; visible_objects={objects or 'none'}")
+            history = history[-6:]
             if gui:
                 time.sleep(0.2)
         raise RuntimeError(f"model did not complete within {max_turns} observation/action turns")

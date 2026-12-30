@@ -32,6 +32,20 @@ _BASE = {
         ("blue-cube", "blue", 29, 30, 6), ("yellow-cube", "yellow", 34, 30, 6),
         ("red-cube", "red", 48, 46, 5),
     ),
+    # Targets near opposing table edges exercise reach and camera coverage.
+    "edge_to_edge": (
+        ("yellow-cube", "yellow", 9, 10, 4), ("blue-cube", "blue", 51, 14, 7),
+        ("red-cube", "red", 12, 49, 6), ("green-cube", "green", 49, 48, 9),
+    ),
+    # A compact arrangement creates close neighbors without physical overlap.
+    "dense_cluster": (
+        ("red-cube", "red", 27, 24, 5), ("green-cube", "green", 34, 24, 8),
+        ("blue-cube", "blue", 27, 32, 3), ("yellow-cube", "yellow", 35, 33, 10),
+    ),
+    "height_variety": (
+        ("blue-cube", "blue", 21, 38, 3), ("yellow-cube", "yellow", 40, 18, 10),
+        ("red-cube", "red", 48, 42, 4), ("green-cube", "green", 18, 15, 8),
+    ),
 }
 
 

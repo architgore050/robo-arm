@@ -16,12 +16,19 @@ class TaskOutcome:
     target_id: str
     success: bool
     grasped: bool
+    released: bool
+    placed: bool
+    terminated: bool
+    action_count: int
     distance_cm: float | None
     detail: str
 
 
-def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gui: bool = False) -> TaskOutcome:
+def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gui: bool = False,
+                      max_actions: int = 6) -> TaskOutcome:
     """Run one deterministic scripted pick/place episode without model inference."""
+    if max_actions < 1:
+        raise ValueError("max_actions must be positive")
     scene = make_scenario(name, seed, variation_cm)
     sim = TableSim.from_scenario(scene, gui=gui)
     try:
@@ -29,7 +36,8 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
         obs = perceive(sim.capture())
         estimate = next((item for item in obs.objects if item.segmentation_id == target.body_id), None)
         if estimate is None:
-            return TaskOutcome(name, seed, scene.target_id, False, False, None, "target not visible to camera/perception")
+            return TaskOutcome(name, seed, scene.target_id, False, False, False, False, True, 0, None,
+                               "target not visible to camera/perception")
         actions = (
             Action("move", estimate.x_cm, estimate.y_cm, estimate.height_cm + 10),
             Action("move", estimate.x_cm, estimate.y_cm, estimate.height_cm),
@@ -39,15 +47,29 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
             Action("gripper", state="open"),
         )
         grasped = False
-        for index, action in enumerate(actions):
+        released = False
+        action_count = 0
+        for index, action in enumerate(actions[:max_actions]):
             result = sim.execute(action)
+            action_count += 1
             if not result.accepted:
-                return TaskOutcome(name, seed, scene.target_id, False, grasped, None, result.detail)
+                return TaskOutcome(name, seed, scene.target_id, False, grasped, released, False, True,
+                                   action_count, None, result.detail)
             if index == 2:
                 grasped = sim.held is target
+            if index == 5:
+                released = sim.held is None
+        terminated = action_count == len(actions)
+        if not terminated:
+            return TaskOutcome(name, seed, scene.target_id, False, grasped, released, False, False,
+                               action_count, None, f"action budget exhausted ({max_actions})")
         score = evaluate_placement(sim, scene.target_id, scene.goal_xy_cm)
-        return TaskOutcome(name, seed, scene.target_id, score.success, grasped, score.distance_cm,
-                           "placed within tolerance" if score.success else "final position outside tolerance")
+        placed = released and score.success
+        success = grasped and placed and terminated
+        detail = ("grasped, released, and placed within tolerance" if success
+                  else "episode terminated; one or more manipulation stages failed")
+        return TaskOutcome(name, seed, scene.target_id, success, grasped, released, placed, terminated,
+                           action_count, score.distance_cm, detail)
     finally:
         sim.close()
 

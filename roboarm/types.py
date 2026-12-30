@@ -50,11 +50,13 @@ class Observation:
 
 @dataclass(frozen=True)
 class Action:
-    kind: Literal["move", "gripper"]
+    kind: Literal["move", "gripper", "done"]
     x_cm: float | None = None
     y_cm: float | None = None
     z_cm: float | None = None
     state: Literal["open", "closed"] | None = None
+    object_id: str | None = None
+    goal_xy_cm: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
