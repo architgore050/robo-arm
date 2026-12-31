@@ -1,0 +1,459 @@
+"""Artifact recorder and paired-run orchestration for live RoboArm episodes.
+
+The runner deliberately accepts an episode callback rather than owning the
+model/simulator loop. The callback protocol is documented in
+``run_live_matrix`` and can be implemented by the CLI closed-loop harness.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import platform
+import math
+import subprocess
+import time
+import uuid
+from typing import Any, Callable, Iterable, Mapping
+from urllib.parse import urlparse
+
+import numpy as np
+
+
+def _json_default(value: Any) -> Any:
+    if hasattr(value, "as_dict"):
+        return value.as_dict()
+    if hasattr(value, "__dataclass_fields__"):
+        return asdict(value)
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, Path):
+        return str(value)
+    raise TypeError(f"cannot serialize {type(value).__name__}")
+
+
+def _write_json(path: Path, value: Any) -> None:
+    path.write_text(json.dumps(value, indent=2, sort_keys=True, default=_json_default) + "\n", encoding="utf-8")
+
+
+def _git_revision() -> str | None:
+    try:
+        return subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True, timeout=2).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _safe_component(value: str) -> str:
+    cleaned = "".join(char if char.isalnum() or char in "._-" else "_" for char in value)
+    return cleaned[:96] or "unnamed"
+
+
+def _observation_summary(observation: Any) -> dict[str, Any]:
+    frame = observation.frame
+    cam = frame.camera
+    return {
+        "frame_id": frame.frame_id,
+        "captured_at": frame.captured_at,
+        "camera": {
+            "width": cam.width,
+            "height": cam.height,
+            "near_m": cam.near_m,
+            "far_m": cam.far_m,
+            "eye_m": cam.eye_m,
+            "target_m": cam.target_m,
+            "view_matrix": cam.view_matrix,
+            "projection_matrix": cam.projection_matrix,
+            "fov_deg": cam.fov_deg,
+            "table_z_m": cam.table_z_m,
+            "workspace_origin_m": cam.workspace_origin_m,
+        },
+        "objects": [asdict(item) for item in observation.objects],
+    }
+
+
+class EpisodeArtifacts:
+    """Writes observation, model, simulator, and terminal events for one run."""
+
+    def __init__(self, directory: Path, manifest: Mapping[str, Any]):
+        self.directory = directory
+        self.directory.mkdir(parents=True, exist_ok=False)
+        self.events_path = self.directory / "events.jsonl"
+        self.manifest = dict(manifest)
+        _write_json(self.directory / "manifest.json", self.manifest)
+        self._event_count = 0
+        self._frame_turn: dict[int, int] = {}
+
+    def _append_event(self, kind: str, turn: int | None, payload: Mapping[str, Any]) -> None:
+        event = {"event_index": self._event_count, "kind": kind, "turn": turn,
+                 "recorded_at_utc": datetime.now(timezone.utc).isoformat(), **dict(payload)}
+        self._event_count += 1
+        with self.events_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(event, sort_keys=True, default=_json_default) + "\n")
+
+    def record_observation(self, turn: int, observation: Any, *, stage: str = "pre_action") -> Path:
+        """Save the exact RGB/depth/segmentation buffers and metadata."""
+        frame = observation.frame
+        self._frame_turn[frame.frame_id] = turn
+        stem = f"turn-{turn:03d}-{_safe_component(stage)}"
+        sensor_path = self.directory / f"{stem}.npz"
+        np.savez_compressed(sensor_path,
+                            rgb=np.asarray(frame.rgb, dtype=np.uint8),
+                            depth_m=np.asarray(frame.depth_m, dtype=np.float32),
+                            segmentation_ids=np.asarray(frame.segmentation_ids, dtype=np.int32))
+        summary_path = self.directory / f"{stem}.json"
+        summary = _observation_summary(observation)
+        _write_json(summary_path, summary)
+        self._append_event("observation", turn, {"stage": stage, "frame_id": frame.frame_id,
+                                                   "sensor_file": sensor_path.name,
+                                                   "summary_file": summary_path.name})
+        return sensor_path
+
+    def record_model_event(self, turn: int | None, event: Mapping[str, Any]) -> None:
+        """Save sanitized model telemetry; authorization/session headers are forbidden."""
+        forbidden = {"authorization", "api_key", "openai_api_key", "session_id", "x-opencode-session"}
+        def unsafe(value: Any) -> bool:
+            if isinstance(value, Mapping):
+                for key, nested in value.items():
+                    name = str(key).lower()
+                    if name in forbidden or name == "headers" or unsafe(nested):
+                        return True
+            elif isinstance(value, (list, tuple)):
+                return any(unsafe(item) for item in value)
+            return False
+
+        if unsafe(event):
+            raise ValueError("model artifact must not contain credentials, session IDs, or request headers")
+        self._append_event("model_request", turn, event)
+
+    def on_request(self, event: Mapping[str, Any]) -> None:
+        """Callback adapter for CLI request events, which carry ``frame_id``."""
+        frame_id = event.get("frame_id")
+        turn = self._frame_turn.get(frame_id) if isinstance(frame_id, int) else None
+        self.record_model_event(turn, event)
+
+    def record_action_event(self, turn: int, event: Mapping[str, Any]) -> None:
+        self._append_event("action_result", turn, event)
+
+    def on_action_result(self, turn: int, action: Any, result: Any) -> None:
+        """Callback adapter for ``roboarm.cli.run`` action-result events."""
+        self.record_action_event(turn, {
+            "action": action,
+            "accepted": result.accepted,
+            "detail": result.detail,
+        })
+
+    def finish(self, *, success: bool, outcome: Mapping[str, Any] | Any,
+               error: str | None = None, wall_seconds: float | None = None) -> None:
+        summary = {"success": bool(success), "error": error, "outcome": outcome,
+                   "wall_seconds": wall_seconds}
+        _write_json(self.directory / "result.json", summary)
+        self._append_event("episode_end", None, summary)
+
+
+@dataclass(frozen=True)
+class LiveEpisodeResult:
+    model: str
+    model_id: str
+    scenario: str
+    seed: int
+    modality: str
+    success: bool
+    artifact_dir: str
+    error: str | None
+    wall_seconds: float
+
+
+@dataclass(frozen=True)
+class LiveMatrixReport:
+    run_id: str
+    episodes: tuple[LiveEpisodeResult, ...]
+
+    @property
+    def success_rate_by_model(self) -> dict[str, float]:
+        result = {}
+        for model in sorted({item.model for item in self.episodes}):
+            rows = [item for item in self.episodes if item.model == model]
+            result[model] = sum(item.success for item in rows) / len(rows)
+        return result
+
+    @property
+    def metrics_by_model_scenario(self) -> dict[str, dict[str, dict[str, float | int]]]:
+        result: dict[str, dict[str, dict[str, float | int]]] = {}
+        for model in sorted({item.model for item in self.episodes}):
+            result[model] = {}
+            for scenario in sorted({item.scenario for item in self.episodes if item.model == model}):
+                rows = [item for item in self.episodes if item.model == model and item.scenario == scenario]
+                successes = sum(item.success for item in rows)
+                n = len(rows)
+                p = successes / n
+                z = 1.96
+                denominator = 1 + z * z / n
+                center = (p + z * z / (2 * n)) / denominator
+                half_width = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denominator
+                result[model][scenario] = {
+                    "episodes": n,
+                    "successes": successes,
+                    "success_rate": p,
+                    "wilson_95_low": max(0.0, center - half_width),
+                    "wilson_95_high": min(1.0, center + half_width),
+                    "mean_wall_seconds": sum(row.wall_seconds for row in rows) / n,
+                }
+        return result
+
+
+def run_live_matrix(
+    *,
+    models: Iterable[str],
+    scenarios: Iterable[str],
+    seeds: Iterable[int],
+    artifact_root: str | Path,
+    episode_runner: Callable[..., Any] | None = None,
+    task_factory: Callable[[str, int], str],
+    modality_by_model: Mapping[str, str],
+    structured_output_by_model: Mapping[str, bool] | None = None,
+    variation_cm: float = 0.0,
+    max_turns: int = 12,
+    endpoint: str = "https://opencode.ai/inference/go/openai/v1",
+    model_ids_by_label: Mapping[str, str] | None = None,
+    continue_after_error: bool = True,
+) -> LiveMatrixReport:
+    """Run paired model/scenario/seed episodes and preserve every artifact.
+
+    ``episode_runner`` callback contract::
+
+        episode_runner(*, model_id, task, scenario, seed, variation_cm,
+                       max_turns, include_image, structured_output, session_id,
+                       on_observation, on_request, on_action_result)
+
+    It returns a mapping/dataclass with ``success`` and optional outcome data.
+    The same scenario, seed, variation, and task are passed to every model.
+    Each pair receives a fresh session ID. Exceptions are recorded as failed
+    episodes and, by default, do not prevent the remaining matrix from running.
+    ``modality_by_model`` values are explicit labels such as ``text`` or
+    ``rgb+sensor_summary``; ``include_image`` is derived from the label.
+    """
+    model_list, scenario_list, seed_list = tuple(models), tuple(scenarios), tuple(seeds)
+    if not model_list or not scenario_list or not seed_list:
+        raise ValueError("models, scenarios, and seeds must be non-empty")
+    if len(set(model_list)) != len(model_list) or len(set(scenario_list)) != len(scenario_list):
+        raise ValueError("models and scenarios must not contain duplicates")
+    if len(set(seed_list)) != len(seed_list):
+        raise ValueError("seeds must not contain duplicates")
+    if max_turns < 1 or not 0 <= variation_cm <= 6:
+        raise ValueError("max_turns must be positive and variation_cm must be in [0, 6]")
+    missing = [model for model in model_list if model not in modality_by_model]
+    if missing:
+        raise ValueError(f"missing input modality for models: {missing}")
+    structured = structured_output_by_model or {}
+    model_ids = model_ids_by_label or {}
+    if any(model in structured and not isinstance(structured[model], bool) for model in model_list):
+        raise ValueError("structured_output_by_model values must be booleans")
+
+    if episode_runner is None:
+        def episode_runner(**kwargs):
+            from roboarm.cli import run
+            return run(
+                kwargs["task"], model=True, gui=False, max_turns=kwargs["max_turns"],
+                scenario=kwargs["scenario"], seed=kwargs["seed"],
+                variation_cm=kwargs["variation_cm"], model_id=kwargs["model_id"],
+                model_supports_image=kwargs["include_image"],
+                structured_output=kwargs["structured_output"],
+                session_id=kwargs["session_id"], on_request=kwargs["on_request"],
+                on_observation=kwargs["on_observation"],
+                on_action_result=kwargs["on_action_result"],
+            )
+
+    root = Path(artifact_root)
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    run_dir = root / run_id
+    run_dir.mkdir(parents=True, exist_ok=False)
+    results: list[LiveEpisodeResult] = []
+    python_packages = {"python": platform.python_version(), "numpy": np.__version__}
+    try:
+        import pybullet
+        python_packages["pybullet"] = getattr(pybullet, "__version__", "installed")
+    except ImportError:
+        python_packages["pybullet"] = "not-importable"
+    for model in model_list:
+        for scenario in scenario_list:
+            for seed in seed_list:
+                episode_started = time.perf_counter()
+                modality = modality_by_model[model]
+                episode_dir = run_dir / _safe_component(model) / _safe_component(scenario) / f"seed-{seed}"
+                manifest = {
+                    "run_id": run_id,
+                    "started_at_utc": datetime.now(timezone.utc).isoformat(),
+                    "model": model,
+                    "model_id": model_ids.get(model, model),
+                    "input_modality": modality,
+                    "task": task_factory(scenario, seed),
+                    "scenario": scenario,
+                    "seed": seed,
+                    "variation_cm": variation_cm,
+                    "max_turns": max_turns,
+                    "structured_output": structured.get(model, True),
+                    "prompt_version": "bounded-rgbd-next-action-v2",
+                    "endpoint_host": urlparse(endpoint).hostname,
+                    "git_revision": _git_revision(),
+                    "versions": python_packages,
+                }
+                artifacts = EpisodeArtifacts(episode_dir, manifest)
+                try:
+                    returned = episode_runner(
+                        model_id=model_ids.get(model, model),
+                        task=manifest["task"],
+                        scenario=scenario,
+                        seed=seed,
+                        variation_cm=variation_cm,
+                        max_turns=max_turns,
+                        include_image="image" in modality.lower() or "rgb" in modality.lower(),
+                        structured_output=structured.get(model, True),
+                        session_id=f"roboarm-eval-{run_id}-{uuid.uuid4().hex}",
+                        on_observation=artifacts.record_observation,
+                        on_request=artifacts.on_request,
+                        on_action_result=artifacts.on_action_result,
+                    )
+                    if isinstance(returned, Mapping):
+                        outcome = returned
+                    elif hasattr(returned, "__dataclass_fields__"):
+                        outcome = asdict(returned)
+                    else:
+                        outcome = {"value": returned}
+                    success = bool(outcome.get("success", False))
+                    error = None
+                    artifacts.finish(success=success, outcome=outcome,
+                                     wall_seconds=time.perf_counter() - episode_started)
+                except Exception as exc:
+                    if not continue_after_error:
+                        artifacts.finish(success=False, outcome={}, error=f"{type(exc).__name__}: {exc}",
+                                         wall_seconds=time.perf_counter() - episode_started)
+                        raise
+                    success = False
+                    error = f"{type(exc).__name__}: {exc}"
+                    artifacts.finish(success=False, outcome={}, error=error,
+                                     wall_seconds=time.perf_counter() - episode_started)
+                results.append(LiveEpisodeResult(model, model_ids.get(model, model), scenario, seed, modality, success,
+                                                 str(episode_dir), error, time.perf_counter() - episode_started))
+
+    report = LiveMatrixReport(run_id, tuple(results))
+    _write_json(run_dir / "summary.json", {
+        "run_id": run_id,
+        "models": model_list,
+        "scenarios": scenario_list,
+        "seeds": seed_list,
+        "episode_count": len(results),
+        "success_rate_by_model": report.success_rate_by_model,
+        "metrics_by_model_scenario": report.metrics_by_model_scenario,
+        "episodes": report.episodes,
+    })
+    return report
+
+
+def main() -> None:
+    """Small paired live pilot using all currently listed free chat models."""
+    from benchmarks.model_catalog import ModelCandidate, discover_free_models
+    from roboarm.scenarios import make_scenario
+
+    parser = argparse.ArgumentParser(description="Paired live OpenCode Go model evaluation in RoboArm")
+    parser.add_argument("--scenario", action="append", choices=("two_object_sort", "four_object_clutter", "tall_and_short",
+                        "occluded_pair", "edge_to_edge", "dense_cluster", "height_variety"),
+                        help="scenario to evaluate; repeat as needed")
+    parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--seed-start", type=int, default=0)
+    parser.add_argument("--variation-cm", type=float, default=2.0)
+    parser.add_argument("--max-turns", type=int, default=12)
+    parser.add_argument("--artifact-root", type=Path, default=Path("artifacts/live-evaluation"))
+    parser.add_argument("--include-muse", action="store_true",
+                        help="add image-capable Muse Ember 1.1 (may use paid allowance)")
+    parser.add_argument("--model", action="append",
+                        help="run an explicit image-capable model ID instead of catalog-discovered free image models")
+    args = parser.parse_args()
+    if args.repeats < 1 or args.max_turns < 1 or not 0 <= args.variation_cm <= 6:
+        parser.error("repeats/max-turns must be positive and variation-cm must be in [0, 6]")
+
+    # VLA capability evaluation requires an image-capable endpoint. Keep the
+    # catalog parser broad for reporting, but exclude text-only candidates from
+    # every runnable matrix.
+    free_models = tuple(item for item in discover_free_models() if item.supports_image)
+    if args.model:
+        by_id = {item.model_id: item for item in free_models}
+        candidates = []
+        for model_id in args.model:
+            if model_id == "muse-ember-1.1":
+                candidates.append(ModelCandidate(model_id, "Muse Ember 1.1", ("text", "image/png"), True, .07, .35))
+            elif model_id in by_id:
+                candidate = by_id[model_id]
+                if not candidate.supports_image:
+                    parser.error(f"model {model_id!r} is text-only; image input is required for VLA evaluation")
+                candidates.append(candidate)
+            else:
+                parser.error(f"model {model_id!r} is not a current free model; use --include-muse for Muse")
+    else:
+        candidates = list(free_models)
+    if args.include_muse and "muse-ember-1.1" not in {item.model_id for item in candidates}:
+        candidates.append(ModelCandidate("muse-ember-1.1", "Muse Ember 1.1", ("text", "image/png"), True, .07, .35))
+    if not candidates:
+        parser.error("the live Go catalog returned no active free image-capable chat models; use --include-muse to run Muse Ember 1.1")
+
+    labels: list[str] = []
+    model_ids: dict[str, str] = {}
+    modalities: dict[str, str] = {}
+    structured: dict[str, bool] = {}
+    for candidate in candidates:
+        model_id = candidate.model_id
+        if model_id == "muse-ember-1.1":
+            label = f"{model_id}:rgb"
+            labels.append(label)
+            model_ids[label] = model_id
+            modalities[label] = "rgb+sensor_summary"
+            structured[label] = candidate.structured_output
+        else:
+            labels.append(model_id)
+            model_ids[model_id] = model_id
+            modalities[model_id] = "rgb+sensor_summary" if candidate.supports_image else "sensor_summary_only"
+            structured[model_id] = candidate.structured_output
+
+    scenarios = tuple(args.scenario or ("two_object_sort", "dense_cluster"))
+    seeds = tuple(range(args.seed_start, args.seed_start + args.repeats))
+    max_calls = len(labels) * len(scenarios) * len(seeds) * args.max_turns
+    print(f"models={len(labels)} scenarios={len(scenarios)} seeds={len(seeds)} "
+          f"max_policy_calls={max_calls} max_turns={args.max_turns}")
+    for label in labels:
+        print(f"candidate={label} api_model={model_ids[label]} input={modalities[label]} "
+              f"structured_output={structured[label]}")
+
+    def task_factory(scenario: str, seed: int) -> str:
+        scene = make_scenario(scenario, seed, args.variation_cm)
+        target = next(item for item in scene.objects if item[0] == scene.target_id)
+        return (f"Pick up the {target[1]} cube named {target[0]} and place it at "
+                f"x={scene.goal_xy_cm[0]:.1f} cm, y={scene.goal_xy_cm[1]:.1f} cm. "
+                "Use the camera and metric sensor summary; verify completion after release.")
+
+    report = run_live_matrix(
+        models=labels,
+        scenarios=scenarios,
+        seeds=seeds,
+        artifact_root=args.artifact_root,
+        task_factory=task_factory,
+        modality_by_model=modalities,
+        structured_output_by_model=structured,
+        model_ids_by_label=model_ids,
+        variation_cm=args.variation_cm,
+        max_turns=args.max_turns,
+    )
+    for model, rate in sorted(report.success_rate_by_model.items()):
+        print(f"model={model} success_rate={rate:.3f}")
+        for scenario, metrics in report.metrics_by_model_scenario[model].items():
+            print(f"  scenario={scenario} successes={metrics['successes']}/{metrics['episodes']} "
+                  f"rate={metrics['success_rate']:.3f} Wilson95=[{metrics['wilson_95_low']:.3f},"
+                  f"{metrics['wilson_95_high']:.3f}] mean_wall_s={metrics['mean_wall_seconds']:.2f}")
+    print(f"run_id={report.run_id} episodes={len(report.episodes)} artifacts={args.artifact_root / report.run_id}")
+
+
+if __name__ == "__main__":
+    main()

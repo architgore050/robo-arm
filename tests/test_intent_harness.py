@@ -50,7 +50,10 @@ class IntentHarnessTests(unittest.TestCase):
     @patch.object(intent.urllib.request, "urlopen")
     def test_retry_transient_status_and_include_compact_history(self, urlopen, clock):
         urlopen.side_effect = [urllib.error.HTTPError("url", 503, "busy", {}, None), response({"kind": "gripper", "state": "open"})]
-        action = intent.choose_action("sort", observation(), [f"turn {i}" for i in range(8)])
+        action = intent.choose_action(
+            "sort", observation(), [f"turn {i}" for i in range(8)],
+            model_id="muse-ember-1.1", include_image=True,
+        )
         self.assertEqual(action.kind, "gripper")
         self.assertEqual(urlopen.call_count, 2)
         self.assertEqual(urlopen.call_args.kwargs["timeout"], intent.REQUEST_TIMEOUT_SECONDS)
@@ -68,4 +71,25 @@ class IntentHarnessTests(unittest.TestCase):
             intent.choose_action("sort", observation())
         self.assertEqual(urlopen.call_count, intent.MAX_REQUEST_ATTEMPTS)
         self.assertEqual(clock.sleep.call_count, 1)
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test-secret"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_text_only_model_gets_sensor_summary_and_sanitized_request_trace(self, urlopen):
+        urlopen.return_value = response({"kind": "gripper", "state": "open"})
+        events = []
+        action = intent.choose_action(
+            "sort the blue cube", observation(), model_id="iceman-contributor-free",
+            include_image=False, structured_output=False, session_id="episode-session", on_request=events.append,
+        )
+        sent_request = urlopen.call_args.args[0]
+        payload = json.loads(sent_request.data)
+        self.assertEqual(payload["model"], "iceman-contributor-free")
+        self.assertNotIn("response_format", payload)
+        self.assertIsInstance(payload["messages"][1]["content"], str)
+        self.assertEqual(sent_request.get_header("X-opencode-session"), "episode-session")
+        self.assertEqual(action.state, "open")
+        self.assertEqual(events[0]["input_mode"], "sensor_summary_only")
+        self.assertEqual(events[0]["parsed_action"]["state"], "open")
+        self.assertNotIn("test-secret", json.dumps(events[0]))
+        self.assertNotIn("Authorization", events[0])
 

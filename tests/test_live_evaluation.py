@@ -1,0 +1,113 @@
+"""Artifact and matrix tests for live model evaluation (no network calls)."""
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from dataclasses import dataclass
+
+import numpy as np
+
+from benchmarks.live_evaluation import EpisodeArtifacts, run_live_matrix
+from roboarm.types import Action, ActionResult
+
+
+@dataclass(frozen=True)
+class FakeObjectEstimate:
+    object_id: str
+    color: str
+    x_cm: float
+    y_cm: float
+    height_cm: float
+    width_cm: float
+    confidence: float
+    depth_valid: bool
+    segmentation_id: int
+
+
+def observation(frame_id=1):
+    camera = SimpleNamespace(
+        width=2, height=2, near_m=.01, far_m=2., eye_m=(0., 0., 1.),
+        target_m=(0., 0., 0.), view_matrix=(), projection_matrix=(), fov_deg=60.,
+        table_z_m=.6, workspace_origin_m=(.15, -.3),
+    )
+    frame = SimpleNamespace(frame_id=frame_id, captured_at=1.5,
+                            rgb=np.zeros((2, 2, 3), dtype=np.uint8),
+                            depth_m=np.ones((2, 2), dtype=np.float32),
+                            segmentation_ids=np.zeros((2, 2), dtype=np.int32), camera=camera)
+    obj = FakeObjectEstimate("blue-cube", "blue", 10., 20., 5., 5., .9, True, 5)
+    return SimpleNamespace(frame=frame, objects=(obj,))
+
+
+class LiveEvaluationTests(unittest.TestCase):
+    def test_artifacts_store_sensor_arrays_and_sanitized_events(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            artifacts = EpisodeArtifacts(Path(tempdir) / "episode", {"model_id": "fake"})
+            saved = artifacts.record_observation(1, observation())
+            artifacts.record_model_event(1, {"latency_s": .1, "raw_response": "{}", "usage": {"total_tokens": 9}})
+            with self.assertRaisesRegex(ValueError, "credentials"):
+                artifacts.record_model_event(2, {"request": {"headers": {"authorization": "secret"}}})
+            artifacts.finish(success=True, outcome={"success": True})
+
+            with np.load(saved) as arrays:
+                self.assertEqual(arrays["rgb"].shape, (2, 2, 3))
+                self.assertEqual(arrays["depth_m"].shape, (2, 2))
+                self.assertEqual(arrays["segmentation_ids"].shape, (2, 2))
+            event_rows = [json.loads(line) for line in (Path(tempdir) / "episode" / "events.jsonl").read_text().splitlines()]
+            self.assertEqual([row["kind"] for row in event_rows], ["observation", "model_request", "episode_end"])
+            self.assertTrue((Path(tempdir) / "episode" / "result.json").is_file())
+
+    def test_matrix_pairs_tasks_across_models_and_records_failures(self):
+        calls = []
+
+        def episode_runner(**kwargs):
+            calls.append(kwargs)
+            kwargs["on_observation"](1, observation())
+            kwargs["on_request"]({"frame_id": 1, "latency_s": .2, "attempts": 1, "raw_response": "{}"})
+            kwargs["on_action_result"](1, Action("gripper", state="closed"), ActionResult(True, "contact"))
+            if kwargs["model_id"] == "broken":
+                raise RuntimeError("bad model response")
+            return {"success": kwargs["seed"] == 4, "distance_cm": 2.}
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            report = run_live_matrix(
+                models=("vision", "broken"), scenarios=("two_object_sort",), seeds=(4, 5),
+                artifact_root=tempdir, episode_runner=episode_runner,
+                task_factory=lambda scenario, seed: f"same task for {scenario}",
+                modality_by_model={"vision": "rgb+sensor_summary", "broken": "text+sensor_summary"},
+                model_ids_by_label={"vision": "vision-api-id"},
+            )
+            self.assertEqual(len(report.episodes), 4)
+            self.assertEqual(report.success_rate_by_model, {"broken": 0., "vision": .5})
+            metrics = report.metrics_by_model_scenario["vision"]["two_object_sort"]
+            self.assertEqual((metrics["episodes"], metrics["successes"]), (2, 1))
+            self.assertLess(metrics["wilson_95_low"], .5)
+            self.assertGreater(metrics["wilson_95_high"], .5)
+            self.assertEqual([call["include_image"] for call in calls], [True, True, False, False])
+            self.assertTrue(all(call["structured_output"] for call in calls))
+            self.assertEqual([call["task"] for call in calls], ["same task for two_object_sort"] * 4)
+            self.assertEqual([call["model_id"] for call in calls],
+                             ["vision-api-id", "vision-api-id", "broken", "broken"])
+            self.assertEqual(len({call["session_id"] for call in calls}), 4)
+            failed = next(row for row in report.episodes if row.model == "broken" and row.seed == 4)
+            self.assertEqual(failed.error, "RuntimeError: bad model response")
+            result_path = Path(failed.artifact_dir) / "result.json"
+            self.assertEqual(json.loads(result_path.read_text())["success"], False)
+            manifest = json.loads((Path(report.episodes[0].artifact_dir) / "manifest.json").read_text())
+            self.assertEqual(manifest["model_id"], "vision-api-id")
+            self.assertEqual(manifest["input_modality"], "rgb+sensor_summary")
+            self.assertNotIn("session_id", manifest)
+
+    def test_rejects_empty_matrix_or_missing_modality(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            for kwargs in (
+                {"models": (), "scenarios": ("two_object_sort",), "seeds": (0,), "modality_by_model": {}},
+                {"models": ("m",), "scenarios": ("two_object_sort",), "seeds": (0,), "modality_by_model": {}},
+            ):
+                with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                    run_live_matrix(artifact_root=tempdir, episode_runner=lambda **kw: {"success": True},
+                                    task_factory=lambda s, seed: "test", **kwargs)
+
+
+if __name__ == "__main__":
+    unittest.main()

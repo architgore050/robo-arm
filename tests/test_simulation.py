@@ -120,7 +120,10 @@ class ModelTurnTests(unittest.TestCase):
             with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}), \
                  patch.object(intent, "_SESSION_ID", "ses_test_sim_turn"), \
                  patch("roboarm.intent.urllib.request.urlopen", return_value=Response()) as call:
-                action = intent.choose_action("move blue to 40,40", observation)
+                action = intent.choose_action(
+                    "move blue to 40,40", observation,
+                    model_id="muse-ember-1.1", include_image=True,
+                )
             self.assertEqual((action.x_cm, action.y_cm, action.z_cm), (40, 40, 15))
             request = call.call_args.args[0]
             self.assertEqual(request.get_header("X-opencode-session"), "ses_test_sim_turn")

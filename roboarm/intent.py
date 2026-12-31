@@ -8,6 +8,7 @@ import urllib.request
 import uuid
 import zlib
 import time
+from dataclasses import asdict
 
 from .settings import API_KEY_ENV, BASE_URL, MODEL, MODEL_INPUT_MODALITIES, load_local_env
 from .types import Action, Observation
@@ -16,6 +17,7 @@ load_local_env()
 _SESSION_ID = os.getenv("OPENCODE_SESSION_ID", "").strip() or str(uuid.uuid4())
 REQUEST_TIMEOUT_SECONDS = 20
 MAX_REQUEST_ATTEMPTS = 2
+PROMPT_VERSION = "bounded-rgbd-next-action-v2"
 
 
 def _png_bytes(rgb) -> bytes:
@@ -28,10 +30,13 @@ def _png_bytes(rgb) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
 
 
-def choose_action(task: str, observation: Observation, history=()) -> Action | None:
+def choose_action(task: str, observation: Observation, history=(), *, model_id: str | None = None,
+                  include_image: bool | None = None, structured_output: bool = True,
+                  session_id: str | None = None, on_request=None) -> Action:
     """Ask the image-capable model for one next action from this camera frame."""
-    if "image" not in MODEL_INPUT_MODALITIES:
-        raise RuntimeError(f"configured OpenCode model {MODEL} does not declare image input support")
+    model_id = model_id or MODEL
+    if include_image is None:
+        include_image = "image" in MODEL_INPUT_MODALITIES
     load_local_env()
     key = os.getenv(API_KEY_ENV, "").strip()
     if not key:
@@ -56,29 +61,67 @@ def choose_action(task: str, observation: Observation, history=()) -> Action | N
         "{\"kind\":\"done\",\"object_id\":\"body-N\",\"goal_xy_cm\":[x,y]}. "
         "The simulator independently verifies this completion claim against physics state."
     )
-    b64 = base64.b64encode(_png_bytes(frame.rgb)).decode("ascii")
-    payload = {"model": MODEL, "messages": [
+    b64 = base64.b64encode(_png_bytes(frame.rgb)).decode("ascii") if include_image else None
+    payload = {"model": model_id, "messages": [
         {"role": "system", "content": prompt},
-        {"role": "user", "content": [{"type": "text", "text": json.dumps(summary)},
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}}]},
-    ], "response_format": {"type": "json_object"}}
+        {"role": "user", "content": ([{"type": "text", "text": json.dumps(summary)},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}}]
+            if include_image else json.dumps(summary))},
+    ]}
+    if structured_output:
+        payload["response_format"] = {"type": "json_object"}
+    request_trace = {
+        "model": model_id,
+        "prompt_version": PROMPT_VERSION,
+        "frame_id": frame.frame_id,
+        "input_mode": "rgb_plus_sensor_summary" if include_image else "sensor_summary_only",
+        "structured_output": structured_output,
+        "system_prompt": prompt,
+        "user_text": json.dumps(summary),
+        "sensor_summary": summary,
+        "raw_response": None,
+        "parsed_action": None,
+        "status_code": None,
+        "attempts": 0,
+        "latency_seconds": None,
+        "usage": None,
+        "error": None,
+    }
     request = urllib.request.Request(BASE_URL.rstrip("/") + "/chat/completions", data=json.dumps(payload).encode(), headers={
-        "Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": "roboarm-demo/1.0", "x-opencode-session": _SESSION_ID})
-    body = None
-    for attempt in range(MAX_REQUEST_ATTEMPTS):
-        try:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-                body = json.loads(response.read())
-            break
-        except urllib.error.HTTPError as exc:
-            if exc.code not in (429, 500, 502, 503, 504) or attempt + 1 == MAX_REQUEST_ATTEMPTS:
-                raise RuntimeError(f"OpenCode Go vision request failed (HTTP {exc.code})") from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
-            if attempt + 1 == MAX_REQUEST_ATTEMPTS:
-                raise RuntimeError(f"OpenCode vision action request failed after {MAX_REQUEST_ATTEMPTS} attempts: {exc}") from exc
-        time.sleep(0.25 * (attempt + 1))
+        "Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": "roboarm-demo/1.0",
+        "x-opencode-session": session_id or _SESSION_ID})
+    request_started = time.perf_counter()
     try:
-        result = json.loads(body["choices"][0]["message"]["content"])
+        body = None
+        last_error = None
+        for attempt in range(MAX_REQUEST_ATTEMPTS):
+            request_trace["attempts"] += 1
+            try:
+                with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                    status = getattr(response, "status", 200)
+                    request_trace["status_code"] = status if isinstance(status, int) else 200
+                    body = json.loads(response.read())
+                break
+            except urllib.error.HTTPError as exc:
+                request_trace["status_code"] = exc.code
+                last_error = exc
+                if exc.code not in (429, 500, 502, 503, 504) or attempt + 1 == MAX_REQUEST_ATTEMPTS:
+                    break
+            except (urllib.error.URLError, TimeoutError) as exc:
+                last_error = exc
+                if attempt + 1 == MAX_REQUEST_ATTEMPTS:
+                    break
+            time.sleep(0.25 * (attempt + 1))
+        request_trace["latency_seconds"] = time.perf_counter() - request_started
+        if body is None:
+            request_trace["error"] = str(last_error)
+            if isinstance(last_error, urllib.error.HTTPError):
+                raise RuntimeError(f"OpenCode Go vision request failed (HTTP {last_error.code})") from last_error
+            raise RuntimeError(f"OpenCode vision action request failed after {request_trace['attempts']} attempts: {last_error}") from last_error
+        request_trace["usage"] = body.get("usage")
+        message = body["choices"][0]["message"]["content"]
+        request_trace["raw_response"] = message
+        result = json.loads(message) if isinstance(message, str) else message
         kind = result["kind"]
         if kind == "done":
             object_id = str(result["object_id"])
@@ -88,14 +131,23 @@ def choose_action(task: str, observation: Observation, history=()) -> Action | N
             goal_x, goal_y = (float(value) for value in result["goal_xy_cm"])
             if not (0 <= goal_x <= 60 and 0 <= goal_y <= 60):
                 raise ValueError("completion target is outside the 60 x 60 cm workspace")
-            return Action("done", object_id=object_id, goal_xy_cm=(goal_x, goal_y))
-        if kind == "move":
+            action = Action("done", object_id=object_id, goal_xy_cm=(goal_x, goal_y))
+        elif kind == "move":
             x, y, z = (float(result[k]) for k in ("x_cm", "y_cm", "z_cm"))
             if not (0 <= x <= 60 and 0 <= y <= 60 and 0 <= z <= 30):
                 raise ValueError("model action is outside the simulation workspace")
-            return Action("move", x, y, z)
-        if kind == "gripper" and result["state"] in ("open", "closed"):
-            return Action("gripper", state=result["state"])
-        raise ValueError("unsupported action")
+            action = Action("move", x, y, z)
+        elif kind == "gripper" and result["state"] in ("open", "closed"):
+            action = Action("gripper", state=result["state"])
+        else:
+            raise ValueError("unsupported action")
+        request_trace["parsed_action"] = asdict(action)
+        return action
     except (KeyError, TypeError, ValueError, IndexError) as exc:
+        request_trace["error"] = str(exc)
         raise RuntimeError(f"model returned an invalid action: {exc}") from exc
+    finally:
+        if on_request is not None:
+            if request_trace["latency_seconds"] is None:
+                request_trace["latency_seconds"] = time.perf_counter() - request_started
+            on_request(request_trace)

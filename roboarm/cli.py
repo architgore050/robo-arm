@@ -1,6 +1,7 @@
 """Closed-loop language-to-action harness for the 3D simulated workspace."""
 import argparse
 import time
+from collections.abc import Callable
 
 from .intent import choose_action
 from .evaluation import evaluate_scenario, run_catalog
@@ -10,7 +11,10 @@ from .sim import TableSim
 from .verification import verify_placement
 
 
-def run(task: str, *, gui=False, max_turns=24, scenario="two_object_sort", seed=0, variation_cm=0.0, model=False):
+def run(task: str, *, gui=False, max_turns=24, scenario="two_object_sort", seed=0, variation_cm=0.0,
+        model=False, model_id=None, model_supports_image=None, structured_output=True,
+        session_id=None, on_request: Callable | None = None,
+        on_observation: Callable | None = None, on_action_result: Callable | None = None):
     if not model:
         outcome = evaluate_scenario(scenario, seed=seed, variation_cm=variation_cm, gui=gui)
         print(f"offline scenario={outcome.scenario} seed={outcome.seed} success={outcome.success} "
@@ -25,16 +29,27 @@ def run(task: str, *, gui=False, max_turns=24, scenario="two_object_sort", seed=
             started = time.perf_counter()
             phase = time.perf_counter()
             observation = perceive(sim.capture())
+            if on_observation is not None:
+                on_observation(turn, observation)
             perception_s = time.perf_counter() - phase
             objects = ", ".join(f"{o.color} id={o.segmentation_id}@({o.x_cm:.1f},{o.y_cm:.1f},{o.height_cm:.1f}cm)" for o in observation.objects)
             print(f"turn={turn} frame={observation.frame.frame_id} objects={objects or 'no objects'}")
             phase = time.perf_counter()
-            action = choose_action(task, observation, history)
+            action = choose_action(task, observation, history, model_id=model_id,
+                                   include_image=model_supports_image, structured_output=structured_output,
+                                   session_id=session_id, on_request=on_request)
             inference_s = time.perf_counter() - phase
             if action.kind == "done":
                 if action.object_id is None or action.goal_xy_cm is None:
                     raise RuntimeError("completion claim did not include an object id and target")
-                verification = verify_placement(sim, action.object_id, action.goal_xy_cm)
+                target = next(item for item in sim.objects if item.object_id == scene.target_id)
+                expected_visible_id = f"body-{target.body_id}"
+                if action.object_id != expected_visible_id:
+                    raise RuntimeError(f"model completion claim named {action.object_id}; task target is {expected_visible_id}")
+                if action.goal_xy_cm is None or ((action.goal_xy_cm[0] - scene.goal_xy_cm[0]) ** 2 +
+                        (action.goal_xy_cm[1] - scene.goal_xy_cm[1]) ** 2) ** 0.5 > 3:
+                    raise RuntimeError("model completion claim named a goal outside the task's 3 cm tolerance")
+                verification = verify_placement(sim, scene.target_id, scene.goal_xy_cm)
                 print(f"turn={turn} action=done verified={verification.success} detail={verification.detail} "
                       f"distance_cm={verification.distance_cm:.2f} perception_s={perception_s:.3f} "
                       f"inference_s={inference_s:.3f} total_s={time.perf_counter()-started:.3f}")
@@ -43,6 +58,8 @@ def run(task: str, *, gui=False, max_turns=24, scenario="two_object_sort", seed=
                 return verification
             phase = time.perf_counter()
             result = sim.execute(action)
+            if on_action_result is not None:
+                on_action_result(turn, action, result)
             simulation_s = time.perf_counter() - phase
             print(f"turn={turn} action={action} accepted={result.accepted} detail={result.detail} "
                   f"perception_s={perception_s:.3f} inference_s={inference_s:.3f} "
@@ -59,7 +76,7 @@ def run(task: str, *, gui=False, max_turns=24, scenario="two_object_sort", seed=
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Image-conditioned pick-and-place in a 3D Franka Panda simulation")
+    parser = argparse.ArgumentParser(description="LLM-controlled pick-and-place in a 3D Franka Panda simulation")
     parser.add_argument("task", nargs="?", default="pick up the blue cube and place it near x=42 cm, y=42 cm")
     parser.add_argument("--gui", action="store_true", help="show the PyBullet 3D workspace window")
     parser.add_argument("--max-turns", type=int, default=24)
