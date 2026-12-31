@@ -27,6 +27,7 @@ _SESSION_ID = os.getenv("OPENCODE_SESSION_ID", "").strip() or str(uuid.uuid4())
 REQUEST_TIMEOUT_SECONDS = 20
 MAX_REQUEST_ATTEMPTS = 3
 PROMPT_VERSION = "bounded-rgbd-next-action-v2"
+MAX_BATCH_ACTIONS = 5
 
 
 def _png_bytes(rgb) -> bytes:
@@ -39,10 +40,34 @@ def _png_bytes(rgb) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
 
 
-def choose_action(task: str, observation: Observation, history=(), *, model_id: str | None = None,
-                  include_image: bool | None = None, structured_output: bool | None = None,
-                  session_id: str | None = None, on_request=None) -> Action:
-    """Ask the image-capable model for one next action from this camera frame."""
+def _parse_action(result: dict, observation: Observation) -> Action:
+    if not isinstance(result, dict):
+        raise ValueError("each action must be a JSON object")
+    kind = result["kind"]
+    if kind == "done":
+        object_id = str(result["object_id"])
+        visible_ids = {o.object_id for o in observation.objects if o.depth_valid}
+        if object_id not in visible_ids:
+            raise ValueError("completion target must be currently visible with valid depth")
+        goal_x, goal_y = (float(value) for value in result["goal_xy_cm"])
+        if not (0 <= goal_x <= 60 and 0 <= goal_y <= 60):
+            raise ValueError("completion target is outside the 60 x 60 cm workspace")
+        return Action("done", object_id=object_id, goal_xy_cm=(goal_x, goal_y))
+    if kind == "move":
+        x, y, z = (float(result[k]) for k in ("x_cm", "y_cm", "z_cm"))
+        if not (0 <= x <= 60 and 0 <= y <= 60 and 0 <= z <= 30):
+            raise ValueError("model action is outside the simulation workspace")
+        return Action("move", x, y, z)
+    if kind == "gripper" and result["state"] in ("open", "closed"):
+        return Action("gripper", state=result["state"])
+    raise ValueError("unsupported action")
+
+
+def choose_actions(task: str, observation: Observation, history=(), *, model_id: str | None = None,
+                   include_image: bool | None = None, structured_output: bool | None = None,
+                   session_id: str | None = None, on_request=None,
+                   force_single: bool = False) -> tuple[Action, ...]:
+    """Ask for one action or a short sequential plan grounded in this observation."""
     model_id = model_id or MODEL
     if include_image is None:
         include_image = "image" in MODEL_INPUT_MODALITIES
@@ -63,26 +88,51 @@ def choose_action(task: str, observation: Observation, history=(), *, model_id: 
         "depth_units": "metres camera-space Z", "segmentation_ids": "PyBullet body IDs; -1 background",
         "eye_m": frame.camera.eye_m, "target_m": frame.camera.target_m,
         "near_m": frame.camera.near_m, "far_m": frame.camera.far_m}
+    auxiliary_frames = tuple(getattr(frame, "auxiliary_frames", ()))
+    auxiliary_cameras = [{
+        "frame_id": item.frame_id,
+        "captured_at": item.captured_at,
+        "width_px": item.camera.width,
+        "height_px": item.camera.height,
+        "eye_m": item.camera.eye_m,
+        "target_m": item.camera.target_m,
+    } for item in auxiliary_frames]
     summary = {"task": task, "recent_turns": list(history)[-6:], "camera": camera, "objects_from_rgbd_segmentation": details,
+        "additional_cameras": auxiliary_cameras,
         "action_limits": {"x_cm": [0, 60], "y_cm": [0, 60], "z_cm": [0, 30]}}
-    prompt = (
-        "Choose exactly one next action for the simulated Franka Panda using the current camera image and sensor summary. "
-        "Return JSON only: {\"kind\":\"move\",\"x_cm\":number,\"y_cm\":number,\"z_cm\":number} "
-        "or {\"kind\":\"gripper\",\"state\":\"open\"|\"closed\"}. Use only the observed object and task. "
-        "Do not invent object coordinates: use metric estimates from the sensor summary. Keep all moves inside stated bounds. "
-        "Use the latest camera image and sensor summary as the source of truth; recent history can be stale. "
-        "If recent history contains a rejected action or completion claim, use its feedback to replan and do not "
-        "repeat that rejected action or claim unchanged. "
-        "Only when the requested object is visibly released at the requested destination, return "
-        "{\"kind\":\"done\",\"object_id\":\"body-N\",\"goal_xy_cm\":[x,y]}. "
-        "The simulator independently verifies this completion claim against physics state."
+    action_schema = (
+        '{"kind":"move","x_cm":number,"y_cm":number,"z_cm":number}, '
+        '{"kind":"gripper","state":"open"|"closed"}, or '
+        f'{{"actions":[{{"kind":"move","x_cm":number,"y_cm":number,"z_cm":number}}, '
+        f'{{"kind":"gripper","state":"open"|"closed"}}, ...]}} with 1 to {MAX_BATCH_ACTIONS} actions'
     )
-    b64 = base64.b64encode(_png_bytes(frame.rgb)).decode("ascii") if include_image else None
+    prompt = "".join([
+        "Choose actions for the simulated Franka Panda using the current camera view(s) and sensor summary. ",
+        f"Return JSON only: {action_schema}. A batch is executed in order without another model call or image ",
+        "between its actions, so batch only short, predictable steps that do not need an intervening visual check. ",
+        "Use one action when uncertain or when you need to inspect the result. ",
+        "Use only the observed object and task. ",
+        "Do not invent object coordinates: use metric estimates from the sensor summary. Keep all moves inside stated bounds. ",
+        "Use the latest camera image and sensor summary as the source of truth; recent history can be stale. ",
+        "If recent history contains a rejected action or completion claim, use its feedback to replan and do not ",
+        "repeat that rejected action or claim unchanged. After a rejected action, return exactly one action, then wait ",
+        "for the next observation before batching again. ",
+        "Recovery mode: return exactly one action for this response. " if force_single else "",
+        "Only when the requested object is visibly released at the requested destination, return ",
+        "{\"kind\":\"done\",\"object_id\":\"body-N\",\"goal_xy_cm\":[x,y]}. ",
+        "The simulator independently verifies this completion claim against physics state. Completion claims are single actions.",
+    ])
+    image_frames = (frame, *auxiliary_frames)
+    image_payloads = [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," +
+            base64.b64encode(_png_bytes(item.rgb)).decode("ascii")}}
+        for item in image_frames
+    ] if include_image else []
+    user_content = ([{"type": "text", "text": json.dumps(summary)}, *image_payloads]
+                    if include_image else json.dumps(summary))
     payload = {"model": model_id, "messages": [
         {"role": "system", "content": prompt},
-        {"role": "user", "content": ([{"type": "text", "text": json.dumps(summary)},
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}}]
-            if include_image else json.dumps(summary))},
+        {"role": "user", "content": user_content},
     ]}
     if structured_output:
         payload["response_format"] = {"type": "json_object"}
@@ -90,7 +140,9 @@ def choose_action(task: str, observation: Observation, history=(), *, model_id: 
         "model": model_id,
         "prompt_version": PROMPT_VERSION,
         "frame_id": frame.frame_id,
-        "input_mode": "rgb_plus_sensor_summary" if include_image else "sensor_summary_only",
+        "input_mode": ("rgb_multi_view_plus_sensor_summary" if len(image_frames) > 1 else "rgb_plus_sensor_summary")
+            if include_image else "sensor_summary_only",
+        "view_count": len(image_frames) if include_image else 0,
         "structured_output": structured_output,
         "system_prompt": prompt,
         "user_text": json.dumps(summary),
@@ -144,27 +196,25 @@ def choose_action(task: str, observation: Observation, history=(), *, model_id: 
         message = body["choices"][0]["message"]["content"]
         request_trace["raw_response"] = message
         result = json.loads(message) if isinstance(message, str) else message
-        kind = result["kind"]
-        if kind == "done":
-            object_id = str(result["object_id"])
-            visible_ids = {o.object_id for o in observation.objects if o.depth_valid}
-            if object_id not in visible_ids:
-                raise ValueError("completion target must be currently visible with valid depth")
-            goal_x, goal_y = (float(value) for value in result["goal_xy_cm"])
-            if not (0 <= goal_x <= 60 and 0 <= goal_y <= 60):
-                raise ValueError("completion target is outside the 60 x 60 cm workspace")
-            action = Action("done", object_id=object_id, goal_xy_cm=(goal_x, goal_y))
-        elif kind == "move":
-            x, y, z = (float(result[k]) for k in ("x_cm", "y_cm", "z_cm"))
-            if not (0 <= x <= 60 and 0 <= y <= 60 and 0 <= z <= 30):
-                raise ValueError("model action is outside the simulation workspace")
-            action = Action("move", x, y, z)
-        elif kind == "gripper" and result["state"] in ("open", "closed"):
-            action = Action("gripper", state=result["state"])
+        if isinstance(result, dict) and "actions" in result:
+            if set(result) != {"actions"} or not isinstance(result["actions"], list):
+                raise ValueError("actions must be the only field and contain a JSON array")
+            raw_actions = result["actions"]
+            if not 1 <= len(raw_actions) <= MAX_BATCH_ACTIONS:
+                raise ValueError(f"action batch must contain 1 to {MAX_BATCH_ACTIONS} actions")
+            if force_single and len(raw_actions) != 1:
+                raise ValueError("recovery mode requires exactly one action")
+            actions = tuple(_parse_action(item, observation) for item in raw_actions)
+            if any(item.kind == "done" for item in actions) and len(actions) != 1:
+                raise ValueError("completion claims must be a single-action response")
         else:
-            raise ValueError("unsupported action")
-        request_trace["parsed_action"] = asdict(action)
-        return action
+            actions = (_parse_action(result, observation),)
+        if force_single and len(actions) != 1:
+            raise ValueError("recovery mode requires exactly one action")
+        request_trace["parsed_actions"] = [asdict(item) for item in actions]
+        if len(actions) == 1:
+            request_trace["parsed_action"] = asdict(actions[0])
+        return actions
     except (KeyError, TypeError, ValueError, IndexError) as exc:
         request_trace["error"] = str(exc)
         raise RuntimeError(f"model returned an invalid action: {exc}") from exc
@@ -173,3 +223,11 @@ def choose_action(task: str, observation: Observation, history=(), *, model_id: 
             if request_trace["latency_seconds"] is None:
                 request_trace["latency_seconds"] = time.perf_counter() - request_started
             on_request(request_trace)
+
+
+def choose_action(task: str, observation: Observation, history=(), **kwargs) -> Action:
+    """Compatibility wrapper for callers that require one action per response."""
+    actions = choose_actions(task, observation, history, **kwargs)
+    if len(actions) != 1:
+        raise RuntimeError("model returned a batch; use choose_actions to preserve every action")
+    return actions[0]
