@@ -21,7 +21,7 @@ class LiveCliTests(unittest.TestCase):
         )
 
     @patch.object(harness, "verify_placement")
-    @patch.object(harness, "choose_action")
+    @patch.object(harness, "choose_actions")
     @patch.object(harness, "perceive")
     @patch.object(harness.TableSim, "from_scenario")
     def test_done_uses_body_id_for_target_and_scenario_goal_for_oracle(
@@ -29,7 +29,7 @@ class LiveCliTests(unittest.TestCase):
     ):
         from_scenario.return_value = self.sim
         perceive.return_value = self.observation
-        choose_action.return_value = Action("done", object_id="body-5", goal_xy_cm=(54, 8))
+        choose_action.return_value = (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),)
         verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
 
         result = cli.run("place blue at drop zone", model=True)
@@ -42,7 +42,7 @@ class LiveCliTests(unittest.TestCase):
         self.sim.close.assert_called_once()
 
     @patch.object(harness, "verify_placement")
-    @patch.object(harness, "choose_action")
+    @patch.object(harness, "choose_actions")
     @patch.object(harness, "perceive")
     @patch.object(harness.TableSim, "from_scenario")
     def test_done_cannot_choose_a_false_goal_for_the_oracle(
@@ -50,7 +50,7 @@ class LiveCliTests(unittest.TestCase):
     ):
         from_scenario.return_value = self.sim
         perceive.return_value = self.observation
-        choose_action.return_value = Action("done", object_id="body-5", goal_xy_cm=(20, 20))
+        choose_action.return_value = (Action("done", object_id="body-5", goal_xy_cm=(20, 20)),)
 
         with self.assertRaisesRegex(RuntimeError, "outside the task's 3 cm tolerance"):
             cli.run("place blue at drop zone", model=True, max_turns=2)
@@ -60,7 +60,7 @@ class LiveCliTests(unittest.TestCase):
         self.sim.close.assert_called_once()
 
     @patch.object(harness, "verify_placement")
-    @patch.object(harness, "choose_action")
+    @patch.object(harness, "choose_actions")
     @patch.object(harness, "perceive")
     @patch.object(harness.TableSim, "from_scenario")
     def test_rejected_grasp_is_reported_to_model_and_loop_recovers(
@@ -72,8 +72,8 @@ class LiveCliTests(unittest.TestCase):
             False, "grasp failed: gripper closed without contacting a scene object"
         )
         choose_action.side_effect = [
-            Action("gripper", state="closed"),
-            Action("done", object_id="body-5", goal_xy_cm=(54, 8)),
+            (Action("gripper", state="closed"),),
+            (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),),
         ]
         verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
         action_results = []
@@ -94,7 +94,7 @@ class LiveCliTests(unittest.TestCase):
         self.sim.close.assert_called_once()
 
     @patch.object(harness, "verify_placement")
-    @patch.object(harness, "choose_action")
+    @patch.object(harness, "choose_actions")
     @patch.object(harness, "perceive")
     @patch.object(harness.TableSim, "from_scenario")
     def test_ik_rejection_is_feedback_before_replanning(
@@ -106,8 +106,8 @@ class LiveCliTests(unittest.TestCase):
             False, "move failed: end-effector position error 4.4 cm exceeds 2.0 cm"
         )
         choose_action.side_effect = [
-            Action("move", 22, 22, 15),
-            Action("done", object_id="body-5", goal_xy_cm=(54, 8)),
+            (Action("move", 22, 22, 15),),
+            (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),),
         ]
         verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
 
@@ -119,7 +119,7 @@ class LiveCliTests(unittest.TestCase):
         verify_placement.assert_called_once()
 
     @patch.object(harness, "verify_placement")
-    @patch.object(harness, "choose_action")
+    @patch.object(harness, "choose_actions")
     @patch.object(harness, "perceive")
     @patch.object(harness.TableSim, "from_scenario")
     def test_failed_physics_verification_is_feedback_before_replanning(
@@ -128,8 +128,8 @@ class LiveCliTests(unittest.TestCase):
         from_scenario.return_value = self.sim
         perceive.return_value = self.observation
         choose_action.side_effect = [
-            Action("done", object_id="body-5", goal_xy_cm=(54, 8)),
-            Action("done", object_id="body-5", goal_xy_cm=(54, 8)),
+            (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),),
+            (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),),
         ]
         verify_placement.side_effect = [
             PlacementVerification(False, False, False, True, True, 12., "placement failed: released, at target"),
@@ -142,7 +142,80 @@ class LiveCliTests(unittest.TestCase):
         self.assertEqual(verify_placement.call_count, 2)
         self.assertIn("placement failed: released, at target", choose_action.call_args_list[1].args[2][-1])
 
-    @patch.object(harness, "choose_action", side_effect=RuntimeError("OpenCode vision action request failed after 3 attempts: timeout"))
+    @patch.object(harness, "verify_placement")
+    @patch.object(harness, "choose_actions")
+    @patch.object(harness, "perceive")
+    @patch.object(harness.TableSim, "from_scenario")
+    def test_batch_executes_actions_in_order_then_requests_fresh_observation(
+        self, from_scenario, perceive, choose_actions, verify_placement
+    ):
+        from_scenario.return_value = self.sim
+        perceive.return_value = self.observation
+        choose_actions.side_effect = [
+            (Action("move", 20, 20, 15), Action("gripper", state="closed"), Action("move", 20, 20, 5)),
+            (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),),
+        ]
+        self.sim.execute.return_value = ActionResult(True, "accepted")
+        verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
+        action_results = []
+
+        result = harness.run_episode(
+            "pick and place blue", max_turns=2,
+            on_action_result=lambda turn, action, action_result: action_results.append((turn, action)),
+        )
+
+        self.assertTrue(result.success)
+        self.assertEqual([call.args[0] for call in self.sim.execute.call_args_list], [
+            Action("move", 20, 20, 15), Action("gripper", state="closed"), Action("move", 20, 20, 5),
+        ])
+        self.assertEqual([item[0] for item in action_results], [1, 1, 1])
+        self.assertEqual(perceive.call_count, 2)
+        self.assertEqual(choose_actions.call_count, 2)
+        self.assertFalse(choose_actions.call_args_list[0].kwargs["force_single"])
+        self.assertFalse(choose_actions.call_args_list[1].kwargs["force_single"])
+        verify_placement.assert_called_once()
+
+    @patch.object(harness, "verify_placement")
+    @patch.object(harness, "choose_actions")
+    @patch.object(harness, "perceive")
+    @patch.object(harness.TableSim, "from_scenario")
+    def test_batch_stops_after_rejection_then_requires_single_step_recovery(
+        self, from_scenario, perceive, choose_actions, verify_placement
+    ):
+        from_scenario.return_value = self.sim
+        perceive.return_value = self.observation
+        plans = [
+            (Action("move", 20, 20, 15), Action("gripper", state="closed"), Action("move", 54, 8, 15)),
+            (Action("gripper", state="open"),),
+            (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),),
+        ]
+        policy_calls = []
+
+        def choose_plan(task, observation, history, **kwargs):
+            policy_calls.append((tuple(history), kwargs["force_single"]))
+            return plans[len(policy_calls) - 1]
+
+        choose_actions.side_effect = choose_plan
+        self.sim.execute.side_effect = [
+            ActionResult(True, "approached"),
+            ActionResult(False, "empty grasp"),
+            ActionResult(True, "gripper opened"),
+        ]
+        verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
+
+        result = harness.run_episode("pick and place blue", max_turns=3)
+
+        self.assertTrue(result.success)
+        self.assertEqual(self.sim.execute.call_count, 3)
+        self.assertEqual(choose_actions.call_count, 3)
+        self.assertTrue(policy_calls[1][1])
+        recovery_history = policy_calls[1][0]
+        self.assertIn("empty grasp", recovery_history[-1])
+        self.assertIn("approached", recovery_history[-2])
+        self.assertFalse(policy_calls[2][1])
+        verify_placement.assert_called_once()
+
+    @patch.object(harness, "choose_actions", side_effect=RuntimeError("OpenCode vision action request failed after 3 attempts: timeout"))
     @patch.object(harness, "perceive")
     @patch.object(harness.TableSim, "from_scenario")
     def test_provider_failure_remains_terminal(self, from_scenario, perceive, choose_action):
@@ -156,7 +229,7 @@ class LiveCliTests(unittest.TestCase):
         self.sim.close.assert_called_once()
 
     @patch.object(harness, "verify_placement")
-    @patch.object(harness, "choose_action")
+    @patch.object(harness, "choose_actions")
     @patch.object(harness, "perceive")
     @patch.object(harness.TableSim, "from_scenario")
     def test_rejected_completion_claim_is_feedback_before_replanning(
@@ -165,8 +238,8 @@ class LiveCliTests(unittest.TestCase):
         from_scenario.return_value = self.sim
         perceive.return_value = self.observation
         choose_action.side_effect = [
-            Action("done", object_id="body-5", goal_xy_cm=(20, 20)),
-            Action("done", object_id="body-5", goal_xy_cm=(54, 8)),
+            (Action("done", object_id="body-5", goal_xy_cm=(20, 20)),),
+            (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),),
         ]
         verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
         action_results = []
@@ -185,7 +258,7 @@ class LiveCliTests(unittest.TestCase):
         verify_placement.assert_called_once()
 
     @patch.object(harness, "verify_placement")
-    @patch.object(harness, "choose_action")
+    @patch.object(harness, "choose_actions")
     @patch.object(harness, "perceive")
     @patch.object(harness.TableSim, "from_scenario")
     def test_invalid_model_action_is_feedback_before_replanning(
@@ -195,7 +268,7 @@ class LiveCliTests(unittest.TestCase):
         perceive.return_value = self.observation
         choose_action.side_effect = [
             RuntimeError("model returned an invalid action: unsupported action"),
-            Action("done", object_id="body-5", goal_xy_cm=(54, 8)),
+            (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),),
         ]
         verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
         action_results = []

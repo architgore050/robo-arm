@@ -2,6 +2,7 @@
 import json
 import urllib.error
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from roboarm import intent
@@ -85,6 +86,71 @@ class IntentHarnessTests(unittest.TestCase):
         self.assertEqual(events[0]["retry_count"], 1)
         self.assertEqual(events[0]["attempt_errors"], ["TimeoutError: slow first response"])
         clock.sleep.assert_called_once_with(.5)
+
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_batched_actions_are_parsed_in_order(self, urlopen):
+        urlopen.return_value = response({"actions": [
+            {"kind": "move", "x_cm": 20, "y_cm": 20, "z_cm": 15},
+            {"kind": "gripper", "state": "closed"},
+        ]})
+        events = []
+        actions = intent.choose_actions("pick and grasp", observation(), on_request=events.append)
+        self.assertEqual([item.kind for item in actions], ["move", "gripper"])
+        self.assertEqual(actions[0].x_cm, 20)
+        self.assertEqual(actions[1].state, "closed")
+        self.assertEqual(events[0]["parsed_actions"][1]["kind"], "gripper")
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_batch_larger_than_limit_is_rejected(self, urlopen):
+        urlopen.return_value = response({"actions": [
+            {"kind": "gripper", "state": "open"}
+            for _ in range(intent.MAX_BATCH_ACTIONS + 1)
+        ]})
+        with self.assertRaisesRegex(RuntimeError, "action batch must contain"):
+            intent.choose_actions("sort", observation())
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_multiview_payload_sends_primary_and_auxiliary_rgb(self, urlopen):
+        urlopen.return_value = response({"kind": "gripper", "state": "open"})
+        primary = observation().frame
+        auxiliary = SimpleNamespace(
+            frame_id=8,
+            captured_at=2.,
+            rgb=primary.rgb,
+            camera=primary.camera,
+        )
+        frame = SimpleNamespace(
+            frame_id=primary.frame_id,
+            captured_at=primary.captured_at,
+            rgb=primary.rgb,
+            camera=primary.camera,
+            auxiliary_frames=(auxiliary,),
+        )
+        events = []
+        intent.choose_actions(
+            "grasp", SimpleNamespace(frame=frame, objects=()), on_request=events.append
+        )
+        payload = json.loads(urlopen.call_args.args[0].data)
+        content = payload["messages"][1]["content"]
+        self.assertEqual(sum(item["type"] == "image_url" for item in content), 2)
+        summary = json.loads(content[0]["text"])
+        self.assertEqual(len(summary["additional_cameras"]), 1)
+        self.assertEqual(events[0]["input_mode"], "rgb_multi_view_plus_sensor_summary")
+        self.assertEqual(events[0]["view_count"], 2)
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_recovery_mode_rejects_a_multi_action_response(self, urlopen):
+        urlopen.return_value = response({"actions": [
+            {"kind": "gripper", "state": "open"},
+            {"kind": "move", "x_cm": 20, "y_cm": 20, "z_cm": 15},
+        ]})
+        with self.assertRaisesRegex(RuntimeError, "recovery mode requires exactly one action"):
+            intent.choose_actions("recover", observation(), force_single=True)
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test-secret"})
     @patch.object(intent.urllib.request, "urlopen")
