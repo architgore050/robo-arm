@@ -35,9 +35,9 @@ class SimulationTests(unittest.TestCase):
         initial = self.sim.capture()
         self.assertEqual(len(initial.auxiliary_frames), 1)
         wrist = initial.auxiliary_frames[0]
-        self.assertEqual(wrist.rgb.shape, (120, 160, 3))
-        self.assertEqual(wrist.depth_m.shape, (120, 160))
-        self.assertEqual(wrist.segmentation_ids.shape, (120, 160))
+        self.assertEqual(wrist.rgb.shape, (240, 320, 3))
+        self.assertEqual(wrist.depth_m.shape, (240, 320))
+        self.assertEqual(wrist.segmentation_ids.shape, (240, 320))
         self.assertTrue(np.isfinite(wrist.depth_m).all())
         self.assertNotEqual(wrist.camera.eye_m, initial.camera.eye_m)
         initial_eye = wrist.camera.eye_m
@@ -65,7 +65,8 @@ class SimulationTests(unittest.TestCase):
 
         # Stage, then hover directly over the tall target: the arm itself
         # blocks the fixed top-down camera, but the gripper-mounted view
-        # stays angled behind the fingers and keeps the target in frame.
+        # beside the hand, looking along the approach axis, keeps the
+        # target (and fingertips) in frame.
         # Staging is load-bearing: a direct home -> (42, 42, 15) move misses
         # the IK tolerance, so both moves assert acceptance below.
         for pose in ((30, 30, 25), (42, 42, 15)):
