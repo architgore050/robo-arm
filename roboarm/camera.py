@@ -19,6 +19,23 @@ class BulletCamera:
         self.info = CameraInfo(width, height, near_m, far_m, tuple(view), tuple(projection), tuple(eye), tuple(target), fov_deg, 0.625, (0.15, -0.3))
         self.frame_id = 0
 
+    def set_pose(self, eye, target, up=(0, 1, 0)) -> None:
+        """Update camera extrinsics while preserving its calibrated intrinsics."""
+        view = self.p.computeViewMatrix(eye, target, up)
+        self.info = CameraInfo(
+            self.info.width,
+            self.info.height,
+            self.info.near_m,
+            self.info.far_m,
+            tuple(view),
+            self.info.projection_matrix,
+            tuple(eye),
+            tuple(target),
+            self.info.fov_deg,
+            self.info.table_z_m,
+            self.info.workspace_origin_m,
+        )
+
     def capture(self) -> CameraFrame:
         p = self.p
         result = p.getCameraImage(self.width, self.height, self.info.view_matrix,

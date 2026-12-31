@@ -98,6 +98,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "target_m": item.camera.target_m,
     } for item in auxiliary_frames]
     summary = {"task": task, "recent_turns": list(history)[-6:], "camera": camera, "objects_from_rgbd_segmentation": details,
+        "image_order": ["workspace_camera", *[f"auxiliary_camera_{index}" for index in range(len(auxiliary_frames))]],
         "additional_cameras": auxiliary_cameras,
         "action_limits": {"x_cm": [0, 60], "y_cm": [0, 60], "z_cm": [0, 30]}}
     action_schema = (
@@ -108,6 +109,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
     )
     prompt = "".join([
         "Choose actions for the simulated Franka Panda using the current camera view(s) and sensor summary. ",
+        "Images follow image_order: the fixed workspace camera first, then each additional (auxiliary) camera in order. ",
         f"Return JSON only: {action_schema}. A batch is executed in order without another model call or image ",
         "between its actions, so batch only short, predictable steps that do not need an intervening visual check. ",
         "Use one action when uncertain or when you need to inspect the result. ",

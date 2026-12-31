@@ -25,7 +25,7 @@ class FakeObjectEstimate:
     segmentation_id: int
 
 
-def observation(frame_id=1):
+def observation(frame_id=1, auxiliary_frames=()):
     camera = SimpleNamespace(
         width=2, height=2, near_m=.01, far_m=2., eye_m=(0., 0., 1.),
         target_m=(0., 0., 0.), view_matrix=(), projection_matrix=(), fov_deg=60.,
@@ -34,7 +34,8 @@ def observation(frame_id=1):
     frame = SimpleNamespace(frame_id=frame_id, captured_at=1.5,
                             rgb=np.zeros((2, 2, 3), dtype=np.uint8),
                             depth_m=np.ones((2, 2), dtype=np.float32),
-                            segmentation_ids=np.zeros((2, 2), dtype=np.int32), camera=camera)
+                            segmentation_ids=np.zeros((2, 2), dtype=np.int32), camera=camera,
+                            auxiliary_frames=tuple(auxiliary_frames))
     obj = FakeObjectEstimate("blue-cube", "blue", 10., 20., 5., 5., .9, True, 5)
     return SimpleNamespace(frame=frame, objects=(obj,))
 
@@ -43,7 +44,18 @@ class LiveEvaluationTests(unittest.TestCase):
     def test_artifacts_store_sensor_arrays_and_sanitized_events(self):
         with tempfile.TemporaryDirectory() as tempdir:
             artifacts = EpisodeArtifacts(Path(tempdir) / "episode", {"model_id": "fake"})
-            saved = artifacts.record_observation(1, observation())
+            camera = SimpleNamespace(
+                width=1, height=1, near_m=.01, far_m=.8, eye_m=(.1, .2, .3),
+                target_m=(.1, .2, .2), view_matrix=(1.,), projection_matrix=(2.,),
+                fov_deg=78., table_z_m=.6, workspace_origin_m=(.15, -.3),
+            )
+            wrist = SimpleNamespace(
+                frame_id=7, captured_at=1.6, camera=camera,
+                rgb=np.full((1, 1, 3), 4, dtype=np.uint8),
+                depth_m=np.full((1, 1), .3, dtype=np.float32),
+                segmentation_ids=np.full((1, 1), 5, dtype=np.int32),
+            )
+            saved = artifacts.record_observation(1, observation(auxiliary_frames=(wrist,)))
             artifacts.record_model_event(1, {"latency_s": .1, "raw_response": "{}", "usage": {"total_tokens": 9}})
             with self.assertRaisesRegex(ValueError, "credentials"):
                 artifacts.record_model_event(2, {"request": {"headers": {"authorization": "secret"}}})
@@ -53,9 +65,25 @@ class LiveEvaluationTests(unittest.TestCase):
                 self.assertEqual(arrays["rgb"].shape, (2, 2, 3))
                 self.assertEqual(arrays["depth_m"].shape, (2, 2))
                 self.assertEqual(arrays["segmentation_ids"].shape, (2, 2))
+                self.assertEqual(arrays["auxiliary_0_rgb"].shape, (1, 1, 3))
+                self.assertEqual(arrays["auxiliary_0_depth_m"].shape, (1, 1))
+                self.assertEqual(arrays["auxiliary_0_segmentation_ids"].shape, (1, 1))
+            summary = json.loads(saved.with_suffix(".json").read_text())
+            self.assertEqual(summary["auxiliary_cameras"][0]["frame_id"], 7)
             event_rows = [json.loads(line) for line in (Path(tempdir) / "episode" / "events.jsonl").read_text().splitlines()]
             self.assertEqual([row["kind"] for row in event_rows], ["observation", "model_request", "episode_end"])
             self.assertTrue((Path(tempdir) / "episode" / "result.json").is_file())
+
+    def test_artifacts_accept_legacy_frame_without_auxiliary_frames(self):
+        legacy = observation()
+        del legacy.frame.auxiliary_frames
+        with tempfile.TemporaryDirectory() as tempdir:
+            artifacts = EpisodeArtifacts(Path(tempdir) / "episode", {"model_id": "fake"})
+            saved = artifacts.record_observation(1, legacy)
+            with np.load(saved) as arrays:
+                self.assertEqual(sorted(arrays.files), ["depth_m", "rgb", "segmentation_ids"])
+            summary = json.loads(saved.with_suffix(".json").read_text())
+            self.assertEqual(summary["auxiliary_cameras"], [])
 
     def test_matrix_pairs_tasks_across_models_and_records_failures(self):
         calls = []

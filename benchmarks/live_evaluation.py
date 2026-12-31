@@ -86,22 +86,34 @@ def _termination_category(error: str | None, success: bool) -> str:
 def _observation_summary(observation: Any) -> dict[str, Any]:
     frame = observation.frame
     cam = frame.camera
+
+    def camera_details(info: Any) -> dict[str, Any]:
+        return {
+            "width": info.width,
+            "height": info.height,
+            "near_m": info.near_m,
+            "far_m": info.far_m,
+            "eye_m": info.eye_m,
+            "target_m": info.target_m,
+            "view_matrix": info.view_matrix,
+            "projection_matrix": info.projection_matrix,
+            "fov_deg": info.fov_deg,
+            "table_z_m": info.table_z_m,
+            "workspace_origin_m": info.workspace_origin_m,
+        }
+
     return {
         "frame_id": frame.frame_id,
         "captured_at": frame.captured_at,
-        "camera": {
-            "width": cam.width,
-            "height": cam.height,
-            "near_m": cam.near_m,
-            "far_m": cam.far_m,
-            "eye_m": cam.eye_m,
-            "target_m": cam.target_m,
-            "view_matrix": cam.view_matrix,
-            "projection_matrix": cam.projection_matrix,
-            "fov_deg": cam.fov_deg,
-            "table_z_m": cam.table_z_m,
-            "workspace_origin_m": cam.workspace_origin_m,
-        },
+        "camera": camera_details(cam),
+        "auxiliary_cameras": [
+            {
+                "frame_id": auxiliary.frame_id,
+                "captured_at": auxiliary.captured_at,
+                "camera": camera_details(auxiliary.camera),
+            }
+            for auxiliary in getattr(frame, "auxiliary_frames", ()) or ()
+        ],
         "objects": [asdict(item) for item in observation.objects],
     }
 
@@ -134,10 +146,17 @@ class EpisodeArtifacts:
         self._frame_turn[frame.frame_id] = turn
         stem = f"turn-{turn:03d}-{_safe_component(stage)}"
         sensor_path = self.directory / f"{stem}.npz"
-        np.savez_compressed(sensor_path,
-                            rgb=np.asarray(frame.rgb, dtype=np.uint8),
-                            depth_m=np.asarray(frame.depth_m, dtype=np.float32),
-                            segmentation_ids=np.asarray(frame.segmentation_ids, dtype=np.int32))
+        sensor_arrays = {
+            "rgb": np.asarray(frame.rgb, dtype=np.uint8),
+            "depth_m": np.asarray(frame.depth_m, dtype=np.float32),
+            "segmentation_ids": np.asarray(frame.segmentation_ids, dtype=np.int32),
+        }
+        for index, auxiliary in enumerate(getattr(frame, "auxiliary_frames", ()) or ()):
+            prefix = f"auxiliary_{index}"
+            sensor_arrays[f"{prefix}_rgb"] = np.asarray(auxiliary.rgb, dtype=np.uint8)
+            sensor_arrays[f"{prefix}_depth_m"] = np.asarray(auxiliary.depth_m, dtype=np.float32)
+            sensor_arrays[f"{prefix}_segmentation_ids"] = np.asarray(auxiliary.segmentation_ids, dtype=np.int32)
+        np.savez_compressed(sensor_path, **sensor_arrays)
         summary_path = self.directory / f"{stem}.json"
         summary = _observation_summary(observation)
         _write_json(summary_path, summary)
