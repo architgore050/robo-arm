@@ -1,6 +1,7 @@
 """Perception-conditioned, bounded next-action decisions through OpenCode Go."""
 import base64
 import json
+import http.client
 import os
 import struct
 import urllib.error
@@ -24,7 +25,7 @@ from .types import Action, Observation
 load_local_env()
 _SESSION_ID = os.getenv("OPENCODE_SESSION_ID", "").strip() or str(uuid.uuid4())
 REQUEST_TIMEOUT_SECONDS = 20
-MAX_REQUEST_ATTEMPTS = 2
+MAX_REQUEST_ATTEMPTS = 3
 PROMPT_VERSION = "bounded-rgbd-next-action-v2"
 
 
@@ -95,6 +96,8 @@ def choose_action(task: str, observation: Observation, history=(), *, model_id: 
         "parsed_action": None,
         "status_code": None,
         "attempts": 0,
+        "attempt_errors": [],
+        "retry_count": 0,
         "latency_seconds": None,
         "usage": None,
         "error": None,
@@ -117,13 +120,17 @@ def choose_action(task: str, observation: Observation, history=(), *, model_id: 
             except urllib.error.HTTPError as exc:
                 request_trace["status_code"] = exc.code
                 last_error = exc
+                request_trace["attempt_errors"].append(f"HTTP {exc.code}: {exc.reason}")
                 if exc.code not in (429, 500, 502, 503, 504) or attempt + 1 == MAX_REQUEST_ATTEMPTS:
                     break
-            except (urllib.error.URLError, TimeoutError) as exc:
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
                 last_error = exc
+                reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                request_trace["attempt_errors"].append(f"{type(reason).__name__}: {reason}")
                 if attempt + 1 == MAX_REQUEST_ATTEMPTS:
                     break
-            time.sleep(0.25 * (attempt + 1))
+            request_trace["retry_count"] += 1
+            time.sleep(min(2.0, 0.5 * (2 ** attempt)))
         request_trace["latency_seconds"] = time.perf_counter() - request_started
         if body is None:
             request_trace["error"] = str(last_error)

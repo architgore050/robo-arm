@@ -63,7 +63,7 @@ class LiveEvaluationTests(unittest.TestCase):
         def episode_runner(**kwargs):
             calls.append(kwargs)
             kwargs["on_observation"](1, observation())
-            kwargs["on_request"]({"frame_id": 1, "latency_s": .2, "attempts": 1, "raw_response": "{}"})
+            kwargs["on_request"]({"frame_id": 1, "latency_s": .2, "attempts": 2, "retry_count": 1, "raw_response": "{}"})
             kwargs["on_action_result"](1, Action("gripper", state="closed"), ActionResult(True, "contact"))
             if kwargs["model_id"] == "broken":
                 raise RuntimeError("bad model response")
@@ -83,6 +83,9 @@ class LiveEvaluationTests(unittest.TestCase):
             self.assertEqual((metrics["episodes"], metrics["successes"]), (2, 1))
             self.assertLess(metrics["wilson_95_low"], .5)
             self.assertGreater(metrics["wilson_95_high"], .5)
+            self.assertEqual(metrics["model_requests"], 2)
+            self.assertEqual(metrics["request_retries"], 2)
+            self.assertEqual(metrics["accepted_actions"], 2)
             self.assertTrue(all(call["include_image"] for call in calls))
             self.assertTrue(all(call["structured_output"] for call in calls))
             self.assertEqual([call["task"] for call in calls], ["same task for two_object_sort"] * 4)
@@ -92,7 +95,11 @@ class LiveEvaluationTests(unittest.TestCase):
             failed = next(row for row in report.episodes if row.model == "broken" and row.seed == 4)
             self.assertEqual(failed.error, "RuntimeError: bad model response")
             result_path = Path(failed.artifact_dir) / "result.json"
-            self.assertEqual(json.loads(result_path.read_text())["success"], False)
+            failed_result = json.loads(result_path.read_text())
+            self.assertFalse(failed_result["success"])
+            self.assertEqual(failed_result["model_requests"], 1)
+            self.assertEqual(failed_result["request_retries"], 1)
+            self.assertEqual(failed_result["accepted_actions"], 1)
             manifest = json.loads((Path(report.episodes[0].artifact_dir) / "manifest.json").read_text())
             self.assertEqual(manifest["model_id"], "vision-api-id")
             self.assertEqual(manifest["input_modality"], "rgb+sensor_summary")

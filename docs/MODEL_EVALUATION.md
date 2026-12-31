@@ -16,12 +16,13 @@ seeded scene. The oracle uses the scenario's fixed target object and goal
 coordinate, then checks actual Bullet position, release, table support, and
 stationarity. A model's `done` response or claimed goal cannot set the oracle.
 
-The first pass should be a small paired pilot (one or two seeds across a
-simple scene and a clutter/occlusion scene), with at most 12 model calls per
-episode. Expand the fixed seed bank only after the request path, reset, artifacts,
-and scorer have been checked. A call limit is reported as truncation/failure;
-transport retries are recorded separately and do not increase the policy's
-action budget.
+The full live suite runs all seven native scenarios over three paired seeds
+(21 episodes per image-capable model) with at most 12 policy turns per episode.
+Use repeated `--scenario` arguments and `--repeats` for a smaller diagnostic
+pilot. A call limit is reported as truncation/failure; transport retries are
+recorded separately and do not increase the policy's action budget. Connection,
+read-timeout, rate-limit, and selected server failures get three bounded
+attempts with exponential backoff; every attempt and retry count is preserved.
 
 VLA evaluation requires RGB image input. On 2026-12-31 the public free catalog
 listed `beam-contributor` and `iceman-contributor-free`; both are text-only and
@@ -61,18 +62,21 @@ metadata includes model IDs, modality, cost, and Go availability.
 Keep environment, prompt, model ID, image input, action limit, timeout, retry
 policy, seeds, and simulator version fixed and recorded.
 
-Run the small paired pilot with the live harness:
+Run the full seven-scenario, three-seed image-conditioned suite:
 
 ```sh
-python -m benchmarks.live_evaluation --include-muse \
-  --scenario two_object_sort --scenario dense_cluster \
-  --repeats 2 --seed-start 20 --variation-cm 2 --max-turns 12 \
+.venv/bin/python -m benchmarks.live_evaluation --include-muse \
+  --seed-start 20 --variation-cm 2 --max-turns 12 \
   --artifact-root artifacts/live-evaluation
 ```
 
-The runner prints a preflight upper bound on model calls, then task-wise Wilson
-95% intervals and mean episode wall time. A two-seed interval is intentionally
-wide and is only a pilot; it cannot establish a close winner.
+For a shorter diagnostic pilot, pass two scenarios and two seeds explicitly.
+The runner prints the episode count and policy-call upper bound before running,
+then per-scenario successes/denominators, Wilson 95% intervals, request count,
+retry count, accepted actions, and mean episode time. Each episode has a JSONL
+detail row with its error class and raw error text; `summary.json` and
+`result.json` preserve the structured measurements. Three seeds per task are
+still a screening run, not enough to claim a close model winner.
 
 ### Saved episode artifacts
 
@@ -94,18 +98,29 @@ Input/output artifacts can contain prompts and provider responses. Keep them
 local and do not commit them. These trials use synthetic scenes and should not
 include personal data.
 
-## Initial results
+## Current image-conditioned full-suite results
 
-| Run | Models | Episodes | Result | Notes |
-| --- | --- | ---: | --- | --- |
-| Native scripted baseline, seed 4, variation 2 cm | No model | 7 | 5/7 successful | `tall_and_short` and `edge_to_edge` expose IK reach misses. This is not model evidence. |
-| OpenCode Go availability probe, 2026-12-31 | `beam-contributor`, `iceman-contributor-free` | 0 episodes | Both parsed actions | This verifies request/parse availability only; it does not verify task success. `beam-contributor-free` and legacy `beam-free` returned HTTP 400. |
-| Converted agentic smoke probes | `beam-contributor` | 3 | 0/3 verified | LIBERO-shaped, CALVIN-shaped, and SIMPLER-shaped RoboArm probes each produced several valid actions before an inference timeout. These are translated tasks, not official benchmark scores. See [converted probe details](../benchmarks/converted/README.md). |
-| Image-only OpenCode matrix | `muse-ember-1.1` | 2 | 0/2 verified | One seed each on `two_object_sort` and `dense_cluster`; both episodes ended on inference timeouts. See [evaluation results](EVALUATION_RESULTS.md). |
+Run completed on 2026-12-31 with run ID `20261231T070005Z-ae6f4c5c`. It used `muse-ember-1.1`, RGB plus the metric sensor summary, seeds 0–2, 2 cm variation, and a 12-turn cap. All seven RoboArm scenarios were run once per seed (21 episodes), with a 20-second per-request timeout, three attempts, and exponential backoff. The fixed physics oracle determined success.
 
-Do not name a “best model” until all candidates have been run on the same
-paired episodes with artifacts and the same oracle. Separate sensor-summary
-and raw-image results; report uncertainty and model-call/latency differences.
+| Overall | Verified success | 95% Wilson interval | Model requests | Transport retries | Accepted actions | Mean episode time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Muse Ember 1.1, RGB + sensor summary | 3/21 (14.3%) | 5.0–34.6% | 106 | 47 | 85 | 95.3 s |
+
+| Scenario | Verified success | 95% Wilson interval | Requests | Retries | Accepted actions | Mean episode time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `two_object_sort` | 1/3 (33.3%) | 6.1–79.2% | 16 | 5 | 13 | 79.9 s |
+| `four_object_clutter` | 0/3 (0%) | 0–56.2% | 20 | 9 | 17 | 120.6 s |
+| `tall_and_short` | 1/3 (33.3%) | 6.1–79.2% | 14 | 11 | 11 | 133.5 s |
+| `occluded_pair` | 0/3 (0%) | 0–56.2% | 13 | 6 | 10 | 88.3 s |
+| `edge_to_edge` | 0/3 (0%) | 0–56.2% | 6 | 1 | 3 | 21.8 s |
+| `dense_cluster` | 0/3 (0%) | 0–56.2% | 21 | 10 | 18 | 134.2 s |
+| `height_variety` | 1/3 (33.3%) | 6.1–79.2% | 16 | 5 | 13 | 89.0 s |
+
+This is a screening result, not a model ranking: each task has only three seeds, and the model is the sole eligible image-capable candidate found in the current OpenCode Go catalog. The failure causes are material to interpretation: 12 episodes ended on model read timeout, two on DNS lookup failure, three on IK error above the simulator's 2 cm acceptance bound, and one on a missed grasp. Three episodes passed the placement oracle. The retry layer did recover from transient request failures in some episodes; 47 extra transport attempts were recorded across 106 model requests. See [failure analysis](BENCHMARK_FAILURE_ANALYSIS.md) for the action items derived from the event traces.
+
+Artifacts are local at `artifacts/live-evaluation/full-suite/20261231T070005Z-ae6f4c5c/` and remain git-ignored. `summary.json` contains the aggregate counts; each episode's `events.jsonl` preserves model attempts, action results, and its terminal error. These are RoboArm task scores, not official LIBERO, CALVIN, or SIMPLER results.
+
+The earlier two-episode Muse pilot and text-only probes are superseded for reporting by this full RGB-in run. Text-only models remain excluded from VLA capability scores.
 
 ## Benchmark lessons and sources
 

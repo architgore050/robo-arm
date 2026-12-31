@@ -64,6 +64,25 @@ def _safe_component(value: str) -> str:
     return cleaned[:96] or "unnamed"
 
 
+def _termination_category(error: str | None, success: bool) -> str:
+    if success:
+        return "verified_success"
+    text = (error or "").lower()
+    if "timeout" in text or "timed out" in text:
+        return "inference_timeout"
+    if "http " in text or "connection" in text or "urlopen" in text:
+        return "provider_transport_error"
+    if "invalid action" in text or "json" in text:
+        return "invalid_model_action"
+    if "completion claim" in text or "verification" in text or "placement" in text:
+        return "verification_failure"
+    if "move failed" in text or "grasp" in text or "simulator" in text:
+        return "simulator_action_failure"
+    if "did not complete" in text or "max_turns" in text:
+        return "action_budget_exhausted"
+    return "episode_error"
+
+
 def _observation_summary(observation: Any) -> dict[str, Any]:
     frame = observation.frame
     cam = frame.camera
@@ -98,6 +117,9 @@ class EpisodeArtifacts:
         _write_json(self.directory / "manifest.json", self.manifest)
         self._event_count = 0
         self._frame_turn: dict[int, int] = {}
+        self.model_requests = 0
+        self.request_retries = 0
+        self.accepted_actions = 0
 
     def _append_event(self, kind: str, turn: int | None, payload: Mapping[str, Any]) -> None:
         event = {"event_index": self._event_count, "kind": kind, "turn": turn,
@@ -139,6 +161,8 @@ class EpisodeArtifacts:
 
         if unsafe(event):
             raise ValueError("model artifact must not contain credentials, session IDs, or request headers")
+        self.model_requests += 1
+        self.request_retries += max(0, int(event.get("retry_count", max(0, int(event.get("attempts", 1)) - 1))))
         self._append_event("model_request", turn, event)
 
     def on_request(self, event: Mapping[str, Any]) -> None:
@@ -148,6 +172,8 @@ class EpisodeArtifacts:
         self.record_model_event(turn, event)
 
     def record_action_event(self, turn: int, event: Mapping[str, Any]) -> None:
+        if event.get("accepted"):
+            self.accepted_actions += 1
         self._append_event("action_result", turn, event)
 
     def on_action_result(self, turn: int, action: Any, result: Any) -> None:
@@ -160,8 +186,11 @@ class EpisodeArtifacts:
 
     def finish(self, *, success: bool, outcome: Mapping[str, Any] | Any,
                error: str | None = None, wall_seconds: float | None = None) -> None:
-        summary = {"success": bool(success), "error": error, "outcome": outcome,
-                   "wall_seconds": wall_seconds}
+        summary = {
+            "success": bool(success), "error": error, "outcome": outcome,
+            "wall_seconds": wall_seconds, "model_requests": self.model_requests,
+            "request_retries": self.request_retries, "accepted_actions": self.accepted_actions,
+        }
         _write_json(self.directory / "result.json", summary)
         self._append_event("episode_end", None, summary)
 
@@ -177,6 +206,11 @@ class LiveEpisodeResult:
     artifact_dir: str
     error: str | None
     wall_seconds: float
+    model_requests: int = 0
+    request_retries: int = 0
+    accepted_actions: int = 0
+    final_distance_cm: float | None = None
+    termination: str | None = None
 
 
 @dataclass(frozen=True)
@@ -213,6 +247,9 @@ class LiveMatrixReport:
                     "wilson_95_low": max(0.0, center - half_width),
                     "wilson_95_high": min(1.0, center + half_width),
                     "mean_wall_seconds": sum(row.wall_seconds for row in rows) / n,
+                    "model_requests": sum(row.model_requests for row in rows),
+                    "request_retries": sum(row.request_retries for row in rows),
+                    "accepted_actions": sum(row.accepted_actions for row in rows),
                 }
         return result
 
@@ -319,6 +356,7 @@ def run_live_matrix(
                     "versions": python_packages,
                 }
                 artifacts = EpisodeArtifacts(episode_dir, manifest)
+                outcome: Mapping[str, Any] = {}
                 try:
                     returned = episode_runner(
                         model_id=model_ids.get(model, model),
@@ -353,8 +391,12 @@ def run_live_matrix(
                     error = f"{type(exc).__name__}: {exc}"
                     artifacts.finish(success=False, outcome={}, error=error,
                                      wall_seconds=time.perf_counter() - episode_started)
-                results.append(LiveEpisodeResult(model, model_ids.get(model, model), scenario, seed, modality, success,
-                                                 str(episode_dir), error, time.perf_counter() - episode_started))
+                distance = outcome.get("distance_cm") if isinstance(outcome, Mapping) else None
+                termination = _termination_category(error, success)
+                results.append(LiveEpisodeResult(
+                    model, model_ids.get(model, model), scenario, seed, modality, success, str(episode_dir), error,
+                    time.perf_counter() - episode_started, artifacts.model_requests, artifacts.request_retries,
+                    artifacts.accepted_actions, distance, termination))
 
     report = LiveMatrixReport(run_id, tuple(results))
     _write_json(run_dir / "summary.json", {
@@ -379,7 +421,8 @@ def main() -> None:
     parser.add_argument("--scenario", action="append", choices=("two_object_sort", "four_object_clutter", "tall_and_short",
                         "occluded_pair", "edge_to_edge", "dense_cluster", "height_variety"),
                         help="scenario to evaluate; repeat as needed")
-    parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--repeats", type=int, default=3,
+                        help="number of paired seeds per scenario (default: 3)")
     parser.add_argument("--seed-start", type=int, default=0)
     parser.add_argument("--variation-cm", type=float, default=2.0)
     parser.add_argument("--max-turns", type=int, default=12)
@@ -440,7 +483,10 @@ def main() -> None:
             modalities[model_id] = "rgb+sensor_summary" if candidate.supports_image else "sensor_summary_only"
             structured[model_id] = candidate.structured_output
 
-    scenarios = tuple(args.scenario or ("two_object_sort", "dense_cluster"))
+    scenarios = tuple(args.scenario or (
+        "two_object_sort", "four_object_clutter", "tall_and_short", "occluded_pair",
+        "edge_to_edge", "dense_cluster", "height_variety",
+    ))
     seeds = tuple(range(args.seed_start, args.seed_start + args.repeats))
     max_calls = len(labels) * len(scenarios) * len(seeds) * args.max_turns
     print(f"models={len(labels)} scenarios={len(scenarios)} seeds={len(seeds)} "
@@ -473,7 +519,12 @@ def main() -> None:
         for scenario, metrics in report.metrics_by_model_scenario[model].items():
             print(f"  scenario={scenario} successes={metrics['successes']}/{metrics['episodes']} "
                   f"rate={metrics['success_rate']:.3f} Wilson95=[{metrics['wilson_95_low']:.3f},"
-                  f"{metrics['wilson_95_high']:.3f}] mean_wall_s={metrics['mean_wall_seconds']:.2f}")
+                  f"{metrics['wilson_95_high']:.3f}] requests={metrics['model_requests']} "
+                  f"retries={metrics['request_retries']} accepted_actions={metrics['accepted_actions']} "
+                  f"mean_wall_s={metrics['mean_wall_seconds']:.2f}")
+    print("episode_details_jsonl:")
+    for episode in report.episodes:
+        print(json.dumps(asdict(episode), sort_keys=True, separators=(",", ":")))
     print(f"run_id={report.run_id} episodes={len(report.episodes)} artifacts={args.artifact_root / report.run_id}")
 
 

@@ -60,17 +60,31 @@ class IntentHarnessTests(unittest.TestCase):
         sent = json.loads(urlopen.call_args.args[0].data)
         summary = json.loads(sent["messages"][1]["content"][0]["text"])
         self.assertEqual(summary["recent_turns"], [f"turn {i}" for i in range(2, 8)])
-        clock.sleep.assert_called_once_with(.25)
+        clock.sleep.assert_called_once_with(.5)
 
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent, "time")
     @patch.object(intent.urllib.request, "urlopen", side_effect=TimeoutError("slow"))
     def test_transport_failure_is_bounded(self, urlopen, clock):
-        with self.assertRaisesRegex(RuntimeError, "after 2 attempts"):
+        with self.assertRaisesRegex(RuntimeError, "after 3 attempts"):
             intent.choose_action("sort", observation())
         self.assertEqual(urlopen.call_count, intent.MAX_REQUEST_ATTEMPTS)
-        self.assertEqual(clock.sleep.call_count, 1)
+        self.assertEqual(clock.sleep.call_count, 2)
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent, "time")
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_timeout_is_retried_and_recovery_is_reported(self, urlopen, clock):
+        urlopen.side_effect = [TimeoutError("slow first response"), response({"kind": "gripper", "state": "open"})]
+        events = []
+        action = intent.choose_action("sort", observation(), on_request=events.append)
+        self.assertEqual(action.kind, "gripper")
+        self.assertEqual(urlopen.call_count, 2)
+        self.assertEqual(events[0]["attempts"], 2)
+        self.assertEqual(events[0]["retry_count"], 1)
+        self.assertEqual(events[0]["attempt_errors"], ["TimeoutError: slow first response"])
+        clock.sleep.assert_called_once_with(.5)
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test-secret"})
     @patch.object(intent.urllib.request, "urlopen")
