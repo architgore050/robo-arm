@@ -72,9 +72,9 @@ class TableSim:
             self.client,
             eye=(0.0, 0.0, 0.0),
             target=(0.0, 0.0, -0.1),
-            width=160,
-            height=120,
-            fov_deg=78,
+            width=320,
+            height=240,
+            fov_deg=75,
             near_m=0.015,
             far_m=0.8,
         )
@@ -121,11 +121,18 @@ class TableSim:
             )
             return point
 
-        # Place the lens a little above and behind the fingertips and look
-        # toward the tool center. The view follows both translation and pose.
-        eye = world_point((0.045, 0.0, -0.12))
-        target = world_point((0.0, 0.0, 0.015))
-        up = world_point((0.0, 1.0, 0.0))
+        # Lens beside the hand at the hand-origin plane, optical axis parallel
+        # to the approach axis, image up along local +X so the fingers enter
+        # from the bottom and the tabletop fills the rest of the frame. This
+        # transplants robosuite's published Panda eye-in-hand mount (camera
+        # 0.05 m along hand +X from the hand origin, fovy 75): in this frame
+        # the hand origin sits at local z = -0.105 (grasptarget_hand at
+        # z = +0.105 from panda_hand), so the eye is (0.05, 0, -0.105) and
+        # the target keeps the same x to stay parallel to +Z. The view
+        # follows both translation and pose.
+        eye = world_point((0.05, 0.0, -0.105))
+        target = world_point((0.05, 0.0, 0.095))
+        up = world_point((1.0, 0.0, 0.0))
         up = tuple(up[index] - link_pos[index] for index in range(3))
         self.wrist_camera.set_pose(eye, target, up)
         auxiliary = self.wrist_camera.capture()
