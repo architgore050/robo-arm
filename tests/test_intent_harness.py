@@ -106,6 +106,8 @@ class IntentHarnessTests(unittest.TestCase):
         self.assertEqual(action.state, "open")
         self.assertEqual(events[0]["input_mode"], "rgb_plus_sensor_summary")
         self.assertEqual(events[0]["parsed_action"]["state"], "open")
+        self.assertIn("recent history can be stale", events[0]["system_prompt"])
+        self.assertIn("do not repeat that rejected action or claim unchanged", events[0]["system_prompt"])
         self.assertNotIn("test-secret", json.dumps(events[0]))
         self.assertNotIn("Authorization", events[0])
 

@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from roboarm import cli, harness
-from roboarm.types import Action
+from roboarm.types import Action, ActionResult
 from roboarm.verification import PlacementVerification
 from roboarm.settings import MODEL
 
@@ -53,10 +53,165 @@ class LiveCliTests(unittest.TestCase):
         choose_action.return_value = Action("done", object_id="body-5", goal_xy_cm=(20, 20))
 
         with self.assertRaisesRegex(RuntimeError, "outside the task's 3 cm tolerance"):
-            cli.run("place blue at drop zone", model=True)
+            cli.run("place blue at drop zone", model=True, max_turns=2)
 
         verify_placement.assert_not_called()
+        self.assertEqual(choose_action.call_count, 2)
         self.sim.close.assert_called_once()
+
+    @patch.object(harness, "verify_placement")
+    @patch.object(harness, "choose_action")
+    @patch.object(harness, "perceive")
+    @patch.object(harness.TableSim, "from_scenario")
+    def test_rejected_grasp_is_reported_to_model_and_loop_recovers(
+        self, from_scenario, perceive, choose_action, verify_placement
+    ):
+        from_scenario.return_value = self.sim
+        perceive.return_value = self.observation
+        self.sim.execute.return_value = ActionResult(
+            False, "grasp failed: gripper closed without contacting a scene object"
+        )
+        choose_action.side_effect = [
+            Action("gripper", state="closed"),
+            Action("done", object_id="body-5", goal_xy_cm=(54, 8)),
+        ]
+        verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
+        action_results = []
+
+        result = harness.run_episode(
+            "place the blue cube", max_turns=2, on_action_result=lambda turn, action, result: action_results.append(
+                (turn, action, result)
+            ),
+        )
+
+        self.assertTrue(result.success)
+        self.assertEqual(choose_action.call_count, 2)
+        self.assertIn("grasp failed", choose_action.call_args_list[1].args[2][-1])
+        self.assertEqual(len(action_results), 1)
+        self.assertFalse(action_results[0][2].accepted)
+        self.assertIn("grasp failed", action_results[0][2].detail)
+        verify_placement.assert_called_once()
+        self.sim.close.assert_called_once()
+
+    @patch.object(harness, "verify_placement")
+    @patch.object(harness, "choose_action")
+    @patch.object(harness, "perceive")
+    @patch.object(harness.TableSim, "from_scenario")
+    def test_ik_rejection_is_feedback_before_replanning(
+        self, from_scenario, perceive, choose_action, verify_placement
+    ):
+        from_scenario.return_value = self.sim
+        perceive.return_value = self.observation
+        self.sim.execute.return_value = ActionResult(
+            False, "move failed: end-effector position error 4.4 cm exceeds 2.0 cm"
+        )
+        choose_action.side_effect = [
+            Action("move", 22, 22, 15),
+            Action("done", object_id="body-5", goal_xy_cm=(54, 8)),
+        ]
+        verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
+
+        result = harness.run_episode("place the blue cube", max_turns=2)
+
+        self.assertTrue(result.success)
+        self.assertEqual(choose_action.call_count, 2)
+        self.assertIn("4.4 cm exceeds 2.0 cm", choose_action.call_args_list[1].args[2][-1])
+        verify_placement.assert_called_once()
+
+    @patch.object(harness, "verify_placement")
+    @patch.object(harness, "choose_action")
+    @patch.object(harness, "perceive")
+    @patch.object(harness.TableSim, "from_scenario")
+    def test_failed_physics_verification_is_feedback_before_replanning(
+        self, from_scenario, perceive, choose_action, verify_placement
+    ):
+        from_scenario.return_value = self.sim
+        perceive.return_value = self.observation
+        choose_action.side_effect = [
+            Action("done", object_id="body-5", goal_xy_cm=(54, 8)),
+            Action("done", object_id="body-5", goal_xy_cm=(54, 8)),
+        ]
+        verify_placement.side_effect = [
+            PlacementVerification(False, False, False, True, True, 12., "placement failed: released, at target"),
+            PlacementVerification(True, True, True, True, True, 0., "placement verified"),
+        ]
+
+        result = harness.run_episode("place the blue cube", max_turns=2)
+
+        self.assertTrue(result.success)
+        self.assertEqual(verify_placement.call_count, 2)
+        self.assertIn("placement failed: released, at target", choose_action.call_args_list[1].args[2][-1])
+
+    @patch.object(harness, "choose_action", side_effect=RuntimeError("OpenCode vision action request failed after 3 attempts: timeout"))
+    @patch.object(harness, "perceive")
+    @patch.object(harness.TableSim, "from_scenario")
+    def test_provider_failure_remains_terminal(self, from_scenario, perceive, choose_action):
+        from_scenario.return_value = self.sim
+        perceive.return_value = self.observation
+
+        with self.assertRaisesRegex(RuntimeError, "after 3 attempts"):
+            harness.run_episode("place the blue cube", max_turns=3)
+
+        choose_action.assert_called_once()
+        self.sim.close.assert_called_once()
+
+    @patch.object(harness, "verify_placement")
+    @patch.object(harness, "choose_action")
+    @patch.object(harness, "perceive")
+    @patch.object(harness.TableSim, "from_scenario")
+    def test_rejected_completion_claim_is_feedback_before_replanning(
+        self, from_scenario, perceive, choose_action, verify_placement
+    ):
+        from_scenario.return_value = self.sim
+        perceive.return_value = self.observation
+        choose_action.side_effect = [
+            Action("done", object_id="body-5", goal_xy_cm=(20, 20)),
+            Action("done", object_id="body-5", goal_xy_cm=(54, 8)),
+        ]
+        verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
+        action_results = []
+
+        result = harness.run_episode(
+            "place the blue cube", max_turns=2, on_action_result=lambda turn, action, action_result: action_results.append(
+                (turn, action, action_result)
+            ),
+        )
+
+        self.assertTrue(result.success)
+        self.assertEqual(choose_action.call_count, 2)
+        self.assertIn("outside the task's 3 cm tolerance", choose_action.call_args_list[1].args[2][-1])
+        self.assertEqual(len(action_results), 1)
+        self.assertFalse(action_results[0][2].accepted)
+        verify_placement.assert_called_once()
+
+    @patch.object(harness, "verify_placement")
+    @patch.object(harness, "choose_action")
+    @patch.object(harness, "perceive")
+    @patch.object(harness.TableSim, "from_scenario")
+    def test_invalid_model_action_is_feedback_before_replanning(
+        self, from_scenario, perceive, choose_action, verify_placement
+    ):
+        from_scenario.return_value = self.sim
+        perceive.return_value = self.observation
+        choose_action.side_effect = [
+            RuntimeError("model returned an invalid action: unsupported action"),
+            Action("done", object_id="body-5", goal_xy_cm=(54, 8)),
+        ]
+        verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
+        action_results = []
+
+        result = harness.run_episode(
+            "place the blue cube", max_turns=2, on_action_result=lambda turn, action, action_result: action_results.append(
+                (turn, action, action_result)
+            ),
+        )
+
+        self.assertTrue(result.success)
+        self.assertEqual(choose_action.call_count, 2)
+        self.assertIn("invalid action", choose_action.call_args_list[1].args[2][-1])
+        self.assertIsNone(action_results[0][1])
+        self.assertFalse(action_results[0][2].accepted)
+        verify_placement.assert_called_once()
 
     def test_harness_rejects_text_only_candidate_before_opening_simulator(self):
         with patch.object(harness.TableSim, "from_scenario") as from_scenario:
