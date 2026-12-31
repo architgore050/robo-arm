@@ -3,9 +3,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from roboarm import cli
+from roboarm import cli, harness
 from roboarm.types import Action
 from roboarm.verification import PlacementVerification
+from roboarm.settings import MODEL
 
 
 class LiveCliTests(unittest.TestCase):
@@ -19,10 +20,10 @@ class LiveCliTests(unittest.TestCase):
             objects=(SimpleNamespace(color="blue", segmentation_id=5, x_cm=20., y_cm=20., height_cm=5.),),
         )
 
-    @patch.object(cli, "verify_placement")
-    @patch.object(cli, "choose_action")
-    @patch.object(cli, "perceive")
-    @patch.object(cli.TableSim, "from_scenario")
+    @patch.object(harness, "verify_placement")
+    @patch.object(harness, "choose_action")
+    @patch.object(harness, "perceive")
+    @patch.object(harness.TableSim, "from_scenario")
     def test_done_uses_body_id_for_target_and_scenario_goal_for_oracle(
         self, from_scenario, perceive, choose_action, verify_placement
     ):
@@ -35,12 +36,15 @@ class LiveCliTests(unittest.TestCase):
 
         self.assertTrue(result.success)
         verify_placement.assert_called_once_with(self.sim, "blue-cube", (54., 8.))
+        choose_action.assert_called_once()
+        self.assertEqual(choose_action.call_args.kwargs["model_id"], MODEL)
+        self.assertTrue(choose_action.call_args.kwargs["include_image"])
         self.sim.close.assert_called_once()
 
-    @patch.object(cli, "verify_placement")
-    @patch.object(cli, "choose_action")
-    @patch.object(cli, "perceive")
-    @patch.object(cli.TableSim, "from_scenario")
+    @patch.object(harness, "verify_placement")
+    @patch.object(harness, "choose_action")
+    @patch.object(harness, "perceive")
+    @patch.object(harness.TableSim, "from_scenario")
     def test_done_cannot_choose_a_false_goal_for_the_oracle(
         self, from_scenario, perceive, choose_action, verify_placement
     ):
@@ -53,6 +57,12 @@ class LiveCliTests(unittest.TestCase):
 
         verify_placement.assert_not_called()
         self.sim.close.assert_called_once()
+
+    def test_harness_rejects_text_only_candidate_before_opening_simulator(self):
+        with patch.object(harness.TableSim, "from_scenario") as from_scenario:
+            with self.assertRaisesRegex(ValueError, "RGB image input"):
+                harness.run_episode("pick blue", model_supports_image=False)
+            from_scenario.assert_not_called()
 
 
 if __name__ == "__main__":

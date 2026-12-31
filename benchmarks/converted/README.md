@@ -16,9 +16,9 @@ Run one live episode from the repository root (model calls need an OpenCode Go
 credential in `.env`):
 
 ```sh
-.venv/bin/python -m benchmarks.converted.libero_agentic --case object_alphabet_soup_basket --model muse-ember-1.1 --max-turns 12
-.venv/bin/python -m benchmarks.converted.calvin_agentic --case lift_blue_block_table --model muse-ember-1.1 --max-turns 12
-.venv/bin/python -m benchmarks.converted.simpler_agentic --case google_robot_pick_coke_can --model muse-ember-1.1 --max-turns 12
+.venv/bin/python -m benchmarks.converted.libero_agentic --case object_alphabet_soup_basket --max-turns 12
+.venv/bin/python -m benchmarks.converted.calvin_agentic --case lift_blue_block_table --max-turns 12
+.venv/bin/python -m benchmarks.converted.simpler_agentic --case google_robot_pick_coke_can --max-turns 12
 ```
 
 Run offline adapter checks without credentials:

@@ -15,6 +15,7 @@ from typing import Any
 from roboarm.scenarios import make_scenario
 from benchmarks.live_evaluation import run_live_matrix
 from benchmarks.converted.common import write_golden_sidecars
+from roboarm.settings import MODEL
 
 
 @dataclass(frozen=True)
@@ -112,7 +113,7 @@ def golden_answer(source_task_id: str) -> dict[str, Any]:
 def run_case(
     source_task_id: str,
     *,
-    model_id: str = "muse-ember-1.1",
+    model_id: str = MODEL,
     seed: int = 0,
     variation_cm: float = 2.0,
     max_turns: int = 12,
@@ -147,7 +148,7 @@ def main() -> None:
         description="Run a SIMPLER-shaped tabletop task through RoboArm's LLM harness"
     )
     parser.add_argument("--case", choices=tuple(SURROGATE_CASES), default="google_robot_pick_coke_can")
-    parser.add_argument("--model", default="muse-ember-1.1")
+    parser.add_argument("--model", default=MODEL)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--variation-cm", type=float, default=2.0)
     parser.add_argument("--max-turns", type=int, default=12)

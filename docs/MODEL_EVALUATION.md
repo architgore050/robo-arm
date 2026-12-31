@@ -23,16 +23,13 @@ and scorer have been checked. A call limit is reported as truncation/failure;
 transport retries are recorded separately and do not increase the policy's
 action budget.
 
-Current model input modes are not identical. The live runner fetches the public
-Go model catalog and selects active chat models with $0 input and output price.
-On 2026-12-31, the catalog listed `beam-contributor` and
-`iceman-contributor-free`. Beam returned valid JSON in a minimal probe; Iceman
-passed an exact `choose_action` parser call (its initial 32-token probe was
-truncated). Both are text-only, so they receive the task and structured
-RGB-D/segmentation-derived object summary. `muse-ember-1.1` accepts images and
-gets that summary plus the RGB frame, but it is not part of the free-model set.
-Label results by input modality and keep image-enabled and sensor-only
-comparisons separate.
+VLA evaluation requires RGB image input. On 2026-12-31 the public free catalog
+listed `beam-contributor` and `iceman-contributor-free`; both are text-only and
+are excluded from capability runs. Minimal requests confirmed they can return
+actions from structured sensor summaries, but those requests are not VLA
+evidence. No free image-capable candidate was listed. `muse-ember-1.1` accepts
+images and was used for the image-only pilot; it is not part of the free model
+set and may use paid allowance. All VLA result rows must include RGB input.
 
 Do not use `beam-contributor-free`: it was not in the catalog and returned
 HTTP 400 (“model is not included in OpenCode Go”). Older `beam-free` references
@@ -61,9 +58,8 @@ metadata includes model IDs, modality, cost, and Go availability.
 - Uncertainty: report per-task counts and confidence intervals when the seed
   bank is large enough. Use paired seed/task comparisons between models.
 
-Do not combine text-only and image-enabled runs into one unqualified model
-ranking. Keep environment, prompt, model ID, input mode, action limit, timeout,
-retry policy, seeds, and simulator version fixed and recorded.
+Keep environment, prompt, model ID, image input, action limit, timeout, retry
+policy, seeds, and simulator version fixed and recorded.
 
 Run the small paired pilot with the live harness:
 

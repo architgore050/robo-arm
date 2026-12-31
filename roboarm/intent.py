@@ -10,7 +10,15 @@ import zlib
 import time
 from dataclasses import asdict
 
-from .settings import API_KEY_ENV, BASE_URL, MODEL, MODEL_INPUT_MODALITIES, load_local_env
+from .settings import (
+    API_KEY_ENV,
+    BASE_URL,
+    MODEL,
+    MODEL_INPUT_MODALITIES,
+    MODEL_STRUCTURED_OUTPUT,
+    REQUIRE_IMAGE_INPUT,
+    load_local_env,
+)
 from .types import Action, Observation
 
 load_local_env()
@@ -31,12 +39,16 @@ def _png_bytes(rgb) -> bytes:
 
 
 def choose_action(task: str, observation: Observation, history=(), *, model_id: str | None = None,
-                  include_image: bool | None = None, structured_output: bool = True,
+                  include_image: bool | None = None, structured_output: bool | None = None,
                   session_id: str | None = None, on_request=None) -> Action:
     """Ask the image-capable model for one next action from this camera frame."""
     model_id = model_id or MODEL
     if include_image is None:
         include_image = "image" in MODEL_INPUT_MODALITIES
+    if REQUIRE_IMAGE_INPUT and not include_image:
+        raise ValueError("RGB image input is required for VLA model requests")
+    if structured_output is None:
+        structured_output = MODEL_STRUCTURED_OUTPUT if model_id == MODEL else True
     load_local_env()
     key = os.getenv(API_KEY_ENV, "").strip()
     if not key:

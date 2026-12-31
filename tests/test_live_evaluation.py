@@ -74,7 +74,7 @@ class LiveEvaluationTests(unittest.TestCase):
                 models=("vision", "broken"), scenarios=("two_object_sort",), seeds=(4, 5),
                 artifact_root=tempdir, episode_runner=episode_runner,
                 task_factory=lambda scenario, seed: f"same task for {scenario}",
-                modality_by_model={"vision": "rgb+sensor_summary", "broken": "text+sensor_summary"},
+                modality_by_model={"vision": "rgb+sensor_summary", "broken": "rgb+sensor_summary"},
                 model_ids_by_label={"vision": "vision-api-id"},
             )
             self.assertEqual(len(report.episodes), 4)
@@ -83,7 +83,7 @@ class LiveEvaluationTests(unittest.TestCase):
             self.assertEqual((metrics["episodes"], metrics["successes"]), (2, 1))
             self.assertLess(metrics["wilson_95_low"], .5)
             self.assertGreater(metrics["wilson_95_high"], .5)
-            self.assertEqual([call["include_image"] for call in calls], [True, True, False, False])
+            self.assertTrue(all(call["include_image"] for call in calls))
             self.assertTrue(all(call["structured_output"] for call in calls))
             self.assertEqual([call["task"] for call in calls], ["same task for two_object_sort"] * 4)
             self.assertEqual([call["model_id"] for call in calls],
@@ -107,6 +107,13 @@ class LiveEvaluationTests(unittest.TestCase):
                 with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                     run_live_matrix(artifact_root=tempdir, episode_runner=lambda **kw: {"success": True},
                                     task_factory=lambda s, seed: "test", **kwargs)
+
+            with self.assertRaisesRegex(ValueError, "RGB image input"):
+                run_live_matrix(
+                    models=("text-only",), scenarios=("two_object_sort",), seeds=(0,),
+                    artifact_root=Path(tempdir) / "text-only", episode_runner=lambda **kw: {"success": True},
+                    task_factory=lambda s, seed: "test", modality_by_model={"text-only": "sensor_summary_only"},
+                )
 
 
 if __name__ == "__main__":

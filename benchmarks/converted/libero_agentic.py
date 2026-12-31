@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 from benchmarks.live_evaluation import run_live_matrix
+from roboarm.settings import MODEL
 
 
 @dataclass(frozen=True)
@@ -98,7 +99,7 @@ def get_case(case_id: str) -> ConvertedLiberoCase:
 
 
 def run_case(case_id: str, *, seed: int = 0, variation_cm: float = 2.0,
-             max_turns: int = 12, model_id: str = "muse-ember-1.1",
+             max_turns: int = 12, model_id: str = MODEL,
              include_image: bool = True,
              artifact_root: str | Path = "artifacts/libero-agentic",
              episode_runner=None):
@@ -142,7 +143,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--variation-cm", type=float, default=2.0)
     parser.add_argument("--max-turns", type=int, default=12)
-    parser.add_argument("--model", default="muse-ember-1.1")
+    parser.add_argument("--model", default=MODEL)
     parser.add_argument("--artifact-root", type=Path, default=Path("artifacts/libero-agentic"))
     args = parser.parse_args()
     if args.max_turns < 1 or not 0 <= args.variation_cm <= 6:

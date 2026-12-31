@@ -2,7 +2,7 @@
 
 The runner deliberately accepts an episode callback rather than owning the
 model/simulator loop. The callback protocol is documented in
-``run_live_matrix`` and can be implemented by the CLI closed-loop harness.
+``run_live_matrix`` and can be implemented by ``roboarm.harness.run_episode``.
 """
 from __future__ import annotations
 
@@ -20,6 +20,17 @@ from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import urlparse
 
 import numpy as np
+
+from roboarm.settings import (
+    BASE_URL,
+    MODEL,
+    MODEL_INPUT_MODALITIES,
+    MODEL_INPUT_PRICE,
+    MODEL_NAME,
+    MODEL_OUTPUT_PRICE,
+    MODEL_STRUCTURED_OUTPUT,
+    REQUIRE_IMAGE_INPUT,
+)
 
 
 def _json_default(value: Any) -> Any:
@@ -140,7 +151,7 @@ class EpisodeArtifacts:
         self._append_event("action_result", turn, event)
 
     def on_action_result(self, turn: int, action: Any, result: Any) -> None:
-        """Callback adapter for ``roboarm.cli.run`` action-result events."""
+        """Callback adapter for ``roboarm.harness.run_episode`` events."""
         self.record_action_event(turn, {
             "action": action,
             "accepted": result.accepted,
@@ -218,7 +229,7 @@ def run_live_matrix(
     structured_output_by_model: Mapping[str, bool] | None = None,
     variation_cm: float = 0.0,
     max_turns: int = 12,
-    endpoint: str = "https://opencode.ai/inference/go/openai/v1",
+    endpoint: str = BASE_URL,
     model_ids_by_label: Mapping[str, str] | None = None,
     continue_after_error: bool = True,
 ) -> LiveMatrixReport:
@@ -249,6 +260,11 @@ def run_live_matrix(
     missing = [model for model in model_list if model not in modality_by_model]
     if missing:
         raise ValueError(f"missing input modality for models: {missing}")
+    if REQUIRE_IMAGE_INPUT:
+        text_only = [model for model in model_list
+                     if not any(token in modality_by_model[model].lower() for token in ("image", "rgb"))]
+        if text_only:
+            raise ValueError(f"RGB image input is required for VLA evaluation; text-only models: {text_only}")
     structured = structured_output_by_model or {}
     model_ids = model_ids_by_label or {}
     if any(model in structured and not isinstance(structured[model], bool) for model in model_list):
@@ -256,9 +272,9 @@ def run_live_matrix(
 
     if episode_runner is None:
         def episode_runner(**kwargs):
-            from roboarm.cli import run
-            return run(
-                kwargs["task"], model=True, gui=False, max_turns=kwargs["max_turns"],
+            from roboarm.harness import run_episode
+            return run_episode(
+                kwargs["task"], gui=False, max_turns=kwargs["max_turns"],
                 scenario=kwargs["scenario"], seed=kwargs["seed"],
                 variation_cm=kwargs["variation_cm"], model_id=kwargs["model_id"],
                 model_supports_image=kwargs["include_image"],
@@ -355,7 +371,7 @@ def run_live_matrix(
 
 
 def main() -> None:
-    """Small paired live pilot using all currently listed free chat models."""
+    """Paired image-conditioned pilot using catalog-discovered free vision models."""
     from benchmarks.model_catalog import ModelCandidate, discover_free_models
     from roboarm.scenarios import make_scenario
 
@@ -384,8 +400,11 @@ def main() -> None:
         by_id = {item.model_id: item for item in free_models}
         candidates = []
         for model_id in args.model:
-            if model_id == "muse-ember-1.1":
-                candidates.append(ModelCandidate(model_id, "Muse Ember 1.1", ("text", "image/png"), True, .07, .35))
+            if model_id == MODEL:
+                candidates.append(ModelCandidate(
+                    model_id, MODEL_NAME, tuple(MODEL_INPUT_MODALITIES), MODEL_STRUCTURED_OUTPUT,
+                    MODEL_INPUT_PRICE, MODEL_OUTPUT_PRICE,
+                ))
             elif model_id in by_id:
                 candidate = by_id[model_id]
                 if not candidate.supports_image:
@@ -395,10 +414,13 @@ def main() -> None:
                 parser.error(f"model {model_id!r} is not a current free model; use --include-muse for Muse")
     else:
         candidates = list(free_models)
-    if args.include_muse and "muse-ember-1.1" not in {item.model_id for item in candidates}:
-        candidates.append(ModelCandidate("muse-ember-1.1", "Muse Ember 1.1", ("text", "image/png"), True, .07, .35))
+    if args.include_muse and MODEL not in {item.model_id for item in candidates}:
+        candidates.append(ModelCandidate(
+            MODEL, MODEL_NAME, tuple(MODEL_INPUT_MODALITIES), MODEL_STRUCTURED_OUTPUT,
+            MODEL_INPUT_PRICE, MODEL_OUTPUT_PRICE,
+        ))
     if not candidates:
-        parser.error("the live Go catalog returned no active free image-capable chat models; use --include-muse to run Muse Ember 1.1")
+        parser.error(f"the live Go catalog returned no active free image-capable chat models; use --include-muse to run {MODEL}")
 
     labels: list[str] = []
     model_ids: dict[str, str] = {}
@@ -406,7 +428,7 @@ def main() -> None:
     structured: dict[str, bool] = {}
     for candidate in candidates:
         model_id = candidate.model_id
-        if model_id == "muse-ember-1.1":
+        if model_id == MODEL:
             label = f"{model_id}:rgb"
             labels.append(label)
             model_ids[label] = model_id

@@ -16,6 +16,7 @@ from typing import Callable, Iterable, Mapping
 
 from benchmarks.live_evaluation import LiveMatrixReport, run_live_matrix
 from benchmarks.converted.common import write_golden_sidecars
+from roboarm.settings import MODEL
 from roboarm.scenarios import make_scenario
 
 
@@ -102,7 +103,7 @@ def harness_gold(case_id: str) -> dict[str, object]:
 def run_calvin_agentic_cases(
     *,
     case_ids: Iterable[str] = ("lift_blue_block_table",),
-    model_id: str = "muse-ember-1.1",
+    model_id: str = MODEL,
     seeds: Iterable[int] = (0,),
     artifact_root: str = "artifacts/calvin-agentic",
     variation_cm: float = 2.0,
@@ -113,7 +114,7 @@ def run_calvin_agentic_cases(
     """Evaluate converted cases with the normal RoboArm live action loop.
 
     ``episode_runner`` is injectable for deterministic tests. Without one, the
-    callback invokes ``roboarm.cli.run(..., model=True)`` for actual inference.
+    callback invokes the shared ``roboarm.harness.run_episode`` interface.
     """
     if not include_image:
         raise ValueError("image input is required for VLA evaluation")
@@ -127,12 +128,12 @@ def run_calvin_agentic_cases(
     modality = "rgb+sensor_summary" if include_image else "sensor_summary_only"
 
     if episode_runner is None:
-        from roboarm.cli import run
+        from roboarm.harness import run_episode
 
         def episode_runner(**kwargs):
             case = case_by_id[kwargs["scenario"]]
-            return run(
-                kwargs["task"], model=True, gui=False, max_turns=kwargs["max_turns"],
+            return run_episode(
+                kwargs["task"], gui=False, max_turns=kwargs["max_turns"],
                 scenario=case.roboarm_scenario, seed=kwargs["seed"],
                 variation_cm=kwargs["variation_cm"], model_id=kwargs["model_id"],
                 model_supports_image=kwargs["include_image"],
@@ -164,7 +165,7 @@ def main() -> None:
     )
     parser.add_argument("--case", action="append", choices=tuple(CALVIN_AGENTIC_CASES),
                         help="converted CALVIN lift case; repeat to evaluate both colors")
-    parser.add_argument("--model", default="muse-ember-1.1")
+    parser.add_argument("--model", default=MODEL)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--variation-cm", type=float, default=2.0)
     parser.add_argument("--max-turns", type=int, default=12)

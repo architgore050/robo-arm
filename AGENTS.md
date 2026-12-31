@@ -35,3 +35,7 @@ RoboArm is a software-only PyBullet simulation; changes should not imply real-ro
 ## Model Evaluation Eligibility
 
 VLA evaluation matrices must include RGB image input. Exclude text-only OpenCode models from capability rankings, even if they can parse RoboArm's structured sensor summary. Label input modality in every report. Muse Ember 1.1 is image-capable and may consume paid OpenCode Go allowance; check the current catalog and report the model ID and modality before running a campaign.
+
+## Shared Agentic Harness
+
+`roboarm/harness.py` owns model and simulator episode I/O. The CLI and benchmark adapters should call `roboarm.harness.run_episode`; keep model defaults in `roboarm/settings.py` rather than duplicating model IDs in benchmark code.

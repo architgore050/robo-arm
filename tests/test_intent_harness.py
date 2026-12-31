@@ -74,21 +74,23 @@ class IntentHarnessTests(unittest.TestCase):
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test-secret"})
     @patch.object(intent.urllib.request, "urlopen")
-    def test_text_only_model_gets_sensor_summary_and_sanitized_request_trace(self, urlopen):
+    def test_image_model_gets_rgb_and_sensor_summary_with_sanitized_request_trace(self, urlopen):
         urlopen.return_value = response({"kind": "gripper", "state": "open"})
         events = []
         action = intent.choose_action(
-            "sort the blue cube", observation(), model_id="iceman-contributor-free",
-            include_image=False, structured_output=False, session_id="episode-session", on_request=events.append,
+            "sort the blue cube", observation(), model_id="muse-ember-1.1",
+            include_image=True, structured_output=False, session_id="episode-session", on_request=events.append,
         )
         sent_request = urlopen.call_args.args[0]
         payload = json.loads(sent_request.data)
-        self.assertEqual(payload["model"], "iceman-contributor-free")
+        self.assertEqual(payload["model"], "muse-ember-1.1")
         self.assertNotIn("response_format", payload)
-        self.assertIsInstance(payload["messages"][1]["content"], str)
+        content = payload["messages"][1]["content"]
+        self.assertIsInstance(content, list)
+        self.assertIn("image_url", content[1])
         self.assertEqual(sent_request.get_header("X-opencode-session"), "episode-session")
         self.assertEqual(action.state, "open")
-        self.assertEqual(events[0]["input_mode"], "sensor_summary_only")
+        self.assertEqual(events[0]["input_mode"], "rgb_plus_sensor_summary")
         self.assertEqual(events[0]["parsed_action"]["state"], "open")
         self.assertNotIn("test-secret", json.dumps(events[0]))
         self.assertNotIn("Authorization", events[0])

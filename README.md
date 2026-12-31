@@ -15,13 +15,16 @@ cp .env.example .env
 # Put your OpenCode Go credential in .env as OPENAI_API_KEY
 .venv/bin/python -m roboarm.cli --scenario four_object_clutter --seed 4 --variation-cm 2
 .venv/bin/python -m roboarm.cli --evaluate-catalog --seed 4 --variation-cm 2
+.venv/bin/python -m roboarm.harness "pick up the blue cube and place it near x=54 cm, y=8 cm"
 # Model inference is explicit:
-.venv/bin/python -m roboarm.cli --model --gui "pick up the blue cube and place it near x=42 cm, y=42 cm"
+.venv/bin/python -m roboarm.cli --model --gui "pick up the blue cube and place it near x=54 cm, y=8 cm"
 ```
 
 Remove `--gui` for headless PyBullet DIRECT rendering. Without `--model`, the CLI runs a deterministic scripted pick/place baseline for the selected scene. `--evaluate-catalog` runs all seven native scenarios and reports each task separately. With `--model`, the default image-capable `muse-ember-1.1` receives the current RGB frame, a JSON sensor summary, and up to six recent action/result summaries. A model returns one bounded move, a gripper open/close, or a completion claim. The harness captures another frame after every action. A completion claim is checked against Bullet state for release, target distance, table support, and low object velocity before the run is accepted.
 
 The CLI uses image-capable `muse-ember-1.1` at `https://opencode.ai/inference/go/openai/v1`. It may consume paid OpenCode Go allowance. The live benchmark runner excludes text-only models and can add Muse with `--include-muse`. Requests use the `OPENAI_API_KEY` credential, a stable `x-opencode-session` per process, and the `roboarm-demo/1.0` client identifier. Temperature and reasoning effort remain unset. Each request has a 20-second timeout and gets one retry for network errors, rate limits, or server errors. Per-turn output reports perception, inference, simulation, and total time.
+
+`roboarm.harness.run_episode` is the shared model/simulator episode interface. The standalone harness module, CLI, and benchmark adapters all delegate to it; model ID and modality defaults live in `roboarm/settings.py`.
 
 ## Simulation and sensor contract
 
