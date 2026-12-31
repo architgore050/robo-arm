@@ -1,7 +1,7 @@
 """PyBullet DIRECT scene: Franka Panda, rigid-body tabletop, and virtual RGB-D camera."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 from .camera import BulletCamera
@@ -68,6 +68,16 @@ class TableSim:
         self._grasp_constraint: int | None = None
         self._reset_arm()
         self.camera = BulletCamera(self.client, eye=(0.45, 0, 1.45), target=(0.45, 0, self.table_z), width=320, height=240)
+        self.wrist_camera = BulletCamera(
+            self.client,
+            eye=(0.0, 0.0, 0.0),
+            target=(0.0, 0.0, -0.1),
+            width=160,
+            height=120,
+            fov_deg=78,
+            near_m=0.015,
+            far_m=0.8,
+        )
 
     @classmethod
     def from_scenario(cls, scenario, *, gui: bool = False):
@@ -95,8 +105,31 @@ class TableSim:
             p.stepSimulation(physicsClientId=self.client)
 
     def capture(self) -> CameraFrame:
-        """Render synchronized RGB, metric camera-Z depth, and body/link segmentation."""
-        return self.camera.capture()
+        """Render the fixed and gripper-mounted RGB-D views at one sim state."""
+        primary = self.camera.capture()
+        link_state = self.p.getLinkState(
+            self.robot,
+            self.ee_link,
+            computeForwardKinematics=True,
+            physicsClientId=self.client,
+        )
+        link_pos, link_orn = link_state[4], link_state[5]
+
+        def world_point(local_point):
+            point, _ = self.p.multiplyTransforms(
+                link_pos, link_orn, local_point, (0, 0, 0, 1),
+            )
+            return point
+
+        # Place the lens a little above and behind the fingertips and look
+        # toward the tool center. The view follows both translation and pose.
+        eye = world_point((0.045, 0.0, -0.12))
+        target = world_point((0.0, 0.0, 0.015))
+        up = world_point((0.0, 1.0, 0.0))
+        up = tuple(up[index] - link_pos[index] for index in range(3))
+        self.wrist_camera.set_pose(eye, target, up)
+        auxiliary = self.wrist_camera.capture()
+        return replace(primary, auxiliary_frames=(auxiliary,))
 
     def execute(self, action: Action) -> ActionResult:
         p = self.p

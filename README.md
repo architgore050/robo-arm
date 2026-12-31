@@ -1,6 +1,6 @@
 # RoboArm simulated workspace
 
-RoboArm is a software-only, closed-loop manipulation harness. A PyBullet 3D scene is the workspace: the standard Franka Panda arm, a rigid tabletop, and dynamic objects live in the same physics world. A virtual camera renders the scene on every turn. RGB, metric depth, segmentation IDs, and camera metadata feed both perception and the OpenCode Go model that selects the next bounded action.
+RoboArm is a software-only, closed-loop manipulation harness. A PyBullet 3D scene is the workspace: the standard Franka Panda arm, a rigid tabletop, and dynamic objects live in the same physics world. Each turn captures the fixed workspace camera plus an auxiliary virtual RGB-D camera mounted behind the gripper at an angle. The wrist view follows the end-effector pose and is intended to show close interaction when the arm blocks the workspace camera; both views provide RGB, metric depth, segmentation IDs, and camera metadata to the model.
 
 There is no real robot or live-camera control path in this project.
 

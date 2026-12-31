@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
 from typing import Literal, Any
 
@@ -27,6 +29,7 @@ class CameraFrame:
     depth_m: Any
     segmentation_ids: Any
     camera: CameraInfo
+    auxiliary_frames: tuple[CameraFrame, ...] = ()
 
 
 @dataclass(frozen=True)

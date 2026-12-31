@@ -31,6 +31,49 @@ class SimulationTests(unittest.TestCase):
         self.assertTrue({obj.body_id for obj in self.sim.objects}.issubset(ids))
         self.assertEqual(frame.camera.near_m, .05)
 
+    def test_wrist_camera_returns_auxiliary_rgbd_and_tracks_end_effector(self):
+        initial = self.sim.capture()
+        self.assertEqual(len(initial.auxiliary_frames), 1)
+        wrist = initial.auxiliary_frames[0]
+        self.assertEqual(wrist.rgb.shape, (120, 160, 3))
+        self.assertEqual(wrist.depth_m.shape, (120, 160))
+        self.assertEqual(wrist.segmentation_ids.shape, (120, 160))
+        self.assertTrue(np.isfinite(wrist.depth_m).all())
+        self.assertNotEqual(wrist.camera.eye_m, initial.camera.eye_m)
+        initial_eye = wrist.camera.eye_m
+
+        result = self.sim.execute(Action("move", 35, 16, 15))
+        self.assertTrue(result.accepted, result.detail)
+        moved = self.sim.capture().auxiliary_frames[0]
+        self.assertNotEqual(moved.camera.eye_m, initial_eye)
+        self.assertNotEqual(moved.camera.view_matrix, wrist.camera.view_matrix)
+        result = self.sim.execute(Action("move", 35, 16, 5))
+        self.assertTrue(result.accepted, result.detail)
+        approach = self.sim.capture().auxiliary_frames[0]
+        target_id = self.sim.objects[0].body_id
+        visible_target_pixels = int(np.sum((approach.segmentation_ids & ((1 << 24) - 1)) == target_id))
+        self.assertGreater(visible_target_pixels, 0)
+
+    def test_wrist_camera_sees_target_when_fixed_view_is_occluded(self):
+        def target_pixels(frame, body_id):
+            ids = frame.segmentation_ids & ((1 << 24) - 1)
+            return int(np.sum(ids == body_id))
+
+        target_id = self.sim.objects[1].body_id  # tall red cube
+        initial = self.sim.capture()
+        self.assertGreater(target_pixels(initial, target_id), 0)
+
+        # Stage, then hover directly over the tall target: the arm itself
+        # blocks the fixed top-down camera, but the gripper-mounted view
+        # stays angled behind the fingers and keeps the target in frame.
+        for pose in ((30, 30, 25), (42, 42, 15)):
+            result = self.sim.execute(Action("move", *pose))
+            self.assertTrue(result.accepted, result.detail)
+        occluded = self.sim.capture()
+        self.assertEqual(target_pixels(occluded, target_id), 0)
+        wrist_pixels = target_pixels(occluded.auxiliary_frames[0], target_id)
+        self.assertGreater(wrist_pixels, 100)
+
     def test_perception_uses_depth_and_segmentation_to_localize_scene_objects(self):
         observation = perceive(self.sim.capture())
         blue = next(obj for obj in observation.objects if obj.color == "blue")
