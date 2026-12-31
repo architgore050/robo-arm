@@ -112,7 +112,7 @@ def _observation_summary(observation: Any) -> dict[str, Any]:
                 "captured_at": auxiliary.captured_at,
                 "camera": camera_details(auxiliary.camera),
             }
-            for auxiliary in frame.auxiliary_frames
+            for auxiliary in getattr(frame, "auxiliary_frames", ()) or ()
         ],
         "objects": [asdict(item) for item in observation.objects],
     }
@@ -151,7 +151,7 @@ class EpisodeArtifacts:
             "depth_m": np.asarray(frame.depth_m, dtype=np.float32),
             "segmentation_ids": np.asarray(frame.segmentation_ids, dtype=np.int32),
         }
-        for index, auxiliary in enumerate(frame.auxiliary_frames):
+        for index, auxiliary in enumerate(getattr(frame, "auxiliary_frames", ()) or ()):
             prefix = f"auxiliary_{index}"
             sensor_arrays[f"{prefix}_rgb"] = np.asarray(auxiliary.rgb, dtype=np.uint8)
             sensor_arrays[f"{prefix}_depth_m"] = np.asarray(auxiliary.depth_m, dtype=np.float32)

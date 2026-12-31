@@ -138,6 +138,8 @@ class IntentHarnessTests(unittest.TestCase):
         content = payload["messages"][1]["content"]
         self.assertEqual(sum(item["type"] == "image_url" for item in content), 2)
         summary = json.loads(content[0]["text"])
+        self.assertEqual(summary["image_order"], ["workspace_camera", "auxiliary_camera_0"])
+        self.assertIn("fixed workspace camera first", payload["messages"][0]["content"])
         self.assertEqual(len(summary["additional_cameras"]), 1)
         self.assertEqual(events[0]["input_mode"], "rgb_multi_view_plus_sensor_summary")
         self.assertEqual(events[0]["view_count"], 2)

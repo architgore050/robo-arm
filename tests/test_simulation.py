@@ -66,6 +66,8 @@ class SimulationTests(unittest.TestCase):
         # Stage, then hover directly over the tall target: the arm itself
         # blocks the fixed top-down camera, but the gripper-mounted view
         # stays angled behind the fingers and keeps the target in frame.
+        # Staging is load-bearing: a direct home -> (42, 42, 15) move misses
+        # the IK tolerance, so both moves assert acceptance below.
         for pose in ((30, 30, 25), (42, 42, 15)):
             result = self.sim.execute(Action("move", *pose))
             self.assertTrue(result.accepted, result.detail)

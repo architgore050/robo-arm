@@ -74,6 +74,17 @@ class LiveEvaluationTests(unittest.TestCase):
             self.assertEqual([row["kind"] for row in event_rows], ["observation", "model_request", "episode_end"])
             self.assertTrue((Path(tempdir) / "episode" / "result.json").is_file())
 
+    def test_artifacts_accept_legacy_frame_without_auxiliary_frames(self):
+        legacy = observation()
+        del legacy.frame.auxiliary_frames
+        with tempfile.TemporaryDirectory() as tempdir:
+            artifacts = EpisodeArtifacts(Path(tempdir) / "episode", {"model_id": "fake"})
+            saved = artifacts.record_observation(1, legacy)
+            with np.load(saved) as arrays:
+                self.assertEqual(sorted(arrays.files), ["depth_m", "rgb", "segmentation_ids"])
+            summary = json.loads(saved.with_suffix(".json").read_text())
+            self.assertEqual(summary["auxiliary_cameras"], [])
+
     def test_matrix_pairs_tasks_across_models_and_records_failures(self):
         calls = []
 
