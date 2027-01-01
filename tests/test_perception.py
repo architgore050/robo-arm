@@ -3,11 +3,19 @@ import unittest
 
 import numpy as np
 
+from roboarm.constants import (
+    COLOR_MATCH_MAX_SQDIST,
+    COLORS,
+    TABLE_Z_M,
+    WORKSPACE_HEIGHT_CM,
+    WORKSPACE_ORIGIN_M,
+    WORKSPACE_WIDTH_CM,
+)
 from roboarm.perception import BACKGROUND_SEGMENTATION_ID, perceive
 from roboarm.sim import TableSim
 from roboarm.types import Action, CameraFrame, CameraInfo, ObjectEstimate
 
-_BLUE = (30, 80, 235)
+_BLUE = COLORS["blue"][1]
 _GREY = (128, 128, 128)
 
 
@@ -278,6 +286,40 @@ class CloseApproachFusionTests(unittest.TestCase):
         self.assertAlmostEqual(estimate.x_cm, red.x_cm, delta=1.0)
         self.assertAlmostEqual(estimate.y_cm, red.y_cm, delta=1.0)
         self.assertAlmostEqual(estimate.height_cm, red.height_cm, delta=1.0)
+
+
+class RenderedColourCalibrationTests(unittest.TestCase):
+    def setUp(self):
+        self.sim = TableSim(objects=[
+            ("blue-cube", "blue", 15, 15, 5), ("red-cube", "red", 45, 15, 5),
+            ("green-cube", "green", 15, 45, 5), ("yellow-cube", "yellow", 45, 45, 5)])
+
+    def tearDown(self):
+        self.sim.close()
+
+    def test_rendered_colours_match_palette_and_pass_perception_gate(self):
+        frame = self.sim.capture()
+        instances = frame.segmentation_ids & ((1 << 24) - 1)
+        estimates = {o.segmentation_id: o for o in perceive(frame).objects}
+        for obj in self.sim.objects:
+            with self.subTest(color=obj.color):
+                mask = instances == obj.body_id
+                self.assertGreaterEqual(int(mask.sum()), 100)  # stable median; probe: 221
+                median = tuple(np.median(frame.rgb[mask], axis=0).astype(int).tolist())
+                dists = {n: sum((a - b) ** 2 for a, b in zip(median, rgb))
+                         for n, (_, rgb) in COLORS.items()}
+                self.assertEqual(min(dists, key=dists.get), obj.color)
+                self.assertLessEqual(dists[obj.color], COLOR_MATCH_MAX_SQDIST)
+                self.assertIn(obj.body_id, estimates)  # end-to-end through the gate
+                self.assertEqual(estimates[obj.body_id].color, obj.color)
+
+    def test_camera_info_carries_canonical_table_and_origin(self):
+        for info in (self.sim.camera.info, self.sim.wrist_camera.info):
+            self.assertEqual(info.table_z_m, TABLE_Z_M)
+            self.assertEqual(info.workspace_origin_m, WORKSPACE_ORIGIN_M)
+        self.assertEqual(TableSim.table_z, TABLE_Z_M)
+        self.assertEqual((TableSim.width_cm, TableSim.height_cm),
+                         (WORKSPACE_WIDTH_CM, WORKSPACE_HEIGHT_CM))
 
 
 if __name__ == "__main__":

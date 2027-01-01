@@ -17,6 +17,7 @@ from collections.abc import Callable
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
+from .constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from .intent import PROMPT_VERSION, choose_actions
 from .perception import perceive
 from .run_logging import NULL_LOGGER, create_run_logger, default_run_dir
@@ -32,8 +33,6 @@ from .sim import TableSim
 from .types import ActionResult
 from .verification import verify_placement
 
-_WORKSPACE_ORIGIN_M = (0.15, -0.3)
-_DEFAULT_TABLE_Z_M = 0.625
 # Cap recorded diagnostic contact points so a dense contact patch cannot
 # bloat run artifacts; ``contact_points_truncated`` flags any capping.
 _DIAGNOSTIC_CONTACT_POINT_CAP = 32
@@ -43,8 +42,8 @@ def _workspace_pose(pos_m, table_z_m: float) -> dict:
     x, y, z = float(pos_m[0]), float(pos_m[1]), float(pos_m[2])
     return {
         "world_m": [x, y, z],
-        "workspace_cm": [round((x - _WORKSPACE_ORIGIN_M[0]) * 100, 3),
-                         round((y - _WORKSPACE_ORIGIN_M[1]) * 100, 3)],
+        "workspace_cm": [round((x - WORKSPACE_ORIGIN_M[0]) * 100, 3),
+                         round((y - WORKSPACE_ORIGIN_M[1]) * 100, 3)],
         "z_above_table_cm": round((z - table_z_m) * 100, 3),
     }
 
@@ -83,9 +82,9 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
     gt: dict = {"not_model_visible": True, "available": False}
     errors: list[str] = []
     try:
-        table_z = float(getattr(sim, "table_z", _DEFAULT_TABLE_Z_M))
+        table_z = float(getattr(sim, "table_z", TABLE_Z_M))
     except (TypeError, ValueError):
-        table_z = _DEFAULT_TABLE_Z_M
+        table_z = TABLE_Z_M
     gt["table_z_m"] = table_z
 
     def plain_action(action):
@@ -101,7 +100,7 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
         try:
             x, y, z = (float(commanded_action.x_cm), float(commanded_action.y_cm),
                        float(commanded_action.z_cm))
-            target_m = [0.15 + x / 100, -0.3 + y / 100, table_z + z / 100 - 0.02]
+            target_m = [WORKSPACE_ORIGIN_M[0] + x / 100, WORKSPACE_ORIGIN_M[1] + y / 100, table_z + z / 100 - 0.02]
             commanded_move = {"workspace_cm": [x, y], "z_cm": z, "ee_target_world_m": target_m}
             commanded["move_target"] = commanded_move
             commanded["commanded_orientation_euler_rad"] = [math.pi, 0.0, 0.0]
@@ -159,10 +158,10 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
         return {
             "min_world_m": [round(v, 6) for v in mn],
             "max_world_m": [round(v, 6) for v in mx],
-            "min_workspace_cm": [round((mn[0] - _WORKSPACE_ORIGIN_M[0]) * 100, 3),
-                                 round((mn[1] - _WORKSPACE_ORIGIN_M[1]) * 100, 3)],
-            "max_workspace_cm": [round((mx[0] - _WORKSPACE_ORIGIN_M[0]) * 100, 3),
-                                 round((mx[1] - _WORKSPACE_ORIGIN_M[1]) * 100, 3)],
+            "min_workspace_cm": [round((mn[0] - WORKSPACE_ORIGIN_M[0]) * 100, 3),
+                                 round((mn[1] - WORKSPACE_ORIGIN_M[1]) * 100, 3)],
+            "max_workspace_cm": [round((mx[0] - WORKSPACE_ORIGIN_M[0]) * 100, 3),
+                                 round((mx[1] - WORKSPACE_ORIGIN_M[1]) * 100, 3)],
             "min_z_above_table_cm": round((mn[2] - table_z) * 100, 3),
             "max_z_above_table_cm": round((mx[2] - table_z) * 100, 3),
             "top_z_above_table_cm": round((mx[2] - table_z) * 100, 3),

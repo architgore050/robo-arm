@@ -14,6 +14,7 @@ import zlib
 import time
 from dataclasses import asdict, replace
 
+from .constants import WORKSPACE_HEIGHT_CM, WORKSPACE_MAX_Z_CM, WORKSPACE_WIDTH_CM
 from .settings import (
     API_KEY_ENV,
     BASE_URL,
@@ -208,12 +209,12 @@ def _parse_action(result: dict, observation: Observation) -> Action:
         if object_id not in visible_ids:
             raise ValueError("completion target must be currently visible with valid depth")
         goal_x, goal_y = (float(value) for value in result["goal_xy_cm"])
-        if not (0 <= goal_x <= 60 and 0 <= goal_y <= 60):
-            raise ValueError("completion target is outside the 60 x 60 cm workspace")
+        if not (0 <= goal_x <= WORKSPACE_WIDTH_CM and 0 <= goal_y <= WORKSPACE_HEIGHT_CM):
+            raise ValueError(f"completion target is outside the {WORKSPACE_WIDTH_CM:g} x {WORKSPACE_HEIGHT_CM:g} cm workspace")
         return Action("done", object_id=object_id, goal_xy_cm=(goal_x, goal_y))
     if kind == "move":
         x, y, z = (float(result[k]) for k in ("x_cm", "y_cm", "z_cm"))
-        if not (0 <= x <= 60 and 0 <= y <= 60 and 0 <= z <= 30):
+        if not (0 <= x <= WORKSPACE_WIDTH_CM and 0 <= y <= WORKSPACE_HEIGHT_CM and 0 <= z <= WORKSPACE_MAX_Z_CM):
             raise ValueError("model action is outside the simulation workspace")
         return Action("move", x, y, z)
     if kind == "gripper" and result["state"] in ("open", "closed"):
@@ -270,7 +271,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
     summary = {"task": task, "recent_turns": list(history)[-6:], "camera": camera, "objects_from_rgbd_segmentation": details,
         "image_order": ["workspace_camera", *[f"auxiliary_camera_{index}" for index in range(len(auxiliary_frames))]],
         "additional_cameras": auxiliary_cameras,
-        "action_limits": {"x_cm": [0, 60], "y_cm": [0, 60], "z_cm": [0, 30]}}
+        "action_limits": {"x_cm": [0, int(WORKSPACE_WIDTH_CM)], "y_cm": [0, int(WORKSPACE_HEIGHT_CM)], "z_cm": [0, int(WORKSPACE_MAX_Z_CM)]}}
     action_schema = (
         '{"kind":"move","x_cm":number,"y_cm":number,"z_cm":number}, '
         '{"kind":"gripper","state":"open"|"closed"}, or '
