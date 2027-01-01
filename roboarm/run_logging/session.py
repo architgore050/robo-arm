@@ -1,0 +1,550 @@
+"""Run session recording: directory layout, manifest/summary, events timeline.
+
+``RunLogger`` is the persistence-owning half of the logging facade. Callers
+(the harness/CLI) issue coarse ``log_*`` commands with plain payloads; this
+module owns file names, JSONL flushing, PNG/``.npz`` saving (via
+``media``), chat artifacts (via ``chat_history``), diagnostic labelling
+(via ``diagnostics``), secret redaction (via ``sanitize``), and the
+terminal summary. It imports nothing from the simulation/model layers.
+
+Directory semantics: a run directory must be new or empty. Refusing a
+non-empty directory prevents two runs silently mixing into one
+``events.jsonl`` with restarted indices and stale images.
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+from urllib.parse import urlparse
+
+from .chat_history import build_chat_artifact
+from .diagnostics import label_diagnostic
+from .media import save_png, save_sensor_npz
+from .sanitize import json_default, sanitize
+
+try:  # settings are plain constants; guard so the infra stays importable alone
+    from ..settings import (
+        API_KEY_ENV,
+        BASE_URL,
+        MODEL,
+        MODEL_INPUT_MODALITIES,
+        MODEL_STRUCTURED_OUTPUT,
+        REQUIRE_IMAGE_INPUT,
+        model_request_policy,
+    )
+except Exception:  # pragma: no cover - settings always present in this repo
+    API_KEY_ENV, BASE_URL, MODEL = "OPENAI_API_KEY", "", "muse-ember-1.1"
+    MODEL_INPUT_MODALITIES, MODEL_STRUCTURED_OUTPUT, REQUIRE_IMAGE_INPUT = frozenset({"text", "image"}), True, True
+    model_request_policy = None
+
+
+def _model_request_policy_snapshot() -> dict[str, Any]:
+    """Effective request policy for the manifest; never raises, never leaks env values."""
+    if model_request_policy is None:
+        return {"available": False}
+    try:
+        policy = model_request_policy()
+    except Exception as exc:  # message may embed the offending env value; record type only
+        return {"available": False, "error_type": type(exc).__name__}
+    return {
+        "available": True,
+        "timeout_seconds": policy.timeout_seconds,
+        "max_attempts": policy.max_attempts,
+        "backoff_base_seconds": policy.backoff_base_seconds,
+        "backoff_max_seconds": policy.backoff_max_seconds,
+        "worst_case_seconds": policy.worst_case_seconds,
+    }
+
+
+def _write_json(path: Path, value: Any) -> None:
+    path.write_text(
+        json.dumps(sanitize(value), indent=2, sort_keys=True, default=json_default) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _git_revision() -> str | None:
+    try:
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"], check=True, capture_output=True,
+            text=True, timeout=2,
+        ).stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def task_slug(task: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", str(task).lower()).strip("-")[:60].strip("-")
+    return slug or "task"
+
+
+def default_run_dir(task: str, *, base: str | Path = Path("artifacts/runs"),
+                    now: datetime | None = None) -> Path:
+    """Timestamped default: ``artifacts/runs/<timestamp>-<slug>-<rand6>/``."""
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+    return Path(base) / f"{stamp}-{task_slug(task)}-{uuid.uuid4().hex[:6]}"
+
+
+def _safe_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+class RunLogger:
+    """Writes one episode's manifest, events timeline, chat, images, summary."""
+
+    is_enabled = True
+
+    def __init__(self, directory: str | Path, manifest: Mapping[str, Any]):
+        self.directory = Path(directory)
+        if self.directory.exists() and not self.directory.is_dir():
+            raise FileExistsError(f"run artifact path exists and is not a directory: {self.directory}")
+        if self.directory.is_dir() and any(self.directory.iterdir()):
+            raise FileExistsError(
+                f"run artifact directory already exists and is not empty: {self.directory}; "
+                "choose a new --artifact-dir (refusing to mix two runs in one directory)")
+        self.directory.mkdir(parents=True, exist_ok=True)
+        for sub in ("images", "sensors", "chat"):
+            (self.directory / sub).mkdir(parents=True, exist_ok=True)
+        self.events_path = self.directory / "events.jsonl"
+        self.manifest = sanitize(dict(manifest))
+        _write_json(self.directory / "manifest.json", self.manifest)
+        self._event_count = 0
+        self._finished = False
+        self._summary: dict[str, Any] | None = None
+        self._frame_turn: dict[int, int] = {}
+        self._turn_images: dict[int, list[dict[str, Any]]] = {}
+        self._images_by_frame: dict[int, list[dict[str, Any]]] = {}
+        self._call_count = 0
+        self.turns_started = 0
+        self.model_requests = 0
+        self.request_attempts = 0
+        self.request_retries = 0
+        self.actions_executed = 0
+        self.accepted_actions = 0
+        self.rejected_decisions = 0
+        self._model_latency_total_s = 0.0
+        self._events = self.events_path.open("w", encoding="utf-8")
+        self._append("episode_start", None, {
+            "task": self.manifest.get("task"),
+            "task_prompt": self.manifest.get("task_prompt"),
+            "model_id": self.manifest.get("model_id"),
+        })
+
+    # -- low-level event writing -------------------------------------------
+    def _append(self, kind: str, turn: int | None, payload: Mapping[str, Any] | None = None,
+                diagnostic: Mapping[str, Any] | None = None) -> None:
+        event: dict[str, Any] = {
+            "event_index": self._event_count,
+            "kind": kind,
+            "turn": turn,
+            "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        if payload:
+            event.update(dict(payload))
+        labelled = label_diagnostic(diagnostic)
+        if labelled is not None:
+            event["diagnostic_ground_truth"] = labelled
+        self._event_count += 1
+        self._events.write(json.dumps(sanitize(event), sort_keys=True, default=json_default) + "\n")
+        self._events.flush()
+
+    def close(self) -> None:
+        if not self._events.closed:
+            self._events.close()
+
+    # -- coarse-grained log commands (the caller-facing facade) ------------
+    def log_observation(self, turn: int, payload: Mapping[str, Any], *,
+                        diagnostic: Mapping[str, Any] | None = None,
+                        stage: str = "pre_action") -> dict[str, Any]:
+        """Persist one observation: images, sensor bundle, metadata event."""
+        payload = dict(payload)
+        frame_id = payload.get("frame_id")
+        if isinstance(frame_id, int):
+            self._frame_turn[frame_id] = turn
+        self.turns_started = max(self.turns_started, _safe_int(turn))
+
+        views = payload.pop("views", []) or []
+        images: list[dict[str, Any]] = []
+        sensor_arrays: dict[str, Any] = {}
+        safe_stage = "".join(c if c.isalnum() or c in "._-" else "_" for c in str(stage))
+        for index, view in enumerate(views):
+            if not isinstance(view, Mapping):
+                continue
+            view_name = str(view.get("view") or f"view_{index}")
+            view_frame_id = view.get("frame_id", frame_id)
+            entry: dict[str, Any] = {"view": view_name, "frame_id": view_frame_id}
+            prefix = "auxiliary_%d" % (index - 1) if index else ""
+            for key in ("rgb", "depth_m", "segmentation_ids"):
+                value = view.get(key)
+                if value is not None:
+                    sensor_arrays[f"{prefix}_{key}" if prefix else key] = value
+            rgb = view.get("rgb")
+            if rgb is not None:
+                try:
+                    stem = f"turn-{turn:03d}-{safe_stage}-frame{view_frame_id}-{view_name}" \
+                        if view_frame_id is not None else f"turn-{turn:03d}-{safe_stage}-{view_name}"
+                    rel = f"images/{stem}.png"
+                    info = save_png(self.directory / rel, rgb)
+                    entry.update({"path": rel, **info})
+                except Exception as exc:
+                    entry["image_error"] = f"{type(exc).__name__}: {exc}"
+            else:
+                entry["image_error"] = "no rgb array on frame"
+            images.append(entry)
+
+        sensor_file = None
+        sensor_error = None
+        if sensor_arrays:
+            try:
+                name = f"turn-{turn:03d}-frame{frame_id}-sensors.npz" if frame_id is not None \
+                    else f"turn-{turn:03d}-sensors.npz"
+                save_sensor_npz(self.directory / "sensors" / name, sensor_arrays)
+                sensor_file = f"sensors/{name}"
+            except Exception as exc:
+                sensor_error = f"{type(exc).__name__}: {exc}"
+        else:
+            sensor_error = "no sensor arrays on frame"
+
+        event_payload = {
+            "stage": stage,
+            "frame_id": frame_id,
+            "captured_at": payload.get("captured_at"),
+            "objects": payload.get("objects") or [],
+            "camera": payload.get("camera") or {},
+            "auxiliary_cameras": payload.get("auxiliary_cameras") or [],
+            "images": images,
+            "sensor_file": sensor_file,
+            "sensor_error": sensor_error,
+        }
+        self._turn_images[int(turn)] = images
+        if isinstance(frame_id, int):
+            self._images_by_frame[frame_id] = images
+        self._append("observation", turn, event_payload, diagnostic)
+        return {"images": images, "sensor_file": sensor_file, "sensor_error": sensor_error}
+
+    def log_model_call(self, turn: int | None, trace: Mapping[str, Any], *,
+                       diagnostic: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Persist one full chat exchange (file + linked model_request event)."""
+        trace = dict(trace) if isinstance(trace, Mapping) else {}
+        self.model_requests += 1
+        attempts = _safe_int(trace.get("attempts"))
+        retries_raw = trace.get("retry_count")
+        retries = _safe_int(retries_raw) if retries_raw is not None else max(0, attempts - 1)
+        self.request_attempts += attempts
+        self.request_retries += max(0, retries)
+        latency = trace.get("latency_seconds")
+        if isinstance(latency, (int, float)):
+            self._model_latency_total_s += float(latency)
+
+        self._call_count += 1
+        turn_label = f"turn-{int(turn):03d}" if isinstance(turn, int) else "turn-000"
+        call_id = f"{turn_label}-call-{self._call_count}"
+        frame_id = trace.get("frame_id")
+        image_refs: list[Mapping[str, Any]] = []
+        if isinstance(turn, int):
+            image_refs = self._turn_images.get(turn, [])
+        if not image_refs and isinstance(frame_id, int):
+            image_refs = self._images_by_frame.get(frame_id, [])
+
+        chat_file = None
+        chat_error = None
+        chat: dict[str, Any] = {}
+        try:
+            chat = build_chat_artifact(trace, turn=turn, call_id=call_id, image_refs=image_refs)
+            frame_part = f"-frame{frame_id}" if frame_id is not None else ""
+            chat_rel = f"chat/{turn_label}-call{self._call_count}{frame_part}.json"
+            _write_json(self.directory / chat_rel, chat)
+            chat_file = chat_rel
+        except Exception as exc:
+            chat_error = f"{type(exc).__name__}: {exc}"
+
+        event_payload: dict[str, Any] = dict(trace)
+        event_payload.update({
+            "call_id": call_id,
+            "chat_file": chat_file,
+            "chat_error": chat_error,
+            "reasoning_present": bool(chat.get("reasoning_present")) if chat else False,
+            "finish_reason": trace.get("response_finish_reason", trace.get("finish_reason")),
+        })
+        self._append("model_request", turn, event_payload, diagnostic)
+        return {"call_id": call_id, "chat_file": chat_file, "chat_error": chat_error}
+
+    # Backward-compatible callback adapters (frame_id -> turn routing).
+    def on_request(self, event: Mapping[str, Any]) -> None:
+        frame_id = event.get("frame_id") if isinstance(event, Mapping) else None
+        turn = self._frame_turn.get(frame_id) if isinstance(frame_id, int) else None
+        self.log_model_call(turn, event)
+
+    def log_action_result(self, turn: int, action: Any, result: Any, *,
+                          batch_index: int | None = None, batch_size: int | None = None,
+                          diagnostic: Mapping[str, Any] | None = None,
+                          simulation_s: float | None = None) -> None:
+        self.actions_executed += 1
+        accepted = bool(getattr(result, "accepted", False))
+        if accepted:
+            self.accepted_actions += 1
+        self._append("action_result", turn, {
+            "batch_index": batch_index,
+            "batch_size": batch_size,
+            "action": action,
+            "accepted": accepted,
+            "detail": getattr(result, "detail", None),
+            "simulation_s": simulation_s,
+        }, diagnostic)
+
+    def on_action_result(self, turn: int, action: Any, result: Any) -> None:
+        self.log_action_result(turn, action, result)
+
+    def log_rejection(self, turn: int, action: Any, reason: str, *,
+                      feedback: str | None = None,
+                      diagnostic: Mapping[str, Any] | None = None) -> None:
+        self.rejected_decisions += 1
+        self._append("rejection", turn, {
+            "action": action,
+            "accepted": False,
+            "reason": reason,
+            "feedback_to_model": feedback,
+        }, diagnostic)
+
+    def log_verification(self, turn: int, action: Any, verification: Any, *,
+                         diagnostic: Mapping[str, Any] | None = None) -> None:
+        payload: dict[str, Any] = {"verification": verification, "action": action}
+        data = sanitize(verification)
+        if isinstance(data, Mapping):
+            payload["success"] = bool(data.get("success"))
+            payload["distance_cm"] = data.get("distance_cm")
+            payload["detail"] = data.get("detail")
+        self._append("verification", turn, payload, diagnostic)
+
+    # -- terminal summary ---------------------------------------------------
+    def finish(self, *, success: bool, outcome_kind: str, verification: Any = None,
+               error: Any = None, wall_seconds: float | None = None,
+               timings: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        if self._finished and self._summary is not None:
+            return self._summary
+        self._finished = True
+        if isinstance(error, BaseException):
+            error_type = type(error).__name__
+            error_message = str(error)
+        elif error is not None:
+            error_type, error_message = None, str(error)
+        else:
+            error_type = error_message = None
+
+        verification_data = sanitize(verification) if verification is not None else None
+        summary: dict[str, Any] = {
+            "task": self.manifest.get("task"),
+            "task_prompt": self.manifest.get("task_prompt", self.manifest.get("task")),
+            "model_id": self.manifest.get("model_id"),
+            "model_modalities": self.manifest.get("model_modalities"),
+            "input_modality": self.manifest.get("input_modality"),
+            "structured_output": self.manifest.get("structured_output"),
+            "image_enabled": self.manifest.get("image_enabled"),
+            "scenario": self.manifest.get("scenario"),
+            "seed": self.manifest.get("seed"),
+            "variation_cm": self.manifest.get("variation_cm"),
+            "max_turns": self.manifest.get("max_turns"),
+            "gui": self.manifest.get("gui"),
+            "git_revision": self.manifest.get("git_revision"),
+            "started_at_utc": self.manifest.get("started_at_utc"),
+            "ended_at_utc": datetime.now(timezone.utc).isoformat(),
+            "success": bool(success),
+            "outcome": outcome_kind,
+            "outcome_kind": outcome_kind,
+            "error_type": error_type,
+            "error_message": error_message,
+            "error": f"{error_type}: {error_message}" if error_type else error_message,
+            "verification": verification_data,
+            "final_distance_cm": (
+                verification_data.get("distance_cm") if isinstance(verification_data, Mapping) else None),
+            "counts": {
+                "turns": self.turns_started,
+                "observations": self.turns_started,
+                "model_requests": self.model_requests,
+                "request_attempts": self.request_attempts,
+                "request_retries": self.request_retries,
+                "actions_executed": self.actions_executed,
+                "accepted_actions": self.accepted_actions,
+                "rejected_decisions": self.rejected_decisions,
+            },
+            "timings": {
+                **dict(timings or {}),
+                "wall_seconds": wall_seconds,
+                "total_model_latency_s": round(self._model_latency_total_s, 6),
+            },
+            "timing_notes": (
+                "Phase wall-times: perception_s excludes artifact recording; "
+                "simulation_s is sim.execute only; inference_s includes the "
+                "request-trace callback; recording_s is artifact-writing time "
+                "and overlaps the surrounding phases (non-additive); "
+                "diagnostic_s is simulator ground-truth capture time."),
+            "events_file": "events.jsonl",
+            "manifest_file": "manifest.json",
+            "images_dir": "images",
+            "sensors_dir": "sensors",
+            "chat_dir": "chat",
+        }
+        self._summary = sanitize(summary)
+        try:
+            self._append("episode_end", None, self._summary)
+            _write_json(self.directory / "summary.json", self._summary)
+            (self.directory / "summary.md").write_text(
+                self._render_summary_markdown(self._summary), encoding="utf-8")
+        finally:
+            self.close()
+        return self._summary
+
+    def _render_summary_markdown(self, summary: Mapping[str, Any]) -> str:
+        counts = summary.get("counts") or {}
+        timings = summary.get("timings") or {}
+        verification = summary.get("verification") or {}
+        lines = [
+            "# RoboArm run summary",
+            "",
+            f"- Outcome: `{summary.get('outcome')}` (success={summary.get('success')})",
+        ]
+        if summary.get("final_distance_cm") is not None:
+            lines.append(f"- Final distance to goal: {summary['final_distance_cm']} cm")
+        if verification.get("detail"):
+            lines.append(f"- Verification: {verification['detail']}")
+        if summary.get("error"):
+            lines.append(f"- Error: {summary['error']}")
+        lines += [
+            f"- Model: `{summary.get('model_id')}` modalities={summary.get('model_modalities')} "
+            f"input={summary.get('input_modality')} structured_output={summary.get('structured_output')}",
+            f"- Scenario: {summary.get('scenario')} seed={summary.get('seed')} "
+            f"variation_cm={summary.get('variation_cm')} max_turns={summary.get('max_turns')} gui={summary.get('gui')}",
+            f"- Git revision: {summary.get('git_revision')}",
+            f"- Started: {summary.get('started_at_utc')}  Ended: {summary.get('ended_at_utc')}",
+            "",
+            "## Task prompt",
+            "",
+            str(summary.get("task_prompt") or ""),
+            "",
+            "## Counts and timings",
+            "",
+            f"- Turns: {counts.get('turns')}  Model requests: {counts.get('model_requests')}  "
+            f"Request attempts: {counts.get('request_attempts')}  Retries: {counts.get('request_retries')}",
+            f"- Actions executed: {counts.get('actions_executed')}  "
+            f"Accepted: {counts.get('accepted_actions')}  Rejected decisions: {counts.get('rejected_decisions')}",
+            f"- Wall seconds: {timings.get('wall_seconds')}  "
+            f"Perception s (excl. recording): {timings.get('perception_s')}  "
+            f"Inference s (incl. trace callback): {timings.get('inference_s')}  "
+            f"Simulation s (execute only): {timings.get('simulation_s')}  "
+            f"Recording s (overlaps phases): {timings.get('recording_s')}  "
+            f"Diagnostic s: {timings.get('diagnostic_s')}  "
+            f"Model latency s: {timings.get('total_model_latency_s')}",
+            "",
+            "## How to read this directory",
+            "",
+            "- `events.jsonl` -- append-only per-turn timeline: observation -> model_request -> "
+            "action_result/rejection/verification -> episode_end.",
+            "- `chat/` -- exact per-call chat history (system/user messages as sent, image "
+            "parts as sha256 references to `images/`, full response message incl. any "
+            "reasoning fields, parsed actions); each `model_request` event links here via `chat_file`.",
+            "- `images/` -- per-turn RGB PNGs (`turn-NNN-<stage>-frameNNNN-<view>.png`); `sensors/` holds "
+            "matching RGB/depth/segmentation `.npz` arrays.",
+            "- `manifest.json` -- settings snapshot taken at episode start; `summary.json` -- this "
+            "file in machine-readable form.",
+            "- Events may carry `diagnostic_ground_truth` (simulator truth, "
+            "`not_model_visible: true`). That section is offline diagnosis only and was never "
+            "included in the model prompt or sensor summary.",
+            "",
+        ]
+        return "\n".join(lines)
+
+
+class NullRunLogger:
+    """No-op logger with the identical facade surface (disabled logging)."""
+
+    is_enabled = False
+    directory = None
+
+    def log_observation(self, *args, **kwargs):
+        return None
+
+    def log_model_call(self, *args, **kwargs):
+        return None
+
+    def log_action_result(self, *args, **kwargs):
+        return None
+
+    def log_rejection(self, *args, **kwargs):
+        return None
+
+    def log_verification(self, *args, **kwargs):
+        return None
+
+    def finish(self, *args, **kwargs):
+        return None
+
+    def on_request(self, *args, **kwargs):
+        return None
+
+    def on_action_result(self, *args, **kwargs):
+        return None
+
+    def close(self):
+        return None
+
+
+NULL_LOGGER = NullRunLogger()
+
+
+def create_run_logger(directory: str | Path, *, task: str, model_id: str,
+                      modalities: Any = None, image_enabled: bool = True,
+                      structured_output: bool = True, scenario: str = "two_object_sort",
+                      seed: int = 0, variation_cm: float = 0.0, max_turns: int = 24,
+                      gui: bool = False, prompt_version: str | None = None,
+                      target_id: str | None = None,
+                      goal_xy_cm: Any = None) -> RunLogger:
+    """Build a logger with the standard sanitized settings manifest.
+
+    Raises ``FileExistsError`` if ``directory`` is non-empty (see module
+    docstring); callers that treat logging as optional should catch and
+    fall back to ``NULL_LOGGER``.
+    """
+    if model_id == MODEL:
+        modal = sorted(MODEL_INPUT_MODALITIES)
+    elif modalities:
+        modal = sorted(str(m) for m in modalities)
+    else:
+        modal = ["image", "text"] if image_enabled else ["text"]
+    manifest: dict[str, Any] = {
+        "task": task,
+        "task_prompt": task,
+        "model_id": model_id,
+        "model_modalities": modal,
+        "input_modality": "rgb+sensor_summary" if image_enabled else "sensor_summary_only",
+        "image_enabled": bool(image_enabled),
+        "structured_output": bool(structured_output),
+        "prompt_version": prompt_version,
+        "scenario": scenario,
+        "seed": seed,
+        "variation_cm": variation_cm,
+        "max_turns": max_turns,
+        "gui": bool(gui),
+        "target_id": target_id,
+        "goal_xy_cm": list(goal_xy_cm) if goal_xy_cm is not None else None,
+        "started_at_utc": datetime.now(timezone.utc).isoformat(),
+        "git_revision": _git_revision(),
+        "endpoint_host": urlparse(BASE_URL).hostname,
+        "settings": {
+            "default_model": MODEL,
+            "default_model_input_modalities": sorted(MODEL_INPUT_MODALITIES),
+            "default_model_structured_output": MODEL_STRUCTURED_OUTPUT,
+            "require_image_input": REQUIRE_IMAGE_INPUT,
+            "provider_key_env_name": API_KEY_ENV,  # name only; the value is never recorded
+            "endpoint_host": urlparse(BASE_URL).hostname,
+            "model_request_policy": _model_request_policy_snapshot(),
+        },
+    }
+    return RunLogger(directory, manifest)

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .evaluation import evaluate_scenario, run_catalog
 from .harness import run_episode
-from .run_artifacts import default_run_dir
+from .run_logging import default_run_dir
 from .scenarios import scenario_names
 from .settings import MODEL
 
@@ -34,7 +34,7 @@ def run(
     """Compatibility facade: offline baseline or the shared agentic harness.
 
     ``--model`` runs write per-run artifacts by default (see
-    ``roboarm.run_artifacts``); pass ``artifact_dir`` to override the
+    ``roboarm.run_logging``); pass ``artifact_dir`` to override the
     directory or ``disable_run_artifacts=True`` to turn logging off.
     Scripted (non-model) runs are not logged: they have no model loop and
     already report through the evaluation path.
@@ -81,7 +81,8 @@ def main() -> None:
     parser.add_argument("--variation-cm", type=float, default=0.0)
     parser.add_argument("--model", action="store_true", help=f"run image-capable OpenCode model {MODEL}")
     parser.add_argument("--artifact-dir", "--run-artifact-dir", dest="artifact_dir", type=Path, default=None,
-                        help="directory for per-run model artifacts (default: artifacts/runs/<timestamp>-<task-slug>/)")
+                        help="directory for per-run model artifacts (default: artifacts/runs/<timestamp>-<task-slug>-<rand6>/; "
+                             "must be new or empty when overridden; ignored for scripted/catalog runs)")
     parser.add_argument("--no-run-logging", "--disable-run-logging", "--no-artifacts",
                         dest="disable_run_artifacts", action="store_true",
                         help="disable automatic per-run artifact logging for --model runs")
@@ -97,6 +98,8 @@ def main() -> None:
     if args.evaluate_catalog:
         if args.model:
             parser.error("--evaluate-catalog is offline; omit --model")
+        if args.artifact_dir is not None and not args.disable_run_artifacts:
+            print("warning: --artifact-dir is ignored for --evaluate-catalog (scripted runs are not logged)")
         outcomes = run_catalog(seed=args.seed, variation_cm=args.variation_cm, max_tasks=args.max_tasks)
         for outcome in outcomes:
             print(

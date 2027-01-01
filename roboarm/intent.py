@@ -1,5 +1,6 @@
 """Perception-conditioned, bounded next-action decisions through OpenCode Go."""
 import base64
+import hashlib
 import json
 import http.client
 import os
@@ -162,13 +163,34 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "The simulator independently verifies this completion claim against physics state. Completion claims are single actions.",
     ])
     image_frames = (frame, *auxiliary_frames)
-    image_payloads = [
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64," +
-            base64.b64encode(_png_bytes(item.rgb)).decode("ascii")}}
-        for item in image_frames
-    ] if include_image else []
-    user_content = ([{"type": "text", "text": json.dumps(summary)}, *image_payloads]
-                    if include_image else json.dumps(summary))
+    summary_text = json.dumps(summary)
+    image_payloads = []
+    image_refs = []
+    if include_image:
+        for order_name, item in zip(summary["image_order"], image_frames):
+            png_data = _png_bytes(item.rgb)
+            image_payloads.append(
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," +
+                    base64.b64encode(png_data).decode("ascii")}})
+            # Hash references only (never base64) so artifact loggers can link
+            # this exact image to the saved per-turn PNG without duplicating it.
+            shape = getattr(item.rgb, "shape", None)
+            image_refs.append({
+                "type": "image_url",
+                "image_order": order_name,
+                "frame_id": item.frame_id,
+                "width_px": int(shape[1]) if shape is not None and len(shape) >= 2 else getattr(item.camera, "width", None),
+                "height_px": int(shape[0]) if shape is not None and len(shape) >= 1 else getattr(item.camera, "height", None),
+                "png_byte_length": len(png_data),
+                "png_sha256": hashlib.sha256(png_data).hexdigest(),
+            })
+    user_content = ([{"type": "text", "text": summary_text}, *image_payloads]
+                    if include_image else summary_text)
+    chat_messages = [
+        {"role": "system", "content": prompt},
+        {"role": "user", "content": ([{"type": "text", "text": summary_text}, *image_refs]
+                                     if include_image else summary_text)},
+    ]
     payload = {"model": model_id, "messages": [
         {"role": "system", "content": prompt},
         {"role": "user", "content": user_content},
@@ -184,8 +206,23 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "view_count": len(image_frames) if include_image else 0,
         "structured_output": structured_output,
         "system_prompt": prompt,
-        "user_text": json.dumps(summary),
+        "user_text": summary_text,
         "sensor_summary": summary,
+        "chat_request": {
+            "model": model_id,
+            "structured_output": structured_output,
+            "input_mode": ("rgb_multi_view_plus_sensor_summary" if len(image_frames) > 1 else "rgb_plus_sensor_summary")
+                if include_image else "sensor_summary_only",
+            "view_count": len(image_frames) if include_image else 0,
+            "image_order": list(summary["image_order"]) if include_image else [],
+            "recent_turns": list(summary["recent_turns"]),
+            "messages": chat_messages,
+        },
+        "response_message": None,
+        "response_finish_reason": None,
+        "response_id": None,
+        "reasoning_present": False,
+        "response_reasoning_present": False,
         "raw_response": None,
         "parsed_action": None,
         "status_code": None,
@@ -216,11 +253,25 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                 with urllib.request.urlopen(request, timeout=policy.timeout_seconds) as response:
                     status = getattr(response, "status", 200)
                     request_trace["status_code"] = status if isinstance(status, int) else 200
-                    body = json.loads(response.read())
+                    raw_body = response.read()
+                try:
+                    body = json.loads(raw_body)
+                except ValueError as exc:
+                    # Uniform attempt schema even when the body is unparseable:
+                    # record invalid_response before the invalid-action path.
+                    request_trace["attempt_records"].append({
+                        "attempt": attempt + 1,
+                        "latency_s": _rounded_latency(attempt_started),
+                        "outcome": "invalid_response",
+                        "status_code": request_trace["status_code"],
+                        "error": f"{type(exc).__name__}: {exc}",
+                    })
+                    raise
                 request_trace["attempt_records"].append({
                     "attempt": attempt + 1,
                     "latency_s": _rounded_latency(attempt_started),
                     "outcome": "ok",
+                    "status_code": request_trace["status_code"],
                     "error": None,
                 })
                 break
@@ -247,6 +298,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                     "attempt": attempt + 1,
                     "latency_s": _rounded_latency(attempt_started),
                     "outcome": "timeout" if _is_timeout_error(exc) else "transport_error",
+                    "status_code": None,
                     "error": error_text,
                 })
                 if attempt + 1 == policy.max_attempts:
@@ -267,7 +319,20 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
             verb = "timed out" if _is_timeout_error(last_error) else "failed"
             raise RuntimeError(f"OpenCode vision action request {verb} {budget}: {last_error}") from last_error
         request_trace["usage"] = body.get("usage")
-        message = body["choices"][0]["message"]["content"]
+        # Preserve the provider message object verbatim (all fields, e.g.
+        # reasoning_content/tool_calls when present) for artifact logging;
+        # parsing below still uses only its content, exactly as before.
+        choice = body["choices"][0]
+        response_message = choice["message"]
+        request_trace["response_message"] = response_message
+        request_trace["response_finish_reason"] = choice.get("finish_reason") if isinstance(choice, dict) else None
+        request_trace["response_id"] = body.get("id")
+        reasoning_present = isinstance(response_message, dict) and any(
+            response_message.get(key) not in (None, "", [], {})
+            for key in ("reasoning_content", "reasoning", "thinking", "reasoning_details"))
+        request_trace["reasoning_present"] = reasoning_present
+        request_trace["response_reasoning_present"] = reasoning_present
+        message = response_message["content"]
         request_trace["raw_response"] = message
         result = json.loads(message) if isinstance(message, str) else message
         if isinstance(result, dict) and "actions" in result:

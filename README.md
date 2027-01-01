@@ -55,9 +55,20 @@ events.jsonl    append-only per-turn timeline (flushed per event, so even a cras
 images/         per-turn RGB PNGs for the workspace and wrist cameras
                 (turn-NNN-<stage>-frameNNNN-<view>.png); sensors/ holds matching
                 RGB/depth/segmentation .npz arrays
+chat/           exact per-call chat history (turn-NNN-callK-frameNNNN.json, linked
+                from each model_request event via chat_file): system prompt and
+                user text verbatim as sent, image parts as sha256 references to
+                the saved PNGs (never base64), the structured recent_turns array,
+                the full provider response message (all fields, incl.
+                reasoning_content/tool_calls when present; reasoning_present=false
+                when absent), finish_reason/usage, and parsed actions
 ```
 
-Events may also carry a `diagnostic_ground_truth` section (labelled `not_model_visible`): simulator truth for offline diagnosis -- commanded vs achieved end-effector pose (workspace cm, height above table), fingertip heights, true object poses vs perceived estimates, and held/contact state at gripper close. It is never included in the model prompt or sensor summary. Credential values and request/session headers are redacted before anything is written. Scripted (non-`--model`) runs are not logged; they have no model loop and already report through the evaluation path. Benchmark runs keep their existing `artifacts/live-evaluation/` format.
+Events may also carry a `diagnostic_ground_truth` section (labelled `not_model_visible`): simulator truth for offline diagnosis -- commanded vs achieved end-effector pose (workspace cm, height above table), fingertip heights, true object poses vs perceived estimates, and held/contact state at gripper close. It is never included in the model prompt or sensor summary. Credential-like keys (substring-matched: `api_key`, `token`, `secret`, `auth`, `session`, `cookie`, `password`, `credential`, …), environment credential values, bearer tokens, and credential URL query parameters are redacted before anything is written. Scripted (non-`--model`) runs are not logged; they have no model loop and already report through the evaluation path (`--artifact-dir` is ignored, with a warning, for `--evaluate-catalog`). Benchmark runs keep their existing `artifacts/live-evaluation/` format.
+
+An overridden `--artifact-dir` must be new or empty: logging refuses a non-empty directory (warning printed, episode continues unlogged) so two runs can never silently mix in one `events.jsonl`. The generated default directory is unique per run.
+
+Logging lives in its own domain-independent package, `roboarm/run_logging/` (no sim/perception/intent/harness imports; named to avoid clashing with stdlib `logging`). Running scripts import only its facade and issue coarse commands -- `from roboarm.run_logging import create_run_logger, NULL_LOGGER, default_run_dir`, then `logger.log_observation(...)`, `logger.log_model_call(...)`, `logger.log_action_result(...)`, `logger.log_rejection(...)`, `logger.log_verification(...)`, `logger.finish(...)`. `NULL_LOGGER` is a no-op with the identical surface, so disabled logging costs nothing and captures no diagnostic ground truth. Internally the package splits into `session` (layout/manifest/summary/events), `sanitize` (secret redaction), `media` (PNG/.npz/sha256), `chat_history` (exact chat artifacts), and `diagnostics` (labelling caller-supplied GT payloads `not_model_visible`).
 
 ## Simulation and sensor contract
 
