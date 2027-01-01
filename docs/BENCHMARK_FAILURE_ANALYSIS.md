@@ -33,3 +33,7 @@ The distinction matters: 3/21 is the end-to-end system success rate under this p
 ```
 
 The saved run above used the same full seven-scenario, three-seed matrix with seed start 0. Compare future protocol changes on this fixed matrix and keep the old artifacts for auditability.
+
+## Follow-up
+
+The timeout policy has since been recalibrated in `roboarm/settings.py`: 60-second per-attempt timeout, three attempts retained, jittered exponential backoff (1 s base doubling to an 8 s cap), nominal worst case about 183 s per turn, overridable via `ROBOARM_MODEL_*` environment variables. The 60-second value is a judgment above the 40-second comparison suggested in recommendation 2, motivated by the 16 requests that recovered only after a timed-out attempt and the 56 recorded read timeouts. It is not derived from the p95 above: that 61.9 s figure is per-request latency spanning retries and backoff (the old ceiling was 3×20 + 0.5 + 1.0 = 61.5 s, and 14 of 106 requests exhausted all attempts), and no per-attempt timings were recorded in that run. This implements the longer-deadline arm of recommendation 2; a live re-run on the same fixed seeds is still required to measure its effect, and the policy change alone is not evidence of improvement.
