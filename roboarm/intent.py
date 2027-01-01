@@ -227,7 +227,12 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                    session_id: str | None = None, on_request=None,
                    force_single: bool = False, request_timeout_seconds: float | None = None,
                    max_request_attempts: int | None = None, sleep=None, retry_rng=None) -> tuple[Action, ...]:
-    """Ask for one action or a short sequential plan grounded in this observation."""
+    """Ask for one action or a short sequential plan grounded in this observation.
+
+    ``on_request`` is an observer callback; if it raises, the failure is
+    recorded in the trace as ``callback_error``, a warning is printed, and
+    the return value / in-flight model exception is preserved unchanged.
+    """
     model_id = model_id or MODEL
     if include_image is None:
         include_image = "image" in MODEL_INPUT_MODALITIES
@@ -386,6 +391,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "latency_seconds": None,
         "usage": None,
         "error": None,
+        "callback_error": None,
     }
     request = urllib.request.Request(BASE_URL.rstrip("/") + "/chat/completions", data=json.dumps(payload).encode(), headers={
         "Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": "roboarm-demo/1.0",
@@ -527,7 +533,12 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         if on_request is not None:
             if request_trace["latency_seconds"] is None:
                 request_trace["latency_seconds"] = time.perf_counter() - request_started
-            on_request(request_trace)
+            try:
+                on_request(request_trace)
+            except Exception as exc:
+                if request_trace.get("callback_error") is None:
+                    request_trace["callback_error"] = f"{type(exc).__name__}: {exc}"
+                print(f"warning: on_request callback failed: {type(exc).__name__}: {exc}")
 
 
 def choose_action(task: str, observation: Observation, history=(), **kwargs) -> Action:

@@ -36,6 +36,14 @@ SECRET = "sk-test-secret-value-98765"
 DONE = (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),)
 
 
+class CallbackBoom(RuntimeError):
+    pass
+
+
+BOOM = CallbackBoom("caller callback exploded")
+CREDENTIAL_ERROR = "model artifact must not contain credentials, session IDs, or request headers"
+
+
 def make_observation(frame_id=1):
     camera = CameraInfo(
         3, 2, 0.01, 2.0, (1.0,) * 16, (2.0,) * 16, (0.45, 0.0, 1.45),
@@ -944,6 +952,74 @@ class RunArtifactsTests(unittest.TestCase):
                     result = harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
             self.assertTrue(result.success)
             self.assertIn("warning: run artifact logging failed", out.getvalue())
+
+    def test_raising_user_on_request_does_not_crash_success_episode(self):
+        def raising(trace):
+            raise ValueError(CREDENTIAL_ERROR)
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode([DONE]):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    result = harness.run_episode(
+                        "pick blue", max_turns=1, artifact_dir=directory, on_request=raising)
+            self.assertTrue(result.success)
+            self.assertEqual(
+                out.getvalue().count(
+                    f"warning: on_request callback failed on turn 1: ValueError: {CREDENTIAL_ERROR}"), 1)
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "verified_success")
+            events = load_events(directory)
+            model_event = next(e for e in events if e["kind"] == "model_request")
+            self.assertEqual(model_event["callback_error"], f"ValueError: {CREDENTIAL_ERROR}")
+
+    def test_raising_user_on_request_preserves_invalid_then_done_recovery(self):
+        def raising(trace):
+            raise BOOM
+
+        plans = [RuntimeError("model returned an invalid action: unsupported action"), DONE]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    result = harness.run_episode(
+                        "pick blue", max_turns=2, artifact_dir=directory, on_request=raising)
+            self.assertTrue(result.success)
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "verified_success")
+            events = load_events(directory)
+            model_events = [e for e in events if e["kind"] == "model_request"]
+            self.assertEqual(model_events[0]["callback_error"], "CallbackBoom: caller callback exploded")
+            self.assertEqual(model_events[1]["callback_error"], "CallbackBoom: caller callback exploded")
+
+    def test_raising_user_on_request_preserves_transport_terminal_error(self):
+        def raising(trace):
+            raise BOOM
+
+        def break_trace(trace, call):
+            trace.update({"attempts": 3, "retry_count": 2, "raw_response": None,
+                          "error": "timed out", "status_code": None})
+
+        transport = RuntimeError("OpenCode vision action request timed out after 3 attempts: slow")
+        plans = [transport]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans, trace_mutator=break_trace):
+                out = io.StringIO()
+                with redirect_stdout(out), self.assertRaises(RuntimeError) as raised:
+                    harness.run_episode(
+                        "pick blue", max_turns=3, artifact_dir=directory, on_request=raising)
+            self.assertIs(raised.exception, transport)
+            self.assertIsNot(raised.exception, BOOM)
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "terminal_error")
+            self.assertIn("timed out after 3 attempts", summary["error_message"])
+            events = load_events(directory)
+            model_event = next(e for e in events if e["kind"] == "model_request")
+            self.assertEqual(model_event["error"], "timed out")
+            self.assertEqual(model_event["callback_error"], "CallbackBoom: caller callback exploded")
 
     def test_unwritable_artifact_dir_warns_and_episode_succeeds(self):
         with fake_episode([DONE]):

@@ -453,7 +453,10 @@ def run_episode(
     captured. Logging never alters the model-visible prompt or history,
     and a logging failure warns once and falls back to the null logger.
     Terminal exceptions carry an informational ``outcome_kind`` attribute;
-    their type and message are unchanged.
+    their type and message are unchanged. A user ``on_request`` callback
+    failure likewise warns once per turn, is recorded as ``callback_error``
+    in that turn's model-request event, and does not alter the episode
+    outcome (model errors, terminal outcomes).
     """
     selected_model = model_id or MODEL
     image_enabled = (
@@ -568,9 +571,23 @@ def run_episode(
         def _recorder_on_request(turn: int):
             def _callback(trace) -> None:
                 recorded_model_turns.add(turn)
-                _emit("log_model_call", turn, trace)
+                # Snapshot before the user callback so a mutating callback
+                # cannot rewrite the persisted trace (preserves the old
+                # emit-first insulation for top-level keys); the shallow
+                # copy is enough — the only key we merge in afterwards is
+                # callback_error itself.
+                logged_trace = dict(trace) if isinstance(trace, dict) else trace
                 if on_request is not None:
-                    on_request(trace)
+                    try:
+                        on_request(trace)
+                    except Exception as exc:
+                        error = f"{type(exc).__name__}: {exc}"
+                        if isinstance(logged_trace, dict):
+                            logged_trace["callback_error"] = error
+                        if isinstance(trace, dict):
+                            trace["callback_error"] = error
+                        print(f"warning: on_request callback failed on turn {turn}: {error}")
+                _emit("log_model_call", turn, logged_trace)
             return _callback
 
         def _synthesized_model_event(turn: int, observation, actions=(), error=None) -> None:
@@ -604,6 +621,7 @@ def run_episode(
                     "status_code": None,
                     "usage": None,
                     "error": error,
+                    "callback_error": None,
                     "recent_turns": list(history),
                     "sensor_summary": summary,
                     "user_text": json.dumps(summary),
