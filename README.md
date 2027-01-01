@@ -54,8 +54,10 @@ summary.json    final outcome (verified success + distance, max-turns failure, o
 summary.md      the same summary in human/agent-readable form, incl. a Cost and usage
                 section -- start here. `[REDACTED]` in recorded usage sub-fields means
                 logger-redacted by the sanitizer, not provider-redacted
-events.jsonl    append-only per-turn timeline (flushed per event, so even a crashed
-                or timed-out run leaves a readable log): observation -> model_request
+events.jsonl    append-only per-turn timeline (flushed+fsynced per event, best-effort,
+                so even a crashed or timed-out run -- or a power loss -- leaves a
+                readable log; directory-entry and other-artifact durability are not
+                guaranteed): observation -> model_request
                 (attempts, latency, raw response, parsed actions; reasoning payloads
                 replaced by sha256/length refs to the chat file, chat_request image
                 parts joined to their saved PNG path/view) -> action_result /

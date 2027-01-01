@@ -152,7 +152,7 @@ class FakeSim:
         self.closed = True
 
 
-def make_choose(plans, calls, trace_mutator=None, call_delay_s: float = 0.0):
+def make_choose(plans, calls, trace_mutator=None, call_delay_s: float = 0.0, bypass_turns=()):
     def fake_choose(task, observation, history, **kwargs):
         calls.append(SimpleNamespace(task=task, history=list(history), kwargs=dict(kwargs),
                                      observation=observation))
@@ -189,7 +189,7 @@ def make_choose(plans, calls, trace_mutator=None, call_delay_s: float = 0.0):
         }
         if trace_mutator is not None:
             trace_mutator(trace, len(calls))
-        if kwargs.get("on_request") is not None:
+        if kwargs.get("on_request") is not None and len(calls) not in bypass_turns:
             kwargs["on_request"](trace)
         if isinstance(plan, BaseException):
             raise plan
@@ -198,7 +198,8 @@ def make_choose(plans, calls, trace_mutator=None, call_delay_s: float = 0.0):
 
 
 @contextmanager
-def fake_episode(plans, execute_results=(), trace_mutator=None, call_delay_s: float = 0.0):
+def fake_episode(plans, execute_results=(), trace_mutator=None, call_delay_s: float = 0.0,
+                 bypass_turns=()):
     sim = FakeSim()
     sim.execute_results = list(execute_results)
     calls = []
@@ -211,7 +212,8 @@ def fake_episode(plans, execute_results=(), trace_mutator=None, call_delay_s: fl
     with patch.object(harness.TableSim, "from_scenario", return_value=sim), \
             patch.object(harness, "perceive", side_effect=fake_perceive), \
             patch.object(harness, "choose_actions",
-                         side_effect=make_choose(plans, calls, trace_mutator, call_delay_s)), \
+                         side_effect=make_choose(plans, calls, trace_mutator, call_delay_s,
+                                                 bypass_turns)), \
             patch.object(harness, "verify_placement",
                          return_value=PlacementVerification(
                              True, True, True, True, True, 0.0, "placement verified")) as verify:
@@ -660,8 +662,12 @@ class RunArtifactsTests(unittest.TestCase):
         done_json = json.dumps({"kind": "done", "object_id": "body-5", "goal_xy_cm": [54, 8]})
         body = {
             "id": "resp-1",
+            "system_fingerprint": "fp_123",
             "choices": [{
+                "index": 0,
                 "finish_reason": "stop",
+                "logprobs": {"content": [{"text": "x", "logprob": -0.1}]},
+                "extra_field": {"a": 1},
                 "message": {
                     "role": "assistant",
                     "content": done_json,
@@ -729,6 +735,25 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(chat["usage"], {"total_tokens": 42, "prompt_tokens": 10})
             self.assertEqual(chat["parsed_actions"][0]["kind"], "done")
 
+            # #15: choice fields promoted verbatim into chat, in parity
+            # with the events row; both fingerprint aliases equal.
+            self.assertEqual(chat["response_system_fingerprint"], "fp_123")
+            self.assertEqual(chat["system_fingerprint"], "fp_123")
+            self.assertEqual(chat["response_choice_fields"], {
+                "index": 0,
+                "logprobs": {"content": [{"text": "x", "logprob": -0.1}]},
+                "extra_field": {"a": 1},
+            })
+            self.assertEqual(chat["response_choice_fields"],
+                             model_event["response_choice_fields"])
+            self.assertEqual(chat["response_system_fingerprint"],
+                             model_event["response_system_fingerprint"])
+            self.assertFalse(chat["synthesized_by_harness"])
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["counts"]["synthesized_model_events"], 0)
+            self.assertNotIn("Synthesized model events",
+                             (directory / "summary.md").read_text())
+
             # Correlation: perceived ids agree across observation, summary, chat.
             observation_event = next(e for e in events if e["kind"] == "observation")
             self.assertEqual(chat["perceived_object_ids"], ["body-5"])
@@ -736,6 +761,129 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(
                 [o["id"] for o in chat["sensor_summary"]["objects_from_rgbd_segmentation"]],
                 ["body-5"])
+
+    def test_chat_artifact_fingerprint_aliases_direct(self):
+        from roboarm.run_logging.chat_history import build_chat_artifact
+
+        cases = [
+            ("only alias supplied", {"system_fingerprint": "fp-only"}, "fp-only"),
+            ("primary empty retained, no fallback",
+             {"response_system_fingerprint": "", "system_fingerprint": "fp-choice"}, ""),
+            ("neither supplied", {}, None),
+        ]
+        for name, extra, expected in cases:
+            with self.subTest(name=name):
+                trace = {"system_prompt": "S", "user_text": "U", **extra}
+                chat = build_chat_artifact(trace, turn=1, call_id="turn-001-call-1")
+                self.assertEqual(chat["response_system_fingerprint"], expected)
+                self.assertEqual(chat["system_fingerprint"], expected)
+                self.assertIsNone(chat["response_choice_fields"])
+                self.assertFalse(chat["synthesized_by_harness"])
+
+    def test_real_intent_oversized_choice_field_ref_is_copied_to_chat(self):
+        done_json = json.dumps({"kind": "done", "object_id": "body-5", "goal_xy_cm": [54, 8]})
+        oversized = {"content": [{"token": "t" * 3000}]}
+        body = {"id": "resp-big", "choices": [{
+            "index": 0, "finish_reason": "stop", "logprobs": oversized,
+            "message": {"role": "assistant", "content": done_json}}]}
+        response_obj = Mock()
+        response_obj.__enter__ = Mock(return_value=response_obj)
+        response_obj.__exit__ = Mock(return_value=False)
+        response_obj.read.return_value = json.dumps(body).encode()
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}), \
+                    patch.object(harness.TableSim, "from_scenario", return_value=FakeSim()), \
+                    patch.object(harness, "perceive", return_value=make_observation(7)), \
+                    patch.object(harness, "verify_placement",
+                                 return_value=PlacementVerification(
+                                     True, True, True, True, True, 0.0, "placement verified")), \
+                    patch.object(intent.urllib.request, "urlopen", return_value=response_obj), \
+                    redirect_stdout(io.StringIO()):
+                result = harness.run_episode(
+                    "pick up the blue block", max_turns=1, artifact_dir=directory)
+            self.assertTrue(result.success)
+            model_event = next(e for e in load_events(directory)
+                               if e["kind"] == "model_request")
+            chat_text = (directory / model_event["chat_file"]).read_text()
+            chat = json.loads(chat_text)
+            ref = chat["response_choice_fields"]["logprobs"]
+            self.assertEqual(ref, model_event["response_choice_fields"]["logprobs"])
+            self.assertEqual(sorted(ref), ["keys", "length", "sha256"])
+            self.assertNotIn("t" * 100, chat_text)
+
+    def test_synthesized_bypass_episode_is_flagged_in_chat_and_summary(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode([DONE], bypass_turns={1}):
+                with redirect_stdout(io.StringIO()):
+                    result = harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
+            self.assertTrue(result.success)
+            model_event = next(e for e in load_events(directory)
+                               if e["kind"] == "model_request")
+            self.assertIsNone(model_event["system_prompt"])
+            self.assertTrue(model_event["synthesized_by_harness"])
+            chat = json.loads((directory / model_event["chat_file"]).read_text())
+            self.assertIsNone(chat["request_messages"][0]["content"])
+            self.assertTrue(chat["synthesized_by_harness"])
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["counts"]["synthesized_model_events"], 1)
+            self.assertIn(
+                "- Synthesized model events (no intent trace; system_prompt null by design): 1",
+                (directory / "summary.md").read_text())
+
+    def test_synthesized_error_turn_then_real_turn_recovers(self):
+        plans = [RuntimeError("model returned an invalid action: bogus"), DONE]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans, bypass_turns={1}):
+                with redirect_stdout(io.StringIO()):
+                    result = harness.run_episode("pick blue", max_turns=2, artifact_dir=directory)
+            self.assertTrue(result.success)
+            model_events = [e for e in load_events(directory) if e["kind"] == "model_request"]
+            self.assertEqual(len(model_events), 2)
+            first_chat = json.loads((directory / model_events[0]["chat_file"]).read_text())
+            second_chat = json.loads((directory / model_events[1]["chat_file"]).read_text())
+            self.assertTrue(first_chat["synthesized_by_harness"])
+            self.assertIn("invalid action", first_chat["error"])
+            self.assertFalse(second_chat["synthesized_by_harness"])
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["counts"]["synthesized_model_events"], 1)
+
+    def test_events_fsync_per_event_and_close(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with patch("os.fsync") as mock_fsync:
+                logger = create_run_logger(
+                    directory, task="pick blue", model_id="muse-ember-1.1")
+                logger.log_model_call(1, {
+                    "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1,
+                    "retry_count": 0, "raw_response": "{}", "parsed_actions": [],
+                    "error": None, "system_prompt": "S", "user_text": "U",
+                    "sensor_summary": {"recent_turns": []}})
+                logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            events = load_events(directory)
+            # One fsync per _append (episode_start, model_request,
+            # episode_end) plus one from close().
+            self.assertEqual(mock_fsync.call_count, len(events) + 1)
+
+    def test_events_fsync_failure_is_tolerated(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with patch("os.fsync", side_effect=OSError("disk boom")):
+                logger = create_run_logger(
+                    directory, task="pick blue", model_id="muse-ember-1.1")
+                logger.log_model_call(1, {
+                    "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1,
+                    "retry_count": 0, "raw_response": "{}", "parsed_actions": [],
+                    "error": None, "system_prompt": "S", "user_text": "U",
+                    "sensor_summary": {"recent_turns": []}})
+                summary = logger.finish(
+                    success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            self.assertTrue(summary["success"])
+            self.assertTrue(logger._events_sync_degraded)
+            self.assertEqual(len(load_events(directory)), 3)
+            self.assertTrue((directory / "summary.json").is_file())
 
     def test_rejection_feedback_is_logged_verbatim_and_fed_back(self):
         plans = [(Action("gripper", state="closed"),), DONE]

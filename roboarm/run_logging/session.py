@@ -2,7 +2,7 @@
 
 ``RunLogger`` is the persistence-owning half of the logging facade. Callers
 (the harness/CLI) issue coarse ``log_*`` commands with plain payloads; this
-module owns file names, JSONL flushing, PNG/``.npz`` saving (via
+module owns file names, per-event JSONL flush+fsync, PNG/``.npz`` saving (via
 ``media``), chat artifacts (via ``chat_history``), diagnostic labelling
 (via ``diagnostics``), secret redaction (via ``sanitize``), and the
 terminal summary. It imports nothing from the simulation/model layers.
@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import json
 import numbers
+import os
 import platform
 import re
 import subprocess
@@ -222,6 +223,8 @@ class RunLogger:
         self._cost_backoff_seen = False
         self._cost_backoff_from_records = False
         self._cost_backoff_from_trace = False
+        self._synthesized_model_events = 0
+        self._events_sync_degraded = False
         self._events = self.events_path.open("w", encoding="utf-8")
         self._append("episode_start", None, {
             "task": self.manifest.get("task"),
@@ -245,10 +248,24 @@ class RunLogger:
             event["diagnostic_ground_truth"] = labelled
         self._event_count += 1
         self._events.write(json.dumps(sanitize(event), sort_keys=True, default=json_default) + "\n")
-        self._events.flush()
+        self._sync_events()
+
+    def _sync_events(self) -> None:
+        # Per-event flush+fsync makes the events timeline survive power
+        # loss, but durability is best-effort: an fsync failure (exotic
+        # filesystem, closed file) must never crash logging. Sets the
+        # degraded flag instead. Directory-entry durability for newly
+        # created files and fsync of other artifacts are a documented
+        # wontfix (#15) -- only events.jsonl data is synced.
+        try:
+            self._events.flush()
+            os.fsync(self._events.fileno())
+        except (OSError, ValueError):
+            self._events_sync_degraded = True
 
     def close(self) -> None:
         if not self._events.closed:
+            self._sync_events()
             self._events.close()
 
     # -- coarse-grained log commands (the caller-facing facade) ------------
@@ -326,6 +343,8 @@ class RunLogger:
         """Persist one full chat exchange (file + linked model_request event)."""
         trace = dict(trace) if isinstance(trace, Mapping) else {}
         self.model_requests += 1
+        if trace.get("synthesized_by_harness"):
+            self._synthesized_model_events += 1
         attempts = _safe_int(trace.get("attempts"))
         retries_raw = trace.get("retry_count")
         retries = _safe_int(retries_raw) if retries_raw is not None else max(0, attempts - 1)
@@ -614,6 +633,7 @@ class RunLogger:
                 "accepted_actions": self.accepted_actions,
                 "rejected_decisions": self.rejected_decisions,
                 "post_action_images": self._post_action_image_count,
+                "synthesized_model_events": self._synthesized_model_events,
             },
             "cost": self._cost_summary(),
             "timings": {
@@ -717,6 +737,12 @@ class RunLogger:
             f"Recording s (overlaps phases): {timings.get('recording_s')}  "
             f"Diagnostic s: {timings.get('diagnostic_s')}  "
             f"Model latency s: {timings.get('total_model_latency_s')}",
+        ]
+        if counts.get("synthesized_model_events"):
+            lines.append(
+                f"- Synthesized model events (no intent trace; system_prompt null by design): "
+                f"{counts.get('synthesized_model_events')}")
+        lines += [
             "",
             "## Cost and usage",
             "",
