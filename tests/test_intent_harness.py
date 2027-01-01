@@ -810,10 +810,10 @@ class IntentHarnessTests(unittest.TestCase):
         )
         events = []
         intent.choose_action("pick up the blue cube", observation(objects), on_request=events.append)
-        # v5 (#19/#78) distinguishes traces carrying the visible-top/diagnostics
-        # summary and grasp-batching clause from v4 (#24) traces.
-        self.assertEqual(intent.PROMPT_VERSION, "bounded-rgbd-next-action-v5")
-        self.assertEqual(events[0]["prompt_version"], "bounded-rgbd-next-action-v5")
+        # v6 distinguishes traces carrying the angle contract (tilt/heading/roll)
+        # from v5 (#19/#78 visible-top/diagnostics + grasp-batching) traces.
+        self.assertEqual(intent.PROMPT_VERSION, "bounded-rgbd-next-action-v6")
+        self.assertEqual(events[0]["prompt_version"], "bounded-rgbd-next-action-v6")
         prompt = events[0]["system_prompt"]
         self.assertIn("height_cm is the estimated object top", prompt)
         self.assertIn("median_surface_cm well below height_cm", prompt)
