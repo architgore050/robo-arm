@@ -1425,6 +1425,40 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertIn("turn=1 planned_actions=1",
                           (directory / "console.log").read_text())
 
+    def test_console_tee_restored_when_start_print_fails(self):
+        # #148: the moved run_artifacts= print sits after tee install;
+        # a broken-pipe caller stdout there must not leak the _Tee.
+        class BrokenStdout:
+            encoding = "utf-8"
+
+            def write(self, text):
+                raise BrokenPipeError("broken pipe")
+
+            def flush(self):
+                raise BrokenPipeError("broken pipe")
+
+            def isatty(self):
+                return False
+
+        broken = BrokenStdout()
+        real_stdout = sys.stdout
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode([DONE]):
+                try:
+                    # No redirect_stdout wrapper: it would mask a leaked tee.
+                    sys.stdout = broken
+                    with self.assertRaises(BrokenPipeError):
+                        harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
+                    self.assertIs(sys.stdout, broken)  # restored, not a _Tee
+                finally:
+                    sys.stdout = real_stdout
+            self.assertIn(f"run_artifacts={directory}",
+                          (directory / "console.log").read_text())
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "terminal_error")
+            self.assertEqual(summary["error_type"], "BrokenPipeError")
+
     def test_tee_file_stream_failure_does_not_break_stdout(self):
         class BadStream:
             def write(self, text):

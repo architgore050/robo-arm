@@ -717,14 +717,17 @@ def run_episode(
             except Exception as exc:
                 _console_stack.close()
                 print(f"warning: console.log disabled for {logger_directory}: {exc}")
-    if logger_directory is not None:
-        print(f"run_artifacts={logger_directory}")
-
     sim = None
     perception_total_s = 0.0
     inference_total_s = 0.0
     simulation_total_s = 0.0
     try:
+        # Inside the episode try (#148): a start-print failure (e.g. a
+        # broken-pipe caller stdout) must run the finally below, which
+        # restores sys.stdout via _console_stack.close() and records a
+        # terminal_error finish, instead of leaking the installed tee.
+        if logger_directory is not None:
+            print(f"run_artifacts={logger_directory}")
         sim = (sim_factory if sim_factory is not None else sim_factory_for(backend))(scene, gui=gui)
         # The logger predates the simulator (a construction failure must
         # still be recorded as terminal_error), so the backend's own
