@@ -55,10 +55,17 @@ even if it is not how you would have written it.
 
 1. The diff against an explicit base (`git diff <base>...HEAD` or
    `gh pr diff <n>`). Do not assume local `master` is current — fetch and
-   use the PR's actual base.
+   use the PR's actual base. Concrete stale-base check: after `git fetch
+   origin`, compare the base SHA to `origin/master` (`git log --oneline
+   <base>..origin/master`); if the base is behind, note the intervening
+   commits/files in your report (state in this skill may already have
+   landed upstream). Also list open PRs touching the same files
+   (`gh pr list --state open`) when the diff overlaps in-flight work, and
+   flag merge-order risk rather than reviewing against a stale base.
 2. PR title/body, commit messages, linked issue(s), and any linked spec,
    ADR, design doc, or evaluation report the author cites (`docs/`).
-3. `AGENTS.md`, CI config (`.github/workflows/ci.yml`, coverage gate),
+3. `AGENTS.md`, CI config (`.github/workflows/ci.yml`, coverage gate
+   `--fail-under=80` — see (6) under RoboArm obligations),
    and `.github/pull_request_template.md`. Note what CI already enforces
    — spend attention on design, intent, security logic, missing tests,
    docs truth.
@@ -234,12 +241,19 @@ the authority; a change violating `AGENTS.md` is at least BLOCKING.
    CLI/benchmark code as BLOCKING. Model defaults (model id, base URL,
    modalities, prices, `REQUIRE_IMAGE_INPUT`) live **only** in
    `roboarm/settings.py`; flag hardcoded model IDs, URLs, API-key env
-   names, or modality flags duplicated in benchmark/CLI code. Timeout
-   and retry policy likewise must be centralized in `settings.py` (one
-   policy, consumed everywhere): flag scattered timeout literals,
-   per-adapter retry loops, or a timeout change with no stated
-   measurement/rationale — raising a number and asserting the new value
-   is not a fix.
+   names, or modality flags duplicated in benchmark/CLI code. Timeout/
+   retry policy: verify where it lives on the **actual base you are
+   reviewing** before judging. On bases that include PR #8 (merged
+   `fa22b78`), the policy is centralized in `settings.py`
+   (`ModelRequestPolicy`: 60 s timeout, 3 attempts, jittered backoff,
+   env-tunable with upper bounds, consumed by `roboarm/intent.py`) —
+   flag scattered timeout literals, per-adapter retry loops, bypasses
+   of that policy, or a timeout change with no stated
+   measurement/rationale (raising a number and asserting the new value
+   is not a fix). On older bases without PR #8 (e.g. `2793500`), the
+   policy lived as constants in `intent.py` (20 s / 3 attempts); do not
+   flag that pre-existing location by itself — flag only *new*
+   scatter/duplication or an unmeasured change.
 3. **Perception must not read simulator ground truth.**
    `roboarm/perception.py` consumes only `CameraFrame` buffers
    (`frame.rgb`, `frame.depth_m`, `frame.segmentation_ids`,
@@ -265,16 +279,22 @@ the authority; a change violating `AGENTS.md` is at least BLOCKING.
    claimed success rates/averages; check seeds, denominators, episodes
    counted vs attempted, and failed-action accounting (a vacuous or
    zero-denominator "100%" is BLOCKING in a results claim).
-5. **Logging infrastructure separation.**
-   When a change touches episode logging (`roboarm/run_logging/**` or
-   its call sites): the logging package is a *facade/infrastructure*
-   layer — it must not import domain modules (sim, perception, intent,
-   harness internals) and domain failures must not be silently swallowed
-   by it; call sites pass plain data in. Ground-truth fields in logs
-   must be explicitly labelled not model-visible (e.g. `not_model_visible`)
-   so a log reader/replay can never mistake GT for model input, and
+5. **Logging infrastructure separation (conditional on the base).**
+   This applies **when the run-logging change (PR #7, `roboarm/run_logging/**`)
+   is present on the base you are reviewing** — including when reviewing
+   PR #7 itself: the logging package is a *facade/infrastructure* layer
+   — it must not import domain modules (sim, perception, intent, harness
+   internals) and domain failures must not be silently swallowed by it;
+   call sites pass plain data in. Ground-truth fields in logs must be
+   explicitly labelled not model-visible (e.g. `not_model_visible`) so a
+   log reader/replay can never mistake GT for model input, and
    model-visible payloads must not grow new GT fields. Flag any change
    where logging alters episode behavior, ordering, or timing.
+   On bases **without** PR #7 (e.g. current `master` before it lands:
+   no `run_logging` package and no run-artifact module), there is no run
+   logger — do not search for or require those paths; instead flag *new*
+   logging/artifact code that bypasses `harness.run_episode`, duplicates
+   episode accounting, or mixes ground truth into model-visible input.
 6. **Tests: mocked models, determinism, no live calls, no real sleeps.**
    Unit tests (`tests/test_*.py`, `unittest`, classes `*Tests`) must run
    headlessly with PyBullet `DIRECT`, must not require live model
@@ -283,9 +303,22 @@ the authority; a change violating `AGENTS.md` is at least BLOCKING.
    dependence, or GPU/display requirements introduced into tests.
    Seeded repeatability is a requirement: same seed ⇒ same scenario/
    outcome path (within documented model nondeterminism). Run the full
-   suite (`.venv/bin/python -m unittest discover -s tests -v`) for any
-   logic change and report the exact result; a claimed count must match
-   your run. Bug fixes need a regression test red on the old code.
+   suite for any logic change and report the exact result and exact
+   invocation; a claimed count must match your run. Worktree note:
+   linked worktrees have no `.venv` — run the main checkout's interpreter
+   with `cwd=<worktree>`, e.g.
+   `/home/archit-gore/projects/robo-arm/.venv/bin/python -m unittest discover -s tests -v`
+   (or create a venv in the worktree). Coverage floor (PR #9, merged):
+   `.github/workflows/ci.yml` runs `coverage run --source=roboarm,benchmarks`
+   then `coverage report --fail-under=80` (baseline 81.2% measured at
+   introduction; floor sits just below it — ratchet up, never lower
+   silently). For code changes, report your local coverage result
+   against that 80% floor (CI installs `coverage>=7,<8`); flag a PR
+   that lowers the floor or drops tests to meet it without explicit
+   justification as BLOCKING. CI also runs `compileall` and CLI/
+   benchmark `--help` smokes plus `benchmarks.smoke` — reproduce those
+   when the CLI/CI/benchmark surface changes. Bug fixes need a
+   regression test red on the old code.
 7. **Simulation scope honesty.**
    RoboArm is a software-only PyBullet simulation. Flag changes/docs that
    imply real-robot control, real-camera/sensor-grade behavior, or
@@ -297,7 +330,8 @@ the authority; a change violating `AGENTS.md` is at least BLOCKING.
    never be committed — flag any `.env`, key, token, generated
    `artifacts/`, upstream benchmark checkout (`benchmarks/upstream/`),
    or scratch output in the diff as BLOCKING. Runtime outputs belong in
-   `artifacts/` (ignored). Where a change introduces per-run artifacts,
+   `artifacts/` (ignored). Where a change introduces per-run artifacts
+   (e.g. PR #7's run artifacts, on bases that have them — see (5)),
    check the summary/events record the artifact paths actually written
    and that paths in reports resolve; secret-shaped values (`OPENAI_API_KEY`
    etc.) must never appear in logs, summaries, or PR bodies.
