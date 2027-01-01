@@ -110,9 +110,14 @@ Input/output artifacts can contain prompts and provider responses. Keep them
 local and do not commit them. These trials use synthetic scenes and should not
 include personal data.
 
-## Current image-conditioned full-suite results
+## 2026-12-31 image-conditioned full-suite results (20 s/attempt policy)
 
-Run completed on 2026-12-31 with run ID `20261231T070005Z-ae6f4c5c`. It used `muse-ember-1.1`, RGB plus the metric sensor summary, seeds 0–2, 2 cm variation, and a 12-turn cap. All seven RoboArm scenarios were run once per seed (21 episodes), with a 20-second per-request timeout, three attempts, and exponential backoff. The fixed physics oracle determined success.
+This section is historical, not a current-policy score: no full-suite
+results under the current 60-second per-attempt policy exist yet, and a
+live re-run is required to produce them. See
+[failure analysis](BENCHMARK_FAILURE_ANALYSIS.md).
+
+Run completed on 2026-12-31 with run ID `20261231T070005Z-ae6f4c5c`. It used `muse-ember-1.1`, RGB plus the metric sensor summary, seeds 0–2, 2 cm variation, and a 12-turn cap. All seven RoboArm scenarios were run once per seed (21 episodes), with a 20-second per-attempt timeout, three attempts, and exponential backoff. The fixed physics oracle determined success.
 
 | Overall | Verified success | 95% Wilson interval | Model requests | Transport retries | Accepted actions | Mean episode time |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
