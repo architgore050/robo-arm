@@ -285,6 +285,216 @@ class RunArtifactsTests(unittest.TestCase):
         self.assertIn("page=2", cleaned["link"])
         self.assertEqual(cleaned["fine"], [1, "ok"])
 
+    def test_sanitize_redacts_free_text_credential_forms(self):
+        # Issue #32: planted forms from the triage probe table. Every value
+        # is distinct from every env value, so pattern redaction (not the
+        # env-exact scrub) is what passes. clear=True keeps ambient
+        # *SESSION* desktop values out of the assertions.
+        planted = "planted-value-12345"
+        hint_planted = "hint-planted-session-99"
+        forms = [
+            (f"token={planted}", planted),
+            (f"api_key={planted}", planted),
+            (f"password={planted}", planted),
+            (f"secret={planted}", planted),
+            (f"session={planted}", planted),
+            (f"sig={planted}", planted),
+            (f"x_sig_y={planted}", planted),
+            (f"x-sig-y={planted}", planted),
+            (f"aws_sig_v4={planted}", planted),
+            (f"signature={planted}", planted),
+            (f"token: {planted}", planted),
+            (f"api_key:{planted}", planted),
+            (f'password: "{planted}"', planted),
+            (f"api_key: '{planted}'", planted),
+            (f'{{"api_key":"{planted}"}}', planted),
+            (f'{{"token": "{planted}"}}', planted),
+            (f'{{"outer":{{"password":"{planted}"}}}}', planted),
+            (f'{{"note": "api_key={planted}"}}', planted),
+            (r'{\"api_key\":\"' + planted + r'\"}', planted),
+            (r'{\"token\": \"' + planted + r'\"}', planted),
+            (json.dumps(json.dumps({"api_key": planted})), planted),
+            (r"api_key: \'" + planted + r"\'", planted),
+            (f"https://example.test/cb?sig={planted}&ok=1", planted),
+            (f"https://example.test/cb?a=1&sig={planted}", planted),
+            (f"Authorization: Basic {planted}", planted),
+            (f"Authorization: {planted}", planted),
+            (f"Authorization={planted}", planted),
+            (f"Authorization=Basic {planted}", planted),
+            (f"Authorization: Bearer {planted}", planted),
+            (f"X-Api-Key: {planted}", planted),
+            (f"x-api-key={planted}", planted),
+            (f"x-opencode-session: {planted}", planted),
+            (f"Cookie: session={planted}", planted),
+            (f"https://user:{planted}@h.test/path", planted),
+            (f"https://example.test/token/{planted}/next", planted),
+            (f"https://example.test/reset/{planted}/done", planted),
+            (f"https://example.test/cb#access_token={planted}", planted),
+            (f"provider failed: token={planted}", planted),
+            ("token=" + "a" * 100, "a" * 100),
+            ("token: " + "a" * 100, "a" * 100),
+            ("token=42", "42"),
+            ("password=1234", "1234"),
+            (f"leaked {hint_planted} end", hint_planted),
+        ]
+        env = {"OPENAI_API_KEY": SECRET, "MY_SESSION_ID": hint_planted}
+        with patch.dict("os.environ", env, clear=True):
+            for text, secret_value in forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertNotIn(secret_value, cleaned)
+                    self.assertIn("[REDACTED]", cleaned)
+                    dumped = json.dumps(sanitize({"raw_response": text}))
+                    self.assertNotIn(secret_value, dumped)
+                    self.assertIn("[REDACTED]", dumped)
+            # Escaped delimiters are preserved around the redaction.
+            self.assertEqual(
+                sanitize(r'{\"api_key\":\"' + planted + r'\"}'),
+                r'{\"api_key\":\"[REDACTED]\"}')
+
+    def test_sanitize_preserves_narrative_and_token_counts(self):
+        # Issue #32 preservation controls: narrative prose, benign keys,
+        # numeric token counts, and non-credential URL/text must survive.
+        planted = "planted-value-12345"
+        preserved = [
+            "token count is 3",
+            "token: expected a move action",
+            "session: 3 blocks moved",
+            "token: abc",
+            "password is required",
+            "author=Ada Lovelace",
+            "authority: local only",
+            "total_tokens=42",
+            "total_tokens=" + "1" * 100,
+            "token_count=3",
+            "max_tokens=128",
+            '{"total_tokens": 42}',
+            '{"token_count": 3, "max_tokens": 128}',
+            "?page=2&ok=1",
+            "https://user@h.test/",
+            "https://host:8080/path",
+            f"design={planted}",
+            f"signal={planted}",
+            f"assign={planted}",
+            f"mysig={planted}",
+            "authorization: required",
+            '{"token": ""}',
+        ]
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text in preserved:
+                with self.subTest(text=text):
+                    self.assertEqual(sanitize(text), text)
+            self.assertEqual(
+                sanitize({"design": "some-value-123", "signal_strength": 88}),
+                {"design": "some-value-123", "signal_strength": 88})
+            # Positive controls beside the sig-substring guards: exact and
+            # interior `_sig_` components redact (issue #125).
+            self.assertEqual(sanitize({"sig": planted}), {"sig": "[REDACTED]"})
+            self.assertEqual(
+                sanitize({"x_sig_y": planted}), {"x_sig_y": "[REDACTED]"})
+            self.assertEqual(
+                sanitize({"x-sig-y": planted}), {"x-sig-y": "[REDACTED]"})
+
+    def test_sanitize_is_idempotent_on_redacted_text(self):
+        # Issue #32: writer paths double-sanitize (manifest/chat/summary),
+        # so redacted output must be a fixed point.
+        planted = "planted-value-12345"
+        forms = [
+            f"token={planted}",
+            f'{{"api_key":"{planted}"}}',
+            f"Authorization: Basic {planted}",
+            f"Authorization={planted}",
+            f"Authorization=Basic {planted}",
+            f"https://user:{planted}@h.test/path",
+            f"https://example.test/token/{planted}/next",
+            f"https://example.test/cb?sig={planted}&ok=1",
+            f"Cookie: session={planted}",
+            r'{\"api_key\":\"' + planted + r'\"}',
+            f"x_sig_y={planted}",
+        ]
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text in forms:
+                with self.subTest(text=text):
+                    once = sanitize(text)
+                    self.assertEqual(sanitize(once), once)
+                    once_dict = sanitize({"raw_response": text})
+                    self.assertEqual(sanitize(once_dict), once_dict)
+
+    def test_sanitize_long_unspaced_token_is_linear(self):
+        # Issue #124 regression: a 32KB unspaced token took ~12s with the
+        # unbounded key quantifier. Bounded keys keep the scan linear;
+        # the bound is generous so the test stays fast on fixed code.
+        planted = "planted-value-12345"
+        long_token = "a" * 32768
+        quoted = '{"data": "' + long_token + '"}'
+        near_miss = "alpha=1 " * 5000
+        big_json = ('{"data": "' + long_token
+                    + '", "api_key": "' + planted + '"}')
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            start = time.perf_counter()
+            self.assertEqual(sanitize(long_token), long_token)
+            self.assertEqual(sanitize(quoted), quoted)
+            self.assertEqual(sanitize(near_miss), near_miss)
+            self.assertEqual(
+                sanitize(f"{long_token} token={planted}"),
+                f"{long_token} token=[REDACTED]")
+            self.assertEqual(
+                sanitize(big_json),
+                '{"data": "' + long_token + '", "api_key": "[REDACTED]"}')
+            elapsed = time.perf_counter() - start
+            self.assertLess(elapsed, 1.0)
+            # Repeated preserved assignments must not rescan quadratically.
+            self.assertEqual(sanitize("https://a.b/" * 2000), "https://a.b/" * 2000)
+            self.assertEqual(sanitize("author=1" * 5000), "author=1" * 5000)
+
+    def test_sanitize_free_text_secrets_never_reach_any_artifact(self):
+        # Issue #32 end-to-end sweep: secrets planted in free-text trace
+        # fields (and the task prompt / finish error) must appear in no
+        # written artifact file.
+        planted = {
+            "task": "planted-task-secret-111",
+            "error": "planted-error-secret-222",
+            "raw": "planted-raw-secret-333",
+            "reasoning": "planted-reasoning-secret-444",
+            "http": "planted-http-secret-555",
+            "finish": "planted-finish-secret-666",
+        }
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(
+                directory, task=f"pick blue token={planted['task']}",
+                model_id="muse-ember-1.1")
+            logger.log_observation(1, _observation_payload(make_observation(1)))
+            trace = {
+                "model": "muse-ember-1.1", "frame_id": 1,
+                "raw_response": json.dumps({"api_key": planted["raw"]}),
+                "parsed_actions": [],
+                "error": f"provider failed api_key={planted['error']}",
+                "attempt_records": [{
+                    "attempt": 1, "latency_s": 0.1, "outcome": "http_error",
+                    "status_code": 401, "error": None,
+                    "http_error_body": f"401 Authorization: Basic {planted['http']}",
+                }],
+                "response_message": {
+                    "role": "assistant", "content": "{}",
+                    "reasoning_content": f"thinking password={planted['reasoning']}"},
+                "sensor_summary": {"recent_turns": []},
+                "usage": {"total_tokens": 9},
+            }
+            logger.log_model_call(1, trace)
+            logger.finish(
+                success=False, outcome_kind="model_error",
+                error=RuntimeError(f"token={planted['finish']}"),
+                wall_seconds=0.1)
+            blobs = ""
+            for path in sorted(directory.rglob("*")):
+                if path.is_file() and path.suffix in {".json", ".jsonl", ".md"}:
+                    text = path.read_text(errors="ignore")
+                    blobs += text
+                    for value in planted.values():
+                        self.assertNotIn(value, text, path)
+            self.assertIn("[REDACTED]", blobs)
+
     def test_default_run_dir_encodes_timestamp_and_task_slug(self):
         path = default_run_dir("pick up the BLUE block!! and place it center", base=Path("some/root"))
         self.assertEqual(path.parent, Path("some/root"))
