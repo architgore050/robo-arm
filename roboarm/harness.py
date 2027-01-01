@@ -506,8 +506,14 @@ def run_episode(
             replan = False
             for index, action in enumerate(actions, start=1):
                 if action.kind == "done":
+                    expected_goal = (
+                        f"expected goal ({scene.goal_xy_cm[0]:g}, {scene.goal_xy_cm[1]:g}) cm within 3 cm"
+                    )
                     if action.object_id is None or action.goal_xy_cm is None:
-                        reject_turn(turn, action, "completion claim did not include an object id and target")
+                        reject_turn(
+                            turn, action,
+                            f"completion claim did not include an object id and target; {expected_goal}",
+                        )
                         force_single_next = True
                         replan = True
                         break
@@ -516,7 +522,7 @@ def run_episode(
                     if action.object_id != expected_visible_id:
                         reject_turn(
                             turn, action,
-                            f"completion claim named {action.object_id}; task target is {expected_visible_id}",
+                            f"completion claim named {action.object_id}; task target is {expected_visible_id}; {expected_goal}",
                         )
                         force_single_next = True
                         replan = True
@@ -526,7 +532,7 @@ def run_episode(
                     if distance > 3:
                         reject_turn(
                             turn, action,
-                            "completion claim named a goal outside the task's 3 cm tolerance",
+                            f"completion claim named a goal outside the task's 3 cm tolerance; {expected_goal}",
                         )
                         force_single_next = True
                         replan = True
@@ -542,7 +548,10 @@ def run_episode(
                         f"inference_s={inference_s:.3f} total_s={time.perf_counter()-started:.3f}"
                     )
                     if not verification.success:
-                        reject_turn(turn, action, f"completion claim rejected: {verification.detail}")
+                        reject_turn(
+                            turn, action,
+                            f"completion claim rejected: {verification.detail}; {expected_goal}",
+                        )
                         force_single_next = True
                         replan = True
                         break

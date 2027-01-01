@@ -140,7 +140,10 @@ class LiveCliTests(unittest.TestCase):
 
         self.assertTrue(result.success)
         self.assertEqual(verify_placement.call_count, 2)
-        self.assertIn("placement failed: released, at target", choose_action.call_args_list[1].args[2][-1])
+        feedback = choose_action.call_args_list[1].args[2][-1]
+        self.assertIn("placement failed: released, at target", feedback)
+        self.assertIn("expected goal (54, 8) cm within 3 cm", feedback)
+        self.assertNotIn("\n", feedback)
 
     @patch.object(harness, "verify_placement")
     @patch.object(harness, "choose_actions")
@@ -252,9 +255,62 @@ class LiveCliTests(unittest.TestCase):
 
         self.assertTrue(result.success)
         self.assertEqual(choose_action.call_count, 2)
-        self.assertIn("outside the task's 3 cm tolerance", choose_action.call_args_list[1].args[2][-1])
+        feedback = choose_action.call_args_list[1].args[2][-1]
+        self.assertIn("outside the task's 3 cm tolerance", feedback)
+        self.assertIn("expected goal (54, 8) cm within 3 cm", feedback)
+        self.assertNotIn("\n", feedback)
         self.assertEqual(len(action_results), 1)
         self.assertFalse(action_results[0][2].accepted)
+        verify_placement.assert_called_once()
+
+    @patch.object(harness, "verify_placement")
+    @patch.object(harness, "choose_actions")
+    @patch.object(harness, "perceive")
+    @patch.object(harness.TableSim, "from_scenario")
+    def test_wrong_object_completion_claim_feedback_discloses_expected_goal(
+        self, from_scenario, perceive, choose_action, verify_placement
+    ):
+        from_scenario.return_value = self.sim
+        perceive.return_value = self.observation
+        choose_action.side_effect = [
+            (Action("done", object_id="body-6", goal_xy_cm=(54, 8)),),
+            (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),),
+        ]
+        verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
+
+        result = harness.run_episode("place the blue cube", max_turns=2)
+
+        self.assertTrue(result.success)
+        self.assertEqual(choose_action.call_count, 2)
+        feedback = choose_action.call_args_list[1].args[2][-1]
+        self.assertIn("task target is body-5", feedback)
+        self.assertIn("expected goal (54, 8) cm within 3 cm", feedback)
+        self.assertNotIn("\n", feedback)
+        verify_placement.assert_called_once()
+
+    @patch.object(harness, "verify_placement")
+    @patch.object(harness, "choose_actions")
+    @patch.object(harness, "perceive")
+    @patch.object(harness.TableSim, "from_scenario")
+    def test_completion_claim_without_object_or_goal_discloses_expected_goal(
+        self, from_scenario, perceive, choose_action, verify_placement
+    ):
+        from_scenario.return_value = self.sim
+        perceive.return_value = self.observation
+        choose_action.side_effect = [
+            (Action("done"),),
+            (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),),
+        ]
+        verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
+
+        result = harness.run_episode("place the blue cube", max_turns=2)
+
+        self.assertTrue(result.success)
+        self.assertEqual(choose_action.call_count, 2)
+        feedback = choose_action.call_args_list[1].args[2][-1]
+        self.assertIn("did not include an object id and target", feedback)
+        self.assertIn("expected goal (54, 8) cm within 3 cm", feedback)
+        self.assertNotIn("\n", feedback)
         verify_placement.assert_called_once()
 
     @patch.object(harness, "verify_placement")
