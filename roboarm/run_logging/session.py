@@ -13,7 +13,10 @@ non-empty directory prevents two runs silently mixing into one
 """
 from __future__ import annotations
 
+import copy
 import json
+import numbers
+import platform
 import re
 import subprocess
 import uuid
@@ -22,7 +25,15 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
-from .chat_history import build_chat_artifact
+from .chat_history import (
+    REASONING_KEYS,
+    build_chat_artifact,
+    enrich_image_parts,
+    reasoning_format,
+    reasoning_present as _message_reasoning_present,
+    reasoning_readable,
+    reasoning_ref,
+)
 from .diagnostics import label_diagnostic
 from .media import save_png, save_sensor_npz
 from .sanitize import json_default, sanitize
@@ -97,6 +108,71 @@ def _safe_int(value: Any) -> int:
         return 0
 
 
+def _package_version(name: str) -> str | None:
+    try:
+        from importlib import metadata
+        return metadata.version(name)
+    except Exception:
+        return None
+
+
+def _numeric(value: Any) -> float | int | None:
+    """Numeric value or ``None`` (redacted/missing/non-numeric sub-fields)."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    return value
+
+
+# Attempt outcomes the recorder knows how to roll up (unknown outcomes are
+# still counted under their own name when present in attempt_records).
+_KNOWN_ATTEMPT_OUTCOMES = ("ok", "http_error", "timeout", "transport_error", "invalid_response")
+# Precedence when several spellings appear on one record/trace: the
+# intent-trace PR's ``backoff_s_after`` wins over the generic ``backoff_s``.
+_BACKOFF_KEYS = ("backoff_s_after", "backoff_s", "backoff_after_s",
+                 "backoff_before_s", "backoff_seconds")
+_BACKOFF_TRACE_KEYS = ("backoff_s_after", "backoff_s", "total_backoff_s", "backoff_seconds")
+_BACKOFF_SOURCE_LABELS = {
+    "attempt_records": "attempt_records",
+    "trace": "trace",
+    "mixed": "attempt_records and trace",
+}
+_USAGE_REDACTION_NOTE = (
+    "Usage sub-fields recorded as [REDACTED] were redacted by the logger "
+    "sanitizer ([REDACTED] = logger-redacted, not provider-redacted); "
+    "token/allowance totals sum only the numeric values that survived.")
+
+
+def _frame_views(frame: Any) -> list[tuple[str, Any, Any]]:
+    """(view_name, rgb, frame_id) triples for object/mapping/bare-array frames."""
+    def rgb_of(obj: Any) -> Any:
+        if isinstance(obj, Mapping):
+            return obj.get("rgb")
+        rgb = getattr(obj, "rgb", None)
+        if rgb is not None:
+            return rgb
+        # Bare array-like passed directly as the frame.
+        return obj if hasattr(obj, "shape") else None
+
+    def frame_id_of(obj: Any) -> Any:
+        if isinstance(obj, Mapping):
+            return obj.get("frame_id")
+        return getattr(obj, "frame_id", None)
+
+    def aux_of(obj: Any) -> list:
+        if isinstance(obj, Mapping):
+            aux = obj.get("auxiliary_frames") or obj.get("auxiliary") or ()
+        else:
+            aux = getattr(obj, "auxiliary_frames", None) or ()
+        if isinstance(aux, (list, tuple)):
+            return list(aux)
+        return [aux] if aux is not None else []
+
+    views = [("primary_workspace", rgb_of(frame), frame_id_of(frame))]
+    for index, aux in enumerate(aux_of(frame)):
+        views.append((f"wrist_auxiliary_{index}", rgb_of(aux), frame_id_of(aux)))
+    return views
+
+
 class RunLogger:
     """Writes one episode's manifest, events timeline, chat, images, summary."""
 
@@ -114,7 +190,17 @@ class RunLogger:
         for sub in ("images", "sensors", "chat"):
             (self.directory / sub).mkdir(parents=True, exist_ok=True)
         self.events_path = self.directory / "events.jsonl"
-        self.manifest = sanitize(dict(manifest))
+        manifest = dict(manifest)
+        manifest.setdefault("python_version", platform.python_version())
+        manifest.setdefault("pybullet_version", _package_version("pybullet"))
+        # The manifest policy snapshot is resolved at episode start; each
+        # per-turn trace also repeats the resolved values
+        # (request_timeout_seconds/max_attempts/backoff_*), which is the
+        # mitigation for env-override provenance.
+        manifest.setdefault(
+            "timeout_policy_snapshot_source",
+            "resolved_at_start_per_turn_trace_repeats_values")
+        self.manifest = sanitize(manifest)
         _write_json(self.directory / "manifest.json", self.manifest)
         self._event_count = 0
         self._finished = False
@@ -131,6 +217,20 @@ class RunLogger:
         self.accepted_actions = 0
         self.rejected_decisions = 0
         self._model_latency_total_s = 0.0
+        self._post_action_image_count = 0
+        # Cost rollup accumulators (filled from recorded traces in
+        # log_model_call; see _record_cost).
+        self._cost_attempts_total = 0
+        self._cost_attempts_by_outcome: dict[str, int] = {}
+        self._cost_attempts_without_usage = 0
+        self._cost_prompt_tokens: float | int | None = None
+        self._cost_completion_tokens: float | int | None = None
+        self._cost_total_tokens: float | int | None = None
+        self._cost_allowance: float | None = None
+        self._cost_backoff_total_s = 0.0
+        self._cost_backoff_seen = False
+        self._cost_backoff_from_records = False
+        self._cost_backoff_from_trace = False
         self._events = self.events_path.open("w", encoding="utf-8")
         self._append("episode_start", None, {
             "task": self.manifest.get("task"),
@@ -254,6 +354,11 @@ class RunLogger:
         if not image_refs and isinstance(frame_id, int):
             image_refs = self._images_by_frame.get(frame_id, [])
 
+        try:
+            self._record_cost(trace)
+        except Exception:  # cost rollup is best-effort; never break logging
+            pass
+
         chat_file = None
         chat_error = None
         chat: dict[str, Any] = {}
@@ -267,15 +372,111 @@ class RunLogger:
             chat_error = f"{type(exc).__name__}: {exc}"
 
         event_payload: dict[str, Any] = dict(trace)
+        response_message = trace.get("response_message")
+        fmt = chat.get("reasoning_format") if chat else reasoning_format(response_message)
+        readable = chat.get("reasoning_readable") if chat else reasoning_readable(response_message)
+        # Reasoning dedupe: the full response_message lives verbatim once in
+        # the chat file; the event carries only hash refs to the reasoning
+        # payloads (all of them, readable or opaque). When the chat write
+        # failed there is no stored copy to reference, so keep verbatim.
+        if chat_file is not None and isinstance(response_message, Mapping):
+            event_message = dict(response_message)
+            for key in REASONING_KEYS:
+                if key in event_message and event_message[key] not in (None, "", [], {}):
+                    event_message[key] = reasoning_ref(
+                        key, event_message[key], stored_in=chat_file)
+            event_payload["response_message"] = event_message
+        # Join chat_request image parts to the saved PNGs (same registry the
+        # chat artifact used). Omit the fields when no image was saved --
+        # never fabricate a path. No chat_request in the trace -> none added.
+        chat_request = trace.get("chat_request")
+        if isinstance(chat_request, Mapping) and isinstance(
+                chat_request.get("messages"), (list, tuple)):
+            if chat and chat.get("request_messages"):
+                messages = copy.deepcopy(chat["request_messages"])
+            else:
+                messages = copy.deepcopy(list(chat_request["messages"]))
+                try:
+                    enrich_image_parts(messages, list(image_refs))
+                except Exception:
+                    messages = list(chat_request["messages"])
+            enriched_request = dict(chat_request)
+            enriched_request["messages"] = messages
+            event_payload["chat_request"] = enriched_request
+        # Chat-build failure must not claim reasoning absent when the event
+        # itself carries it verbatim: fall back to the message/trace flags.
+        present = (
+            bool(chat.get("reasoning_present")) if chat
+            else bool(trace.get("reasoning_present")) or _message_reasoning_present(response_message))
         event_payload.update({
             "call_id": call_id,
             "chat_file": chat_file,
             "chat_error": chat_error,
-            "reasoning_present": bool(chat.get("reasoning_present")) if chat else False,
+            "reasoning_present": present,
+            "reasoning_format": fmt,
+            "reasoning_readable": bool(readable),
             "finish_reason": trace.get("response_finish_reason", trace.get("finish_reason")),
         })
         self._append("model_request", turn, event_payload, diagnostic)
         return {"call_id": call_id, "chat_file": chat_file, "chat_error": chat_error}
+
+    def _record_cost(self, trace: Mapping[str, Any]) -> None:
+        """Roll one trace into the summary cost accumulators (defensive).
+
+        Outcome/backoff counts come from ``attempt_records`` when present;
+        redacted (``[REDACTED]``) or missing usage sub-fields are skipped,
+        never treated as zero-measured.
+        """
+        records = trace.get("attempt_records")
+        records = list(records) if isinstance(records, (list, tuple)) else []
+        n_attempts = len(records) if records else _safe_int(trace.get("attempts"))
+        self._cost_attempts_total += n_attempts
+        call_backoff: float | None = None
+        for record in records:
+            if not isinstance(record, Mapping):
+                continue
+            outcome = record.get("outcome")
+            if isinstance(outcome, str) and outcome:
+                self._cost_attempts_by_outcome[outcome] = (
+                    self._cost_attempts_by_outcome.get(outcome, 0) + 1)
+            for key in _BACKOFF_KEYS:
+                value = _numeric(record.get(key))
+                if value is not None:
+                    call_backoff = (call_backoff or 0.0) + float(value)
+                    break
+        # Track the actual source consumed (issue #91): records preferred
+        # per call, trace-level keys only as that call's fallback.
+        if call_backoff is not None:
+            self._cost_backoff_from_records = True
+        else:
+            for key in _BACKOFF_TRACE_KEYS:
+                value = _numeric(trace.get(key))
+                if value is not None:
+                    call_backoff = float(value)
+                    self._cost_backoff_from_trace = True
+                    break
+        if call_backoff is not None:
+            self._cost_backoff_total_s += call_backoff
+            self._cost_backoff_seen = True
+
+        usage = trace.get("usage") if isinstance(trace.get("usage"), Mapping) else None
+        if not usage:
+            self._cost_attempts_without_usage += n_attempts
+            return
+        for field, attr in (("prompt_tokens", "_cost_prompt_tokens"),
+                            ("completion_tokens", "_cost_completion_tokens"),
+                            ("total_tokens", "_cost_total_tokens")):
+            value = _numeric(usage.get(field))
+            if value is not None:
+                current = getattr(self, attr)
+                setattr(self, attr, value if current is None else current + value)
+        opencode = usage.get("opencode")
+        if isinstance(opencode, Mapping):
+            allowance = _numeric(opencode.get("allowance"))
+            if allowance is not None:
+                self._cost_allowance = (
+                    float(allowance) if self._cost_allowance is None
+                    else self._cost_allowance + float(allowance))
 
     # Backward-compatible callback adapters (frame_id -> turn routing).
     def on_request(self, event: Mapping[str, Any]) -> None:
@@ -308,23 +509,24 @@ class RunLogger:
 
         Contract: ``record_action_image(turn, batch_index, frame) -> dict``
         where ``frame`` is a ``sim.capture()``-style frame (``rgb`` primary
-        plus ``auxiliary_frames`` wrist views). Writes
-        ``images/turn-NNN-batchK-post_action-{primary,wrist}.png`` via the
-        media helpers and appends an ``action_image`` event carrying the
-        returned refs. Never raises: per-view failures are recorded as
-        ``image_error`` entries and an event-append failure as
-        ``event_error``; returns ``{}`` when disabled/finished.
+        plus ``auxiliary_frames`` wrist views; mappings and bare RGB arrays
+        are also accepted). Writes
+        ``images/turn-NNN-batchK-post_action-{primary_workspace,wrist_auxiliary_i}.png``
+        via the media helpers and always appends an ``action_image`` event
+        carrying the returned refs. Never raises: per-view failures are
+        recorded as ``image_error`` entries and an event-append failure as
+        ``event_error``; returns ``{}`` when disabled/finished/closed.
+        Successfully saved PNGs are counted in ``counts.post_action_images``.
+        (Single reconciled implementation: PR #73 semantics + PR #76
+        view naming/count, per issue #81.)
         """
         if not self.is_enabled or self._finished or self._events.closed:
             return {}
-        frame_id = getattr(frame, "frame_id", None)
-        views: list[tuple[str, Any]] = [("primary", getattr(frame, "rgb", None))]
-        for aux_index, aux_frame in enumerate(getattr(frame, "auxiliary_frames", ()) or ()):
-            view_name = "wrist" if aux_index == 0 else f"wrist_{aux_index}"
-            views.append((view_name, getattr(aux_frame, "rgb", None)))
+        views = _frame_views(frame)
+        frame_id = views[0][2] if views else None
         images: list[dict[str, Any]] = []
-        for view_name, rgb in views:
-            entry: dict[str, Any] = {"view": view_name, "frame_id": frame_id}
+        for view_name, rgb, view_frame_id in views:
+            entry: dict[str, Any] = {"view": view_name, "frame_id": view_frame_id}
             if rgb is None:
                 entry["image_error"] = "no rgb array on frame"
             else:
@@ -332,6 +534,7 @@ class RunLogger:
                     rel = (f"images/turn-{int(turn):03d}-batch{int(batch_index)}"
                            f"-post_action-{view_name}.png")
                     entry.update({"path": rel, **save_png(self.directory / rel, rgb)})
+                    self._post_action_image_count += 1
                 except Exception as exc:
                     entry["image_error"] = f"{type(exc).__name__}: {exc}"
             images.append(entry)
@@ -419,7 +622,9 @@ class RunLogger:
                 "actions_executed": self.actions_executed,
                 "accepted_actions": self.accepted_actions,
                 "rejected_decisions": self.rejected_decisions,
+                "post_action_images": self._post_action_image_count,
             },
+            "cost": self._cost_summary(),
             "timings": {
                 **dict(timings or {}),
                 "wall_seconds": wall_seconds,
@@ -447,10 +652,44 @@ class RunLogger:
             self.close()
         return self._summary
 
+    def _cost_summary(self) -> dict[str, Any]:
+        by_outcome = {
+            outcome: self._cost_attempts_by_outcome.get(outcome, 0)
+            for outcome in _KNOWN_ATTEMPT_OUTCOMES
+        }
+        for outcome in sorted(self._cost_attempts_by_outcome):
+            if outcome not in by_outcome:
+                by_outcome[outcome] = self._cost_attempts_by_outcome[outcome]
+        cost: dict[str, Any] = {
+            "model_requests": self.model_requests,
+            "attempts_total": self._cost_attempts_total,
+            "attempts_by_outcome": by_outcome,
+            "attempts_ok": by_outcome.get("ok", 0),
+            "attempts_http_error": by_outcome.get("http_error", 0),
+            "attempts_timeout": by_outcome.get("timeout", 0),
+            "attempts_transport_error": by_outcome.get("transport_error", 0),
+            "attempts_invalid_response": by_outcome.get("invalid_response", 0),
+            "attempts_without_usage": self._cost_attempts_without_usage,
+            "prompt_tokens": self._cost_prompt_tokens,
+            "completion_tokens": self._cost_completion_tokens,
+            "total_tokens": self._cost_total_tokens,
+            "allowance": (
+                round(self._cost_allowance, 10) if self._cost_allowance is not None else None),
+            "usage_redaction_note": _USAGE_REDACTION_NOTE,
+        }
+        if self._cost_backoff_seen:
+            cost["backoff_total_s"] = round(self._cost_backoff_total_s, 6)
+            cost["backoff_source"] = (
+                "mixed" if (self._cost_backoff_from_records and self._cost_backoff_from_trace)
+                else "attempt_records" if self._cost_backoff_from_records else "trace")
+        return cost
+
     def _render_summary_markdown(self, summary: Mapping[str, Any]) -> str:
         counts = summary.get("counts") or {}
         timings = summary.get("timings") or {}
         verification = summary.get("verification") or {}
+        cost = summary.get("cost") or {}
+        by_outcome = cost.get("attempts_by_outcome") or {}
         lines = [
             "# RoboArm run summary",
             "",
@@ -488,15 +727,42 @@ class RunLogger:
             f"Diagnostic s: {timings.get('diagnostic_s')}  "
             f"Model latency s: {timings.get('total_model_latency_s')}",
             "",
+            "## Cost and usage",
+            "",
+            f"- Model requests: {cost.get('model_requests')}  "
+            f"Attempts total: {cost.get('attempts_total')}  "
+            f"(ok={by_outcome.get('ok', 0)}, http_error={by_outcome.get('http_error', 0)}, "
+            f"timeout={by_outcome.get('timeout', 0)}, "
+            f"transport_error={by_outcome.get('transport_error', 0)}, "
+            f"invalid_response={by_outcome.get('invalid_response', 0)})",
+            f"- Attempts without usage: {cost.get('attempts_without_usage')} "
+            "(attempts on calls whose trace carried no usage -- e.g. timed-out "
+            "generations the provider did not bill/report usage for)",
+            f"- Tokens prompt/completion/total: {cost.get('prompt_tokens')} / "
+            f"{cost.get('completion_tokens')} / {cost.get('total_tokens')} "
+            "(summed over calls where each sub-field was present and numeric)",
+            f"- Allowance (sum of opencode.allowance where present): {cost.get('allowance')}",
+        ]
+        if cost.get("backoff_total_s") is not None:
+            label = _BACKOFF_SOURCE_LABELS.get(cost.get("backoff_source"), "attempt_records")
+            lines.append(f"- Backoff total s (from {label}): {cost['backoff_total_s']}")
+        lines += [
+            f"- Usage redaction: {cost.get('usage_redaction_note')}",
+            "",
             "## How to read this directory",
             "",
             "- `events.jsonl` -- append-only per-turn timeline: observation -> model_request -> "
             "action_result/rejection/verification -> episode_end.",
             "- `chat/` -- exact per-call chat history (system/user messages as sent, image "
             "parts as sha256 references to `images/`, full response message incl. any "
-            "reasoning fields, parsed actions); each `model_request` event links here via `chat_file`.",
-            "- `images/` -- per-turn RGB PNGs (`turn-NNN-<stage>-frameNNNN-<view>.png`); `sensors/` holds "
-            "matching RGB/depth/segmentation `.npz` arrays.",
+            "reasoning fields stored verbatim once here, parsed actions); each "
+            "`model_request` event links here via `chat_file` and carries only a "
+            "sha256/length `reasoning_ref` per reasoning payload in events "
+            "(`reasoning_format`/`reasoning_readable` say which key and whether a "
+            "human-text field exists).",
+            "- `images/` -- per-turn RGB PNGs (`turn-NNN-<stage>-frameNNNN-<view>.png`) plus "
+            "post-action PNGs (`turn-NNN-batchK-post_action-<view>.png`) when recorded; "
+            "`sensors/` holds matching RGB/depth/segmentation `.npz` arrays.",
             "- `manifest.json` -- settings snapshot taken at episode start; `summary.json` -- this "
             "file in machine-readable form.",
             "- Events may carry `diagnostic_ground_truth` (simulator truth, "

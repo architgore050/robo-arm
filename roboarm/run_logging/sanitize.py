@@ -106,7 +106,13 @@ def sanitize(value: Any) -> Any:
         for key, item in value.items():
             key_text = redact_text(str(key))
             normalized = _normalize_key(key)
-            if _key_is_secret(key) and not _is_token_count_key(normalized, item):
+            # Absence is not a secret: a None token-count field (never-seen
+            # usage total) stays None instead of becoming "[REDACTED]".
+            is_token_count = (
+                normalized in _TOKEN_COUNT_KEYS or normalized.endswith(_TOKEN_COUNT_SUFFIX))
+            if is_token_count and item is None:
+                cleaned[key_text] = None
+            elif _key_is_secret(key) and not _is_token_count_key(normalized, item):
                 cleaned[key_text] = _REDACTED
             else:
                 cleaned[key_text] = sanitize(item)

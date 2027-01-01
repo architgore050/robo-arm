@@ -22,7 +22,12 @@ harness code, and receives only plain payloads/arrays from callers.
 (``roboarm/run_logging`` rather than ``roboarm/logging`` to avoid any
 confusion with the stdlib ``logging`` module.)
 """
-from .chat_history import build_chat_artifact, reasoning_present
+from .chat_history import (
+    build_chat_artifact,
+    reasoning_format,
+    reasoning_present,
+    reasoning_readable,
+)
 from .diagnostics import label_diagnostic
 from .media import encode_png, save_png, save_sensor_npz, sha256_hex
 from .sanitize import json_default, redact_text, sanitize
@@ -45,7 +50,9 @@ __all__ = [
     "encode_png",
     "json_default",
     "label_diagnostic",
+    "reasoning_format",
     "reasoning_present",
+    "reasoning_readable",
     "redact_text",
     "sanitize",
     "save_png",

@@ -43,32 +43,46 @@ Layout (`artifacts/runs/<timestamp>-<task-slug>-<rand6>/` by default):
 
 ```
 manifest.json   settings snapshot: verbatim task prompt, model id + modalities,
-                structured output, scenario/seed/variation, git revision, start time
+                structured output, scenario/seed/variation, git revision, start time,
+                python/pybullet versions, and the timeout-policy snapshot source
+                (resolved at episode start; each per-turn trace repeats the values)
 summary.json    final outcome (verified success + distance, max-turns failure, or
-                terminal error type/message), turn/request/action/retry counts, timings
-summary.md      the same summary in human/agent-readable form -- start here
+                terminal error type/message), turn/request/action/retry counts, timings,
+                and a `cost` rollup (attempts by outcome, attempts_without_usage,
+                prompt/completion/total tokens and opencode.allowance summed where
+                present, backoff total when attempt records carry it)
+summary.md      the same summary in human/agent-readable form, incl. a Cost and usage
+                section -- start here. `[REDACTED]` in recorded usage sub-fields means
+                logger-redacted by the sanitizer, not provider-redacted
 events.jsonl    append-only per-turn timeline (flushed per event, so even a crashed
                 or timed-out run leaves a readable log): observation -> model_request
-                (attempts, latency, raw response, parsed actions) -> action_result /
-                rejection (with the exact feedback string fed back to the model) /
+                (attempts, latency, raw response, parsed actions; reasoning payloads
+                replaced by sha256/length refs to the chat file, chat_request image
+                parts joined to their saved PNG path/view) -> action_result /
+                action_image (post-gripper PNGs when recorded) / rejection
+                (with the exact feedback string fed back to the model) /
                 verification -> episode_end
 images/         per-turn RGB PNGs for the workspace and wrist cameras
-                (turn-NNN-<stage>-frameNNNN-<view>.png); sensors/ holds matching
+                (turn-NNN-<stage>-frameNNNN-<view>.png) and, when recorded via
+                `record_action_image`, post-action PNGs per batch step
+                (turn-NNN-batchK-post_action-<view>.png); sensors/ holds matching
                 RGB/depth/segmentation .npz arrays
 chat/           exact per-call chat history (turn-NNN-callK-frameNNNN.json, linked
                 from each model_request event via chat_file): system prompt and
                 user text verbatim as sent, image parts as sha256 references to
                 the saved PNGs (never base64), the structured recent_turns array,
-                the full provider response message (all fields, incl.
-                reasoning_content/tool_calls when present; reasoning_present=false
-                when absent), finish_reason/usage, and parsed actions
+                the full provider response message stored verbatim once here (all
+                fields, incl. reasoning_content/tool_calls when present;
+                reasoning_present/reasoning_format/reasoning_readable metadata --
+                readable when any present reasoning value has a human-text
+                field), finish_reason/usage, and parsed actions
 ```
 
-Events may also carry a `diagnostic_ground_truth` section (labelled `not_model_visible`): simulator truth for offline diagnosis -- commanded vs achieved end-effector pose (workspace cm, height above table), fingertip heights, true object poses vs perceived estimates, and held/contact state at gripper close. It is never included in the model prompt or sensor summary. Credential-like keys (substring-matched: `api_key`, `token`, `secret`, `auth`, `session`, `cookie`, `password`, `credential`, …), environment credential values, bearer tokens, and credential URL query parameters are redacted before anything is written. Scripted (non-`--model`) runs are not logged; they have no model loop and already report through the evaluation path (`--artifact-dir` is ignored, with a warning, for `--evaluate-catalog`). Benchmark runs keep their existing `artifacts/live-evaluation/` format.
+Observation events carry the per-object payloads verbatim, so perception fields such as `visible_px`/`source_frame`/bbox/occluded fraction (when provided) appear unchanged in `events.jsonl` and in the chat `sensor_summary`. Events may also carry a `diagnostic_ground_truth` section (labelled `not_model_visible`): simulator truth for offline diagnosis -- commanded vs achieved end-effector pose (workspace cm, height above table), fingertip heights, true object poses vs perceived estimates, and held/contact state at gripper close. It is never included in the model prompt or sensor summary. Credential-like keys (substring-matched: `api_key`, `token`, `secret`, `auth`, `session`, `cookie`, `password`, `credential`, …), environment credential values, bearer tokens, and credential URL query parameters are redacted before anything is written. Scripted (non-`--model`) runs are not logged; they have no model loop and already report through the evaluation path (`--artifact-dir` is ignored, with a warning, for `--evaluate-catalog`). Benchmark runs keep their existing `artifacts/live-evaluation/` format.
 
 An overridden `--artifact-dir` must be new or empty: logging refuses a non-empty directory (warning printed, episode continues unlogged) so two runs can never silently mix in one `events.jsonl`. The generated default directory is unique per run.
 
-Logging lives in its own domain-independent package, `roboarm/run_logging/` (no sim/perception/intent/harness imports; named to avoid clashing with stdlib `logging`). Running scripts import only its facade and issue coarse commands -- `from roboarm.run_logging import create_run_logger, NULL_LOGGER, default_run_dir`, then `logger.log_observation(...)`, `logger.log_model_call(...)`, `logger.log_action_result(...)`, `logger.log_rejection(...)`, `logger.log_verification(...)`, `logger.finish(...)`. `NULL_LOGGER` is a no-op with the identical surface, so disabled logging costs nothing and captures no diagnostic ground truth. Internally the package splits into `session` (layout/manifest/summary/events), `sanitize` (secret redaction), `media` (PNG/.npz/sha256), `chat_history` (exact chat artifacts), and `diagnostics` (labelling caller-supplied GT payloads `not_model_visible`).
+Logging lives in its own domain-independent package, `roboarm/run_logging/` (no sim/perception/intent/harness imports; named to avoid clashing with stdlib `logging`). Running scripts import only its facade and issue coarse commands -- `from roboarm.run_logging import create_run_logger, NULL_LOGGER, default_run_dir`, then `logger.log_observation(...)`, `logger.log_model_call(...)`, `logger.log_action_result(...)`, `logger.record_action_image(turn, batch_index, frame)` (post-action PNGs, returns refs and never raises), `logger.log_rejection(...)`, `logger.log_verification(...)`, `logger.finish(...)`. `NULL_LOGGER` is a no-op with the identical surface, so disabled logging costs nothing and captures no diagnostic ground truth. Internally the package splits into `session` (layout/manifest/summary/events), `sanitize` (secret redaction), `media` (PNG/.npz/sha256), `chat_history` (exact chat artifacts), and `diagnostics` (labelling caller-supplied GT payloads `not_model_visible`).
 
 ## Simulation and sensor contract
 
