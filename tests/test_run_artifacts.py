@@ -152,7 +152,7 @@ class FakeSim:
         self.closed = True
 
 
-def make_choose(plans, calls, trace_mutator=None, call_delay_s: float = 0.0):
+def make_choose(plans, calls, trace_mutator=None, call_delay_s: float = 0.0, bypass_turns=()):
     def fake_choose(task, observation, history, **kwargs):
         calls.append(SimpleNamespace(task=task, history=list(history), kwargs=dict(kwargs),
                                      observation=observation))
@@ -189,7 +189,7 @@ def make_choose(plans, calls, trace_mutator=None, call_delay_s: float = 0.0):
         }
         if trace_mutator is not None:
             trace_mutator(trace, len(calls))
-        if kwargs.get("on_request") is not None:
+        if kwargs.get("on_request") is not None and len(calls) not in bypass_turns:
             kwargs["on_request"](trace)
         if isinstance(plan, BaseException):
             raise plan
@@ -198,7 +198,8 @@ def make_choose(plans, calls, trace_mutator=None, call_delay_s: float = 0.0):
 
 
 @contextmanager
-def fake_episode(plans, execute_results=(), trace_mutator=None, call_delay_s: float = 0.0):
+def fake_episode(plans, execute_results=(), trace_mutator=None, call_delay_s: float = 0.0,
+                 bypass_turns=()):
     sim = FakeSim()
     sim.execute_results = list(execute_results)
     calls = []
@@ -211,7 +212,8 @@ def fake_episode(plans, execute_results=(), trace_mutator=None, call_delay_s: fl
     with patch.object(harness.TableSim, "from_scenario", return_value=sim), \
             patch.object(harness, "perceive", side_effect=fake_perceive), \
             patch.object(harness, "choose_actions",
-                         side_effect=make_choose(plans, calls, trace_mutator, call_delay_s)), \
+                         side_effect=make_choose(plans, calls, trace_mutator, call_delay_s,
+                                                 bypass_turns)), \
             patch.object(harness, "verify_placement",
                          return_value=PlacementVerification(
                              True, True, True, True, True, 0.0, "placement verified")) as verify:
@@ -627,6 +629,9 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(policy["timeout_seconds"], 60.0)
             self.assertEqual(policy["max_attempts"], 3)
             self.assertEqual(policy["worst_case_seconds"], 183.0)
+            for field in ("timeout_seconds", "max_attempts",
+                          "backoff_base_seconds", "backoff_max_seconds"):
+                self.assertEqual(policy[f"{field}_source"], "default", field)
             image_parts = [p for p in chat["request_messages"][1]["content"] if p["type"] == "image_url"]
             self.assertEqual(len(image_parts), 2)
             for part in image_parts:
@@ -690,6 +695,81 @@ class RunArtifactsTests(unittest.TestCase):
             policy = manifest["settings"]["model_request_policy"]
             self.assertEqual(policy["timeout_seconds"], 5.0)
             self.assertEqual(policy["worst_case_seconds"], 18.0)
+            self.assertEqual(policy["timeout_seconds_source"], "env")
+            self.assertEqual(policy["max_attempts_source"], "default")
+            self.assertEqual(policy["backoff_base_seconds_source"], "default")
+            self.assertEqual(policy["backoff_max_seconds_source"], "default")
+
+    def test_manifest_policy_sources_distinguish_explicit_equal_to_default(self):
+        # The triage probe regression (#40): explicit values equal to the
+        # defaults are byte-identical in value but must differ in source.
+        env = {"ROBOARM_MODEL_TIMEOUT_SECONDS": "60",
+               "ROBOARM_MODEL_MAX_ATTEMPTS": "3"}
+        with tempfile.TemporaryDirectory() as tempdir, patch.dict("os.environ", env):
+            directory = Path(tempdir) / "run"
+            create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1").finish(
+                success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            policy = json.loads((directory / "manifest.json").read_text())[
+                "settings"]["model_request_policy"]
+            self.assertEqual(policy["timeout_seconds"], 60.0)
+            self.assertEqual(policy["timeout_seconds_source"], "env")
+            self.assertEqual(policy["max_attempts_source"], "env")
+            self.assertEqual(policy["backoff_base_seconds_source"], "default")
+            self.assertEqual(policy["backoff_max_seconds_source"], "default")
+
+    def test_manifest_policy_sources_count_dotenv_as_env(self):
+        policy_vars = (
+            settings.MODEL_REQUEST_TIMEOUT_ENV,
+            settings.MODEL_REQUEST_MAX_ATTEMPTS_ENV,
+            settings.MODEL_REQUEST_BACKOFF_BASE_ENV,
+            settings.MODEL_REQUEST_BACKOFF_MAX_ENV,
+        )
+
+        def manifest_policy(file_text, shell_env):
+            with tempfile.TemporaryDirectory() as tempdir:
+                Path(tempdir, ".env").write_text(file_text, encoding="utf-8")
+                directory = Path(tempdir) / "run"
+                previous = os.getcwd()
+                os.chdir(tempdir)
+                try:
+                    with patch.dict(os.environ, {}):
+                        # Remove (not ""-set) so ./.env setdefault can fill.
+                        for name in policy_vars:
+                            os.environ.pop(name, None)
+                        os.environ.update(shell_env)
+                        create_run_logger(
+                            directory, task="pick blue",
+                            model_id="muse-ember-1.1").finish(
+                            success=True, outcome_kind="verified_success", wall_seconds=0.1)
+                finally:
+                    os.chdir(previous)
+                return json.loads((directory / "manifest.json").read_text())[
+                    "settings"]["model_request_policy"]
+
+        cases = [
+            (".env value counts as env", "ROBOARM_MODEL_TIMEOUT_SECONDS=7\n", {},
+             7.0, "env"),
+            ("shell wins over .env file", "ROBOARM_MODEL_TIMEOUT_SECONDS=7\n",
+             {"ROBOARM_MODEL_TIMEOUT_SECONDS": "9"}, 9.0, "env"),
+            (".env empty entry is default", "ROBOARM_MODEL_TIMEOUT_SECONDS=\n", {},
+             60.0, "default"),
+        ]
+        for name, file_text, shell_env, expected_value, expected_source in cases:
+            with self.subTest(name=name):
+                policy = manifest_policy(file_text, shell_env)
+                self.assertEqual(policy["timeout_seconds"], expected_value)
+                self.assertEqual(policy["timeout_seconds_source"], expected_source)
+
+    def test_manifest_policy_invalid_env_shape_unchanged(self):
+        with tempfile.TemporaryDirectory() as tempdir, patch.dict(
+                "os.environ", {"ROBOARM_MODEL_TIMEOUT_SECONDS": "soon-not-a-number"}):
+            directory = Path(tempdir) / "run"
+            create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1").finish(
+                success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            manifest_text = (directory / "manifest.json").read_text()
+            policy = json.loads(manifest_text)["settings"]["model_request_policy"]
+            self.assertEqual(policy, {"available": False, "error_type": "ValueError"})
+            self.assertNotIn("soon-not-a-number", manifest_text)
 
     def test_manifest_settings_derive_from_settings_module_at_use_time(self):
         with tempfile.TemporaryDirectory() as tempdir, \
@@ -870,8 +950,12 @@ class RunArtifactsTests(unittest.TestCase):
         done_json = json.dumps({"kind": "done", "object_id": "body-5", "goal_xy_cm": [54, 8]})
         body = {
             "id": "resp-1",
+            "system_fingerprint": "fp_123",
             "choices": [{
+                "index": 0,
                 "finish_reason": "stop",
+                "logprobs": {"content": [{"text": "x", "logprob": -0.1}]},
+                "extra_field": {"a": 1},
                 "message": {
                     "role": "assistant",
                     "content": done_json,
@@ -939,6 +1023,25 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(chat["usage"], {"total_tokens": 42, "prompt_tokens": 10})
             self.assertEqual(chat["parsed_actions"][0]["kind"], "done")
 
+            # #15: choice fields promoted verbatim into chat, in parity
+            # with the events row; both fingerprint aliases equal.
+            self.assertEqual(chat["response_system_fingerprint"], "fp_123")
+            self.assertEqual(chat["system_fingerprint"], "fp_123")
+            self.assertEqual(chat["response_choice_fields"], {
+                "index": 0,
+                "logprobs": {"content": [{"text": "x", "logprob": -0.1}]},
+                "extra_field": {"a": 1},
+            })
+            self.assertEqual(chat["response_choice_fields"],
+                             model_event["response_choice_fields"])
+            self.assertEqual(chat["response_system_fingerprint"],
+                             model_event["response_system_fingerprint"])
+            self.assertFalse(chat["synthesized_by_harness"])
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["counts"]["synthesized_model_events"], 0)
+            self.assertNotIn("Synthesized model events",
+                             (directory / "summary.md").read_text())
+
             # Correlation: perceived ids agree across observation, summary, chat.
             observation_event = next(e for e in events if e["kind"] == "observation")
             self.assertEqual(chat["perceived_object_ids"], ["body-5"])
@@ -946,6 +1049,129 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(
                 [o["id"] for o in chat["sensor_summary"]["objects_from_rgbd_segmentation"]],
                 ["body-5"])
+
+    def test_chat_artifact_fingerprint_aliases_direct(self):
+        from roboarm.run_logging.chat_history import build_chat_artifact
+
+        cases = [
+            ("only alias supplied", {"system_fingerprint": "fp-only"}, "fp-only"),
+            ("primary empty retained, no fallback",
+             {"response_system_fingerprint": "", "system_fingerprint": "fp-choice"}, ""),
+            ("neither supplied", {}, None),
+        ]
+        for name, extra, expected in cases:
+            with self.subTest(name=name):
+                trace = {"system_prompt": "S", "user_text": "U", **extra}
+                chat = build_chat_artifact(trace, turn=1, call_id="turn-001-call-1")
+                self.assertEqual(chat["response_system_fingerprint"], expected)
+                self.assertEqual(chat["system_fingerprint"], expected)
+                self.assertIsNone(chat["response_choice_fields"])
+                self.assertFalse(chat["synthesized_by_harness"])
+
+    def test_real_intent_oversized_choice_field_ref_is_copied_to_chat(self):
+        done_json = json.dumps({"kind": "done", "object_id": "body-5", "goal_xy_cm": [54, 8]})
+        oversized = {"content": [{"token": "t" * 3000}]}
+        body = {"id": "resp-big", "choices": [{
+            "index": 0, "finish_reason": "stop", "logprobs": oversized,
+            "message": {"role": "assistant", "content": done_json}}]}
+        response_obj = Mock()
+        response_obj.__enter__ = Mock(return_value=response_obj)
+        response_obj.__exit__ = Mock(return_value=False)
+        response_obj.read.return_value = json.dumps(body).encode()
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}), \
+                    patch.object(harness.TableSim, "from_scenario", return_value=FakeSim()), \
+                    patch.object(harness, "perceive", return_value=make_observation(7)), \
+                    patch.object(harness, "verify_placement",
+                                 return_value=PlacementVerification(
+                                     True, True, True, True, True, 0.0, "placement verified")), \
+                    patch.object(intent.urllib.request, "urlopen", return_value=response_obj), \
+                    redirect_stdout(io.StringIO()):
+                result = harness.run_episode(
+                    "pick up the blue block", max_turns=1, artifact_dir=directory)
+            self.assertTrue(result.success)
+            model_event = next(e for e in load_events(directory)
+                               if e["kind"] == "model_request")
+            chat_text = (directory / model_event["chat_file"]).read_text()
+            chat = json.loads(chat_text)
+            ref = chat["response_choice_fields"]["logprobs"]
+            self.assertEqual(ref, model_event["response_choice_fields"]["logprobs"])
+            self.assertEqual(sorted(ref), ["keys", "length", "sha256"])
+            self.assertNotIn("t" * 100, chat_text)
+
+    def test_synthesized_bypass_episode_is_flagged_in_chat_and_summary(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode([DONE], bypass_turns={1}):
+                with redirect_stdout(io.StringIO()):
+                    result = harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
+            self.assertTrue(result.success)
+            model_event = next(e for e in load_events(directory)
+                               if e["kind"] == "model_request")
+            self.assertIsNone(model_event["system_prompt"])
+            self.assertTrue(model_event["synthesized_by_harness"])
+            chat = json.loads((directory / model_event["chat_file"]).read_text())
+            self.assertIsNone(chat["request_messages"][0]["content"])
+            self.assertTrue(chat["synthesized_by_harness"])
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["counts"]["synthesized_model_events"], 1)
+            self.assertIn(
+                "- Synthesized model events (no intent trace; system_prompt null by design): 1",
+                (directory / "summary.md").read_text())
+
+    def test_synthesized_error_turn_then_real_turn_recovers(self):
+        plans = [RuntimeError("model returned an invalid action: bogus"), DONE]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans, bypass_turns={1}):
+                with redirect_stdout(io.StringIO()):
+                    result = harness.run_episode("pick blue", max_turns=2, artifact_dir=directory)
+            self.assertTrue(result.success)
+            model_events = [e for e in load_events(directory) if e["kind"] == "model_request"]
+            self.assertEqual(len(model_events), 2)
+            first_chat = json.loads((directory / model_events[0]["chat_file"]).read_text())
+            second_chat = json.loads((directory / model_events[1]["chat_file"]).read_text())
+            self.assertTrue(first_chat["synthesized_by_harness"])
+            self.assertIn("invalid action", first_chat["error"])
+            self.assertFalse(second_chat["synthesized_by_harness"])
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["counts"]["synthesized_model_events"], 1)
+
+    def test_events_fsync_per_event_and_close(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with patch("os.fsync") as mock_fsync:
+                logger = create_run_logger(
+                    directory, task="pick blue", model_id="muse-ember-1.1")
+                logger.log_model_call(1, {
+                    "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1,
+                    "retry_count": 0, "raw_response": "{}", "parsed_actions": [],
+                    "error": None, "system_prompt": "S", "user_text": "U",
+                    "sensor_summary": {"recent_turns": []}})
+                logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            events = load_events(directory)
+            # One fsync per _append (episode_start, model_request,
+            # episode_end) plus one from close().
+            self.assertEqual(mock_fsync.call_count, len(events) + 1)
+
+    def test_events_fsync_failure_is_tolerated(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with patch("os.fsync", side_effect=OSError("disk boom")):
+                logger = create_run_logger(
+                    directory, task="pick blue", model_id="muse-ember-1.1")
+                logger.log_model_call(1, {
+                    "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1,
+                    "retry_count": 0, "raw_response": "{}", "parsed_actions": [],
+                    "error": None, "system_prompt": "S", "user_text": "U",
+                    "sensor_summary": {"recent_turns": []}})
+                summary = logger.finish(
+                    success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            self.assertTrue(summary["success"])
+            self.assertTrue(logger._events_sync_degraded)
+            self.assertEqual(len(load_events(directory)), 3)
+            self.assertTrue((directory / "summary.json").is_file())
 
     def test_rejection_feedback_is_logged_verbatim_and_fed_back(self):
         plans = [(Action("gripper", state="closed"),), DONE]
@@ -979,6 +1205,156 @@ class RunArtifactsTests(unittest.TestCase):
                 result = harness.run_episode("pick blue", max_turns=1)  # no artifact_dir
         self.assertTrue(result.success)
         self.assertEqual(calls, [])
+
+    def test_console_log_teed_and_per_capture_diagnostic_timings(self):
+        plans = [
+            (Action("move", 20, 20, 10), Action("gripper", state="closed")),
+            DONE,
+        ]
+        original = harness.capture_diagnostic_ground_truth
+        calls = []
+
+        def counting(sim, action=None):
+            calls.append(action)
+            return original(sim, action)
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans):
+                out = io.StringIO()
+                with patch.object(harness, "capture_diagnostic_ground_truth",
+                                  side_effect=counting), redirect_stdout(out):
+                    result = harness.run_episode(
+                        "pick up the blue block and place it at x=54 cm, y=8 cm",
+                        max_turns=2, artifact_dir=directory,
+                        on_request=lambda trace: print("callback-marker"))
+            self.assertTrue(result.success)
+            console = (directory / "console.log").read_text()
+            for line in (f"run_artifacts={directory}", "turn=1 frame=",
+                         "turn=1 planned_actions=2", "turn=1 batch_action="):
+                self.assertIn(line, console)
+                self.assertIn(line, out.getvalue())
+            self.assertIn("turn=2 ", console)
+            self.assertIn("verified=True", console)
+            # Callback prints during the episode are teed too (#96 §2.3).
+            self.assertIn("callback-marker", console)
+
+            summary = json.loads((directory / "summary.json").read_text())
+            captures = summary["timings"]["diagnostic_captures_s"]
+            self.assertEqual(len(calls), 5)
+            self.assertEqual(len(captures), 5)
+            self.assertEqual(summary["timings"]["diagnostic_captures_count"], 5)
+            self.assertEqual(summary["timings"]["diagnostic_captures_max_s"], max(captures))
+            self.assertEqual(summary["timings"]["diagnostic_s"], round(sum(captures), 6))
+            self.assertTrue(all(value >= 0 for value in captures))
+            self.assertEqual(summary["console_file"], "console.log")
+            markdown = (directory / "summary.md").read_text()
+            self.assertIn("console.log", markdown)
+            self.assertIn("Diagnostic captures: count=5", markdown)
+
+    def test_no_console_tee_without_logger(self):
+        with fake_episode([DONE]):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                result = harness.run_episode("pick blue", max_turns=1)
+                self.assertIs(sys.stdout, out)
+        self.assertTrue(result.success)
+        self.assertIn("turn=1 planned_actions=1", out.getvalue())
+
+    def test_console_tee_restores_stdout_on_episode_failure(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode([(Action("move", 20, 20, 10),)]):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    with self.assertRaisesRegex(RuntimeError, "did not complete within 1"):
+                        harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
+                    self.assertIs(sys.stdout, out)
+            console = (directory / "console.log").read_text()
+            self.assertIn("turn=1 planned_actions=1", console)
+            self.assertTrue((directory / "summary.json").is_file())
+
+    def test_console_tee_restores_stdout_when_sim_close_raises(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode([DONE]) as fake:
+                fake.sim.close = Mock(side_effect=RuntimeError("close boom"))
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    with self.assertRaisesRegex(RuntimeError, "close boom"):
+                        harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
+                    self.assertIs(sys.stdout, out)
+            self.assertIn("turn=1 planned_actions=1",
+                          (directory / "console.log").read_text())
+
+    def test_tee_file_stream_failure_does_not_break_stdout(self):
+        class BadStream:
+            def write(self, text):
+                raise OSError("disk full")
+
+            def flush(self):
+                raise OSError("disk full")
+
+        caller = io.StringIO()
+        tee = harness._Tee(caller, BadStream())
+        self.assertEqual(tee.write("hello\n"), 6)
+        self.assertEqual(caller.getvalue(), "hello\n")
+        tee.flush()  # must not raise
+        self.assertFalse(tee.isatty())
+
+    def test_session_derives_diagnostic_capture_count_and_max(self):
+        cases = [
+            ("list plus scalar kept",
+             {"diagnostic_captures_s": [0.001, 0.004, 0.002], "diagnostic_s": 0.007},
+             [0.001, 0.004, 0.002], 3, 0.004, 0.007),
+            ("empty list fills scalar zero", {"diagnostic_captures_s": []},
+             [], 0, None, 0.0),
+        ]
+        for name, timings, expected_list, expected_count, expected_max, expected_s in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tempdir:
+                directory = Path(tempdir) / "run"
+                logger = create_run_logger(
+                    directory, task="pick blue", model_id="muse-ember-1.1")
+                logger.finish(success=True, outcome_kind="verified_success",
+                              wall_seconds=0.1, timings=timings)
+                summary = json.loads((directory / "summary.json").read_text())
+                self.assertEqual(summary["timings"]["diagnostic_captures_s"], expected_list)
+                self.assertEqual(summary["timings"]["diagnostic_captures_count"], expected_count)
+                self.assertEqual(summary["timings"]["diagnostic_captures_max_s"], expected_max)
+                self.assertEqual(summary["timings"]["diagnostic_s"], expected_s)
+                self.assertNotIn("console_file", summary)
+                self.assertIn(f"Diagnostic captures: count={expected_count}",
+                              (directory / "summary.md").read_text())
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            logger.finish(success=True, outcome_kind="verified_success",
+                          wall_seconds=0.1, timings={"perception_s": 0.1})
+            summary = json.loads((directory / "summary.json").read_text())
+            for key in ("diagnostic_captures_s", "diagnostic_captures_count",
+                        "diagnostic_captures_max_s", "console_file"):
+                self.assertNotIn(key, summary["timings"])
+            self.assertNotIn("console_file", summary)
+            self.assertNotIn("Diagnostic captures", (directory / "summary.md").read_text())
+
+    def test_console_open_failure_warns_and_episode_continues(self):
+        class StubLogger(NullRunLogger):
+            is_enabled = True
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            file_path = Path(tempdir) / "not-a-directory"
+            file_path.write_text("x", encoding="utf-8")
+            stub = StubLogger()
+            stub.directory = file_path
+            with fake_episode([DONE]):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    result = harness.run_episode(
+                        "pick blue", max_turns=1, run_logger=stub)
+                    self.assertIs(sys.stdout, out)
+            self.assertTrue(result.success)
+            self.assertIn("warning: console.log disabled", out.getvalue())
 
     def test_gt_capture_raising_does_not_crash_episode_with_recorder(self):
         with tempfile.TemporaryDirectory() as tempdir:

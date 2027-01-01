@@ -172,6 +172,31 @@ def model_request_policy() -> ModelRequestPolicy:
         raise
 
 
+def model_request_policy_sources() -> dict[str, str]:
+    """Per-field provenance of ``model_request_policy()`` (#40).
+
+    ``"env"`` if the ``ROBOARM_MODEL_*`` variable is present with a
+    non-empty stripped value at resolution time, after
+    ``load_local_env()`` has run -- this includes ``.env``-file-sourced
+    values, which are indistinguishable from shell values by then and
+    must never be read as "shell-exported". ``"default"`` when absent,
+    empty, or whitespace-only, mirroring ``_env_float``/``_env_int``.
+    Presence only; values are never read beyond emptiness, so nothing
+    can leak through this helper.
+    """
+    load_local_env()
+
+    def source(name: str) -> str:
+        return "env" if os.getenv(name, "").strip() else "default"
+
+    return {
+        "timeout_seconds": source(MODEL_REQUEST_TIMEOUT_ENV),
+        "max_attempts": source(MODEL_REQUEST_MAX_ATTEMPTS_ENV),
+        "backoff_base_seconds": source(MODEL_REQUEST_BACKOFF_BASE_ENV),
+        "backoff_max_seconds": source(MODEL_REQUEST_BACKOFF_MAX_ENV),
+    }
+
+
 def supports_image(model_id: str, modalities=None) -> bool:
     """Resolve image support from supplied catalog metadata or default settings."""
     declared = MODEL_INPUT_MODALITIES if model_id == MODEL else modalities

@@ -44,18 +44,24 @@ Layout (`artifacts/runs/<timestamp>-<task-slug>-<rand6>/` by default):
 ```
 manifest.json   settings snapshot: verbatim task prompt, model id + modalities,
                 structured output, scenario/seed/variation, git revision, start time,
-                python/pybullet versions, and the timeout-policy snapshot source
-                (resolved at episode start; each per-turn trace repeats the values)
+                python/pybullet versions, the timeout-policy snapshot source
+                (resolved at episode start; each per-turn trace repeats the values),
+                and per-variable env-vs-default provenance for the request policy
 summary.json    final outcome (verified success + distance, max-turns failure, or
                 terminal error type/message), turn/request/action/retry counts, timings,
                 and a `cost` rollup (attempts by outcome, attempts_without_usage,
                 prompt/completion/total tokens and opencode.allowance summed where
                 present, backoff total when attempt records carry it)
+console.log     harness stdout for the episode (turn/action/timing lines), teed live
+                when logging is enabled (Python stdout only; stderr/native output
+                is not captured, and user callbacks' prints are included)
 summary.md      the same summary in human/agent-readable form, incl. a Cost and usage
                 section -- start here. `[REDACTED]` in recorded usage sub-fields means
                 logger-redacted by the sanitizer, not provider-redacted
-events.jsonl    append-only per-turn timeline (flushed per event, so even a crashed
-                or timed-out run leaves a readable log): observation -> model_request
+events.jsonl    append-only per-turn timeline (flushed+fsynced per event, best-effort,
+                so even a crashed or timed-out run -- or a power loss -- leaves a
+                readable log; directory-entry and other-artifact durability are not
+                guaranteed): observation -> model_request
                 (attempts, latency, raw response, parsed actions; reasoning payloads
                 replaced by sha256/length refs to the chat file, chat_request image
                 parts joined to their saved PNG path/view) -> action_result /
