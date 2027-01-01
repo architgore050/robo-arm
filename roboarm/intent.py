@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import http.client
+import math
 import os
 import random
 import struct
@@ -33,7 +34,7 @@ _SESSION_ID = os.getenv("OPENCODE_SESSION_ID", "").strip() or str(uuid.uuid4())
 # (60 s per attempt, 3 attempts, jittered exponential backoff; ~183 s/turn worst).
 REQUEST_TIMEOUT_SECONDS = MODEL_REQUEST_TIMEOUT_SECONDS
 MAX_REQUEST_ATTEMPTS = MODEL_REQUEST_MAX_ATTEMPTS
-PROMPT_VERSION = "bounded-rgbd-next-action-v2"
+PROMPT_VERSION = "bounded-rgbd-next-action-v3"
 MAX_BATCH_ACTIONS = 5
 
 
@@ -58,6 +59,10 @@ def _is_timeout_error(exc) -> bool:
 
 
 HTTP_ERROR_BODY_LIMIT_CHARS = 512
+# Bytes read from the error stream before decoding/truncating to chars (#84):
+# a UTF-8 char is at most 4 bytes, so 2048 bytes can always yield the first
+# 512 chars without splitting a multibyte sequence at the capture boundary.
+HTTP_ERROR_BODY_READ_BYTES = 2048
 RESPONSE_CHOICE_FIELD_LIMIT_BYTES = 2048
 
 
@@ -76,12 +81,14 @@ def _attempt_record(attempt, started, outcome, status_code, error, http_error_bo
 
 
 def _http_error_body_text(exc):
-    """Bounded prefix of an HTTP error body, or None when there is none."""
+    """First HTTP_ERROR_BODY_LIMIT_CHARS chars of an HTTP error body, or
+    None when there is none. Reads HTTP_ERROR_BODY_READ_BYTES bytes, decodes
+    with errors="replace", then truncates by characters (#84)."""
     try:
         read = getattr(exc, "read", None)
         if not callable(read):
             return None
-        raw = read(HTTP_ERROR_BODY_LIMIT_CHARS)
+        raw = read(HTTP_ERROR_BODY_READ_BYTES)
     except Exception:
         return None
     if raw is None:
@@ -128,11 +135,31 @@ def _extract_choice_message(body):
     return choice, response_message, content
 
 
+def _strict_json_safe(value):
+    """Copy of a provider value with non-finite floats replaced by string
+    markers ("NaN" / "Infinity" / "-Infinity"), so retained trace values
+    survive json.dumps(..., allow_nan=False) (#85). Dict/list structure and
+    all finite scalars are unchanged."""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        return value
+    if isinstance(value, dict):
+        return {key: _strict_json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_strict_json_safe(item) for item in value]
+    return value
+
+
 def _bounded_choice_value(value):
-    """Plain JSON copy of a choice field, replaced by a {keys, sha256,
-    length} reference when its serialized size reaches the bound."""
+    """Strict-JSON-safe copy of a choice field, replaced by a {keys, sha256,
+    length} reference when its serialized size reaches the bound. The size
+    and hash are computed over the sanitized value."""
+    safe_value = _strict_json_safe(value)
     try:
-        encoded = json.dumps(value, sort_keys=True).encode("utf-8")
+        encoded = json.dumps(safe_value, sort_keys=True, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError):
         encoded = json.dumps(str(value), sort_keys=True).encode("utf-8")
         return {
@@ -151,7 +178,7 @@ def _bounded_choice_value(value):
 
 def _response_choice_fields(choice):
     """choices[0] fields other than message/finish_reason (already traced
-    separately), retained in bounded plain-JSON form."""
+    separately), retained in bounded strict-JSON-safe form (#85)."""
     if not isinstance(choice, dict):
         return {}
     return {
@@ -450,6 +477,10 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         fingerprint = body.get("system_fingerprint") if isinstance(body, dict) else None
         if fingerprint is None and isinstance(choice, dict):
             fingerprint = choice.get("system_fingerprint")
+        # Only a missing/null body fingerprint falls back to the choice
+        # field; strings (including "") are retained verbatim (#86 pins
+        # this). Non-finite floats are stringified for strict-JSON safety.
+        fingerprint = _strict_json_safe(fingerprint)
         request_trace["response_system_fingerprint"] = fingerprint
         request_trace["system_fingerprint"] = fingerprint
         request_trace["response_choice_fields"] = _response_choice_fields(choice)

@@ -304,7 +304,41 @@ class IntentHarnessTests(unittest.TestCase):
         events = []
         intent.choose_action("sort", observation(), on_request=events.append)
         self.assertEqual(events[0]["response_system_fingerprint"], "fp-choice")
+        self.assertEqual(events[0]["system_fingerprint"], "fp-choice")
         self.assertEqual(events[0]["response_choice_fields"]["system_fingerprint"], "fp-choice")
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_system_fingerprint_precedence_and_alias_equality(self, urlopen):
+        # #86: body fingerprint wins over choice; only a missing/null body
+        # fingerprint falls back ("" is retained verbatim); neither present
+        # leaves both aliases None. response_system_fingerprint always
+        # equals its system_fingerprint alias.
+        absent = object()
+        cases = [
+            ("both present, body wins", "fp-body", "fp-choice", "fp-body"),
+            ("choice only", absent, "fp-choice", "fp-choice"),
+            ("body null falls back", None, "fp-choice", "fp-choice"),
+            ("body empty string retained", "", "fp-choice", ""),
+            ("neither present", absent, absent, None),
+        ]
+        for name, body_fp, choice_fp, expected in cases:
+            with self.subTest(name=name):
+                urlopen.reset_mock()
+                choice = {"index": 0,
+                          "message": {"content": json.dumps({"kind": "gripper", "state": "open"})}}
+                if choice_fp is not absent:
+                    choice["system_fingerprint"] = choice_fp
+                payload = {"id": "resp-fp", "choices": [choice]}
+                if body_fp is not absent:
+                    payload["system_fingerprint"] = body_fp
+                urlopen.return_value = raw_payload_response(payload)
+                events = []
+                intent.choose_action("sort", observation(), on_request=events.append)
+                self.assertEqual(events[0]["response_system_fingerprint"], expected)
+                self.assertEqual(events[0]["system_fingerprint"], expected)
+                self.assertEqual(events[0]["response_system_fingerprint"],
+                                 events[0]["system_fingerprint"])
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent.urllib.request, "urlopen")
@@ -334,6 +368,62 @@ class IntentHarnessTests(unittest.TestCase):
                 })
                 self.assertNotIn("t" * 100, json.dumps(events[0]))
                 self.assertEqual(events[0]["response_choice_fields"]["index"], 0)
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_choice_field_2048_byte_boundary_is_pinned(self, urlopen):
+        # #86: verbatim iff serialized length < 2048 bytes; exactly 2048
+        # becomes a {keys, sha256, length} ref. A plain string serializes
+        # with two quote chars, so 2045/2046 x's land on 2047/2048 bytes.
+        cases = [
+            ("just under: 2047 bytes verbatim", "x" * 2045, 2047, True),
+            ("at bound: 2048 bytes ref", "x" * 2046, 2048, False),
+        ]
+        for name, value, expected_length, verbatim in cases:
+            with self.subTest(name=name):
+                urlopen.reset_mock()
+                encoded = json.dumps(value, sort_keys=True).encode("utf-8")
+                self.assertEqual(len(encoded), expected_length)
+                payload = {"choices": [{
+                    "index": 0,
+                    "logprobs": value,
+                    "message": {"content": json.dumps({"kind": "gripper", "state": "open"})},
+                }]}
+                urlopen.return_value = raw_payload_response(payload)
+                events = []
+                intent.choose_action("sort", observation(), on_request=events.append)
+                retained = events[0]["response_choice_fields"]["logprobs"]
+                if verbatim:
+                    self.assertEqual(retained, value)
+                else:
+                    self.assertEqual(retained, {
+                        "keys": [],
+                        "sha256": hashlib.sha256(encoded).hexdigest(),
+                        "length": expected_length,
+                    })
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_nonfinite_choice_fields_are_sanitized_for_strict_json(self, urlopen):
+        # #85: providers emitting NaN/Infinity tokens must not poison the
+        # trace; non-finite floats become string markers recursively and
+        # the whole trace must survive a strict-JSON dump.
+        logprobs = {"v": float("nan"), "w": float("inf"), "z": float("-inf"),
+                    "nested": [float("nan"), {"deep": float("inf")}]}
+        payload = {"choices": [{
+            "index": 0,
+            "logprobs": logprobs,
+            "message": {"content": json.dumps({"kind": "gripper", "state": "open"})},
+        }]}
+        urlopen.return_value = raw_payload_response(payload)
+        events = []
+        intent.choose_action("sort", observation(), on_request=events.append)
+        self.assertEqual(events[0]["response_choice_fields"], {
+            "index": 0,
+            "logprobs": {"v": "NaN", "w": "Infinity", "z": "-Infinity",
+                         "nested": ["NaN", {"deep": "Infinity"}]},
+        })
+        json.dumps(events[0], allow_nan=False)
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent.urllib.request, "urlopen")
@@ -387,6 +477,27 @@ class IntentHarnessTests(unittest.TestCase):
         self.assertIn("\ufffd", records[0]["http_error_body"])
         self.assertEqual(records[0]["backoff_s_after"], 0.0)
         json.dumps(records)
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_http_error_body_truncates_to_512_chars_not_bytes(self, urlopen):
+        # #84: the limit is 512 decoded chars. "é" is 2 UTF-8 bytes and
+        # "🙂" is 4, so a byte-based capture would retain far fewer chars
+        # (and could split a sequence into a replacement char).
+        for char in ("é", "🙂"):
+            with self.subTest(char=char):
+                urlopen.reset_mock()
+                body = (char * 2000).encode("utf-8")
+                urlopen.side_effect = urllib.error.HTTPError(
+                    "url", 400, "bad request", {}, io.BytesIO(body))
+                events = []
+                with self.assertRaisesRegex(RuntimeError, r"HTTP 400"):
+                    intent.choose_action("sort", observation(), on_request=events.append,
+                                         sleep=lambda _: None, retry_rng=StubRng())
+                captured = events[0]["attempt_records"][0]["http_error_body"]
+                self.assertEqual(captured, char * 512)
+                self.assertEqual(len(captured), 512)
+                self.assertNotIn("\ufffd", captured)
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent.urllib.request, "urlopen")
@@ -549,6 +660,10 @@ class IntentHarnessTests(unittest.TestCase):
         )
         events = []
         intent.choose_action("pick up the blue cube", observation(objects), on_request=events.append)
+        # #77: v3 distinguishes traces carrying this grasp prompt/summary
+        # (and the sibling trace fields) from pre-grasp-contract v2 traces.
+        self.assertEqual(intent.PROMPT_VERSION, "bounded-rgbd-next-action-v3")
+        self.assertEqual(events[0]["prompt_version"], "bounded-rgbd-next-action-v3")
         prompt = events[0]["system_prompt"]
         self.assertIn("fingertip tips sit about 3.1 cm below commanded z_cm", prompt)
         self.assertIn("grasp_z_cm: descend to about this z_cm before closing", prompt)
