@@ -10,7 +10,10 @@ tokens, ``sk-...`` tokens, and credential URL query parameters scrubbed.
 Free text likewise has credential ``key[:=]value`` assignments (including
 JSON-in-string and header forms), ``Authorization`` scheme/raw values, and
 credential URL userinfo passwords, ``sig`` parameters, and credential
-path segments scrubbed.
+path segments scrubbed. Mapping-valued ``*_tokens_details``/``tokens``
+usage subtrees recurse counts-only (numeric/``None`` leaves and
+non-secret key names kept; secret-shaped keys and all other leaves
+redacted), while other token-shaped dicts stay wholesale-redacted.
 """
 from __future__ import annotations
 
@@ -40,6 +43,7 @@ _EXACT_SECRET_KEYS = {"headers", "key"}
 _BENIGN_KEYS = {"author", "authors", "authority"}
 # Numeric usage counts are not credentials.
 _TOKEN_COUNT_SUFFIX = "_tokens"
+_TOKEN_DETAILS_SUFFIX = "_tokens_details"
 _TOKEN_COUNT_KEYS = {"tokens", "token_count", "max_tokens"}
 
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
@@ -130,6 +134,10 @@ def _is_token_count_key(normalized: str, value: Any) -> bool:
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return False
     return _is_token_count_name(normalized)
+
+
+def _is_tokens_details_key(normalized: str) -> bool:
+    return normalized == "tokens_details" or normalized.endswith(_TOKEN_DETAILS_SUFFIX)
 
 
 def _is_credential_shaped(value: str) -> bool:
@@ -272,6 +280,39 @@ def redact_text(text: str) -> str:
     return _CREDENTIAL_PATH_RE.sub(_redact_credential_path, text)
 
 
+def _sanitize_usage_detail(value: Any) -> Any:
+    """Counts-only recursion below a usage-detail root (issue #33).
+
+    Stricter than ``sanitize``: below a root only non-bool numeric and
+    ``None`` leaves survive (plus key names that are not secret-shaped);
+    secret-shaped keys redact whole at any depth, and every other leaf
+    (string, bool, bytes, Path, object) redacts whole. Outputs are
+    fixed points, so double-sanitize writer paths stay idempotent.
+    """
+    if isinstance(value, Mapping):
+        cleaned = {}
+        for key, item in value.items():
+            key_text = redact_text(str(key))
+            normalized = _normalize_key(key)
+            if _key_is_secret(key) and not _is_token_count_name(normalized) \
+                    and not _is_tokens_details_key(normalized):
+                cleaned[key_text] = _REDACTED
+            else:
+                cleaned[key_text] = _sanitize_usage_detail(item)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_usage_detail(item) for item in value]
+    if isinstance(value, np.ndarray):
+        return _sanitize_usage_detail(value.tolist())
+    if isinstance(value, np.generic):
+        return _sanitize_usage_detail(value.item())
+    if value is None or (
+        isinstance(value, (int, float)) and not isinstance(value, bool)
+    ):
+        return value
+    return _REDACTED
+
+
 def sanitize(value: Any) -> Any:
     """Return a JSON-safe copy with credential material redacted."""
     if isinstance(value, Mapping):
@@ -281,9 +322,17 @@ def sanitize(value: Any) -> Any:
             normalized = _normalize_key(key)
             # Absence is not a secret: a None token-count field (never-seen
             # usage total) stays None instead of becoming "[REDACTED]".
+            # The same applies to None usage-detail fields (issue #33).
             is_token_count = _is_token_count_name(normalized)
-            if is_token_count and item is None:
+            is_detail_name = _is_tokens_details_key(normalized)
+            if item is None and (is_token_count or is_detail_name):
                 cleaned[key_text] = None
+            elif isinstance(item, Mapping) and (
+                is_detail_name or normalized == "tokens"
+            ):
+                # Known usage-detail root: recurse counts-only instead of
+                # wholesale-redacting the breakdown (issue #33).
+                cleaned[key_text] = _sanitize_usage_detail(item)
             elif _key_is_secret(key) and not _is_token_count_key(normalized, item):
                 cleaned[key_text] = _REDACTED
             else:
