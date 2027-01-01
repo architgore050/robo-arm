@@ -447,6 +447,141 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(sanitize("https://a.b/" * 2000), "https://a.b/" * 2000)
             self.assertEqual(sanitize("author=1" * 5000), "author=1" * 5000)
 
+    def test_sanitize_preserves_usage_detail_breakdowns(self):
+        # Issue #33 (T1): triage probe dict — breakdowns now preserved
+        # verbatim instead of wholesale "[REDACTED]".
+        usage_in = {
+            "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150,
+            "prompt_tokens_details": {"cached_tokens": 80, "audio_tokens": 0},
+            "completion_tokens_details": {
+                "reasoning_tokens": 20, "accepted_prediction_tokens": 5},
+            "opencode": {
+                "allowance": 0.25,
+                "tokens": {"input": 100, "output": 50, "reasoning": 20,
+                           "cache": {"read": 80}}},
+        }
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            self.assertEqual(sanitize({"usage": usage_in}), {"usage": usage_in})
+
+    def test_sanitize_usage_detail_leaf_rules(self):
+        # Issue #33 (T2): inside a detail subtree only numeric/None leaves
+        # survive; strings and bools redact whole (bool is an int subclass
+        # but never a count).
+        redacted = "[REDACTED]"
+        usage_in = {"opencode": {"tokens": {
+            "cache": {"read": 80, "write": 5},
+            "score": 80.5, "zero": 0, "missing": None,
+            "empty_dict": {}, "empty_list": [],
+            "audio_tokens": "80", "note": "hello", "flag": True,
+            "samples": [1, "x", None, True, 2.5],
+            "np_scalar": np.int64(7), "np_array": np.array([1, 2]),
+            "blob": b"bytes-secret", "obj": object()}}}
+        usage_out = {"opencode": {"tokens": {
+            "cache": {"read": 80, "write": 5},
+            "score": 80.5, "zero": 0, "missing": None,
+            "empty_dict": {}, "empty_list": [],
+            "audio_tokens": redacted, "note": redacted, "flag": redacted,
+            "samples": [1, redacted, None, redacted, 2.5],
+            "np_scalar": 7, "np_array": [1, 2],
+            "blob": redacted, "obj": redacted}}}
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            self.assertEqual(sanitize(usage_in), usage_out)
+
+    def test_sanitize_redacts_secret_keys_inside_usage_details(self):
+        # Issue #33 (T3): secret-shaped keys inside a detail dict redact
+        # whole (even numeric/dict values); siblings survive.
+        redacted = "[REDACTED]"
+        planted_values = [
+            "planted-api-key-value", "planted-x-api-value",
+            "planted-headers-session-value", "planted-key-value",
+            "planted-session-value", "planted-auth-token-value",
+        ]
+        details_in = {
+            "api_key": planted_values[0],
+            "x-api-key": planted_values[1],
+            "headers": {"x-opencode-session": planted_values[2]},
+            "key": planted_values[3],
+            "session_id": planted_values[4],
+            "auth_token": planted_values[5],
+            "cached_tokens": 80,
+        }
+        details_out = {
+            "api_key": redacted, "x-api-key": redacted, "headers": redacted,
+            "key": redacted, "session_id": redacted, "auth_token": redacted,
+            "cached_tokens": 80,
+        }
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            cleaned = sanitize({"prompt_tokens_details": details_in})
+            self.assertEqual(cleaned, {"prompt_tokens_details": details_out})
+            dumped = json.dumps(cleaned)
+            for planted in planted_values:
+                self.assertNotIn(planted, dumped)
+            self.assertEqual(
+                sanitize({"prompt_tokens_details": {"api_key": 999, "cached_tokens": 80}}),
+                {"prompt_tokens_details": {"api_key": redacted, "cached_tokens": 80}})
+
+    def test_sanitize_wholesale_redacts_unknown_token_dicts(self):
+        # Issue #33 (T4): unknown token-shaped dicts stay wholesale-
+        # redacted (fail-safe); only *_tokens_details/tokens mappings
+        # recurse counts-only.
+        redacted = "[REDACTED]"
+        cases = [
+            ({"auth_tokens": {"a": 1}}, {"auth_tokens": redacted}),
+            ({"session_tokens": {"a": 1}}, {"session_tokens": redacted}),
+            ({"access_token": {"a": 1}}, {"access_token": redacted}),
+            ({"reasoning_tokens": {"a": 1}}, {"reasoning_tokens": redacted}),
+            ({"token_count": {"a": 1}}, {"token_count": redacted}),
+            ({"max_tokens": {"a": 1}}, {"max_tokens": redacted}),
+            ({"tokens": [1, 2]}, {"tokens": redacted}),
+            ({"tokens": "42"}, {"tokens": redacted}),
+            ({"prompt_tokens": "42"}, {"prompt_tokens": redacted}),
+            ({"total_tokens": True}, {"total_tokens": redacted}),
+            ({"total_tokens": 42, "tokens": 123}, {"total_tokens": 42, "tokens": 123}),
+        ]
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for given, expected in cases:
+                with self.subTest(given=given):
+                    self.assertEqual(sanitize(given), expected)
+
+    def test_sanitize_usage_detail_root_edges(self):
+        # Issue #33 (T5): non-mapping detail values are not roots; None
+        # detail fields stay None (extends the #89 clause); bare and
+        # normalized detail names recurse; detail-in-detail recurses.
+        redacted = "[REDACTED]"
+        cases = [
+            ({"prompt_tokens_details": 5}, {"prompt_tokens_details": redacted}),
+            ({"prompt_tokens_details": "x"}, {"prompt_tokens_details": redacted}),
+            ({"prompt_tokens_details": [1]}, {"prompt_tokens_details": redacted}),
+            ({"prompt_tokens_details": None}, {"prompt_tokens_details": None}),
+            ({"prompt_tokens_details": {}, "tokens": {}},
+             {"prompt_tokens_details": {}, "tokens": {}}),
+            ({"tokens_details": {"cached_tokens": 1}},
+             {"tokens_details": {"cached_tokens": 1}}),
+            ({"Prompt-Tokens-Details": {"cached_tokens": 1}},
+             {"Prompt-Tokens-Details": {"cached_tokens": 1}}),
+            ({"prompt_tokens_details": {"completion_tokens_details": {"reasoning_tokens": 3}}},
+             {"prompt_tokens_details": {"completion_tokens_details": {"reasoning_tokens": 3}}}),
+        ]
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for given, expected in cases:
+                with self.subTest(given=given):
+                    cleaned = sanitize(given)
+                    self.assertEqual(cleaned, expected)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+
+    def test_sanitize_usage_details_are_idempotent(self):
+        # Issue #33 (T7): detail-mode outputs are fixed points under the
+        # double-sanitize writer paths.
+        usage_in = {
+            "prompt_tokens": 100,
+            "prompt_tokens_details": {"cached_tokens": 80, "note": "hello"},
+            "opencode": {"allowance": 0.25,
+                         "tokens": {"input": 100, "cache": {"read": "80"}}},
+        }
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            once = sanitize({"usage": usage_in})
+            self.assertEqual(sanitize(once), once)
+
     def test_sanitize_free_text_secrets_never_reach_any_artifact(self):
         # Issue #32 end-to-end sweep: secrets planted in free-text trace
         # fields (and the task prompt / finish error) must appear in no
@@ -1473,9 +1608,11 @@ class RunArtifactsTests(unittest.TestCase):
             {"attempts": 2, "retry_count": 1,
              "attempt_records": [record(1, "timeout"), record(2, "ok")],
              "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150,
-                       "prompt_tokens_details": "[REDACTED]",
-                       "completion_tokens_details": "[REDACTED]",
-                       "opencode": {"allowance": 0.25, "tokens": "[REDACTED]"}}},
+                       "prompt_tokens_details": {"cached_tokens": 80},
+                       "completion_tokens_details": {"reasoning_tokens": 20},
+                       "opencode": {"allowance": 0.25,
+                                     "tokens": {"input": 100, "output": 50, "reasoning": 20,
+                                                "cache": {"read": 80}}}}},
             {"attempts": 3, "retry_count": 2,
              "attempt_records": [record(1, "timeout"), record(2, "transport_error"),
                                  record(3, "http_error")],
@@ -1522,6 +1659,22 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertIn("Allowance", markdown)
             self.assertIn("[REDACTED] = logger-redacted, not provider-redacted", markdown)
             self.assertIn("Backoff total s (from attempt_records): 1.5", markdown)
+
+            # Issue #33 (T6): cost totals above are unchanged (they roll up
+            # from the raw trace), while the preserved breakdowns now read
+            # back verbatim from both the event line and the chat artifact.
+            expected_usage = {
+                "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150,
+                "prompt_tokens_details": {"cached_tokens": 80},
+                "completion_tokens_details": {"reasoning_tokens": 20},
+                "opencode": {"allowance": 0.25,
+                             "tokens": {"input": 100, "output": 50, "reasoning": 20,
+                                        "cache": {"read": 80}}}}
+            events = load_events(directory)
+            model_event = next(e for e in events if e["kind"] == "model_request")
+            self.assertEqual(model_event["usage"], expected_usage)
+            chat = json.loads((directory / model_event["chat_file"]).read_text())
+            self.assertEqual(chat["usage"], expected_usage)
 
     def test_manifest_records_python_pybullet_versions_and_timeout_source(self):
         with tempfile.TemporaryDirectory() as tempdir:
