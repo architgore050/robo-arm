@@ -66,6 +66,10 @@ intent per-attempt outcomes. Add regression tests using the exact intent error s
 timeout, DNS, HTTP 503, HTTP 400, and budget-exhausted-with-feedback (none exist today:
 `tests/test_live_evaluation.py` asserts only the generic `"bad model response"` path).
 
+#### Solution (architect, 2027-01-01) — group G7
+
+Propagate a structured `outcome_kind` from intent through harness to the live runner so `_termination_category` classifies by recorded outcome (budget prefix first, transport tokens only as fallback with the budget parenthetical stripped), instead of substring-matching three producers’ free text. Category vocabulary and artifact schema are unchanged. [full solution](solutions/49.md). Critical, first PR of G7; must read solutions/51.md, 52.md, 50.md, 55.md, 57.md and 42.md (trace-shape interplay).
+
 ### MINOR
 
 #### M1 [production-readiness/modality][confirmed] `benchmarks/live_evaluation.py:319-323,387` + converted CLIs — RGB gate trusts a caller-asserted label; converted runners accept arbitrary `--model`
@@ -93,6 +97,10 @@ validated-against-catalog/settings at the CLI layer) and validate `--model` in t
 CLIs the same way `live_evaluation.main` does (`MODEL` via `settings`, others via catalog
 `supports_image`).
 
+#### Solution (architect, 2027-01-01) — group G7
+
+Replace substring modality trust with an exact label whitelist in `run_live_matrix` and validate `--model` (default-model shortcut, else catalog `supports_image`) at every converted CLI via one shared helper, exiting 2 before any artifacts on text-only/unknown models. The matrix whitelist is defense-in-depth behind the CLI boundary. [full solution](solutions/50.md). Same G7b PR as #51+#52 under the combined main() sequence (ORCHESTRATION.md §6); must read solutions/51.md and 52.md.
+
 #### M2 [production-readiness][confirmed] `benchmarks/live_evaluation.py:460`, `benchmarks/model_catalog.py:30-57` — catalog discovery failure aborts even `--include-muse` runs; no preflight (failure-analysis recommendation 3 unimplemented); fragile catalog parsing
 
 `main()` calls `discover_free_models()` unconditionally with no exception handling. Probe
@@ -109,6 +117,10 @@ Consequence: a DNS/catalog outage — the exact failure that censored 2/21 episo
 Fix direction: catch discovery/`URLError` failures, degrade the free-model list to empty with a
 clear warning when an explicit/`--include-muse` model was requested, `parser.error` otherwise;
 validate catalog entries defensively (skip entries without `id`/prices instead of `KeyError`).
+
+#### Solution (architect, 2027-01-01) — group G7
+
+Make catalog parsing skip malformed entries defensively, catch discovery failure in `main()` (degrade to empty free list with a warning only when an explicit/Muse model was requested, otherwise infrastructure-unavailable `parser.error` before any estimate), and reuse the catalog fetch as the honestly-labelled preflight. The library stays honest; the CLI degrades. [full solution](solutions/51.md). Same G7b PR as #52+#50 (§6 sequence); must read solutions/52.md and 50.md. CATALOG_URL relocation belongs to #53 later.
 
 #### M3 [production-readiness/cost][confirmed by trace] `benchmarks/live_evaluation.py:460,478-485,510-515` — default matrix size is whatever the live catalog returns; no cap, confirmation, or price estimate
 
@@ -128,6 +140,10 @@ model is the existing, good guard).
 Fix direction: cap enrolled models by default (e.g. require explicit `--model`/`--include-muse`
 selection, or a `--max-models` with a printed estimate and confirmation when the count grows).
 
+#### Solution (architect, 2027-01-01) — group G7
+
+Add `--max-models` (default 3, default-discovered enrollment only) and `--yes`, print an always-on pre-run estimate (episodes/calls/attempts/worst-case time plus verbatim candidate prices), and gate over-cap default enrollment with a deterministic `parser.error` — never silent truncation or an interactive prompt. [full solution](solutions/52.md). Same G7b PR as #51+#50 (§6 sequence); must read solutions/51.md and 50.md.
+
 #### M4 [architecture/docs-sync drift][confirmed] duplicated constants that must be kept in sync by hand
 
 - `benchmarks/live_evaluation.py:440-441,505-508` hardcodes the seven scenario names twice
@@ -146,6 +162,10 @@ selection, or a `--max-models` with a printed estimate and confirmation when the
 Fix direction: import the single sources (`scenario_names()`, `PROMPT_VERSION`, a settings
 catalog-URL constant, verifier tolerance) so drift is impossible rather than tested-for.
 
+#### Solution (architect, 2027-01-01) — group G17
+
+De-duplicate benchmark-side constants by importing the RoboArm-owned sources: `scenario_names()`, `PROMPT_VERSION` (function-local import), `CATALOG_URL` moved beside `BASE_URL` in `settings.py`, and the strict tolerance from `verification.py` in all three converted adapters. All values byte-identical; literal-pinning tests are deleted rather than made tautological. [full solution](solutions/53.md). Last benchmarks PR (G17), after G2/G3/G7/G25; the constant name is STRICT_PLACEMENT_TOLERANCE_CM (adopted from G3 — read solutions/70.md, 23.md, 51.md, 56.md).
+
 #### M5 [docs-sync][confirmed] `docs/MODEL_EVALUATION.md:91-93` — artifact spec says PNG frames; the live runner writes `.npz`
 
 The saved-artifacts spec requires "each RGB frame as PNG … (the PNG is stored separately)", but
@@ -157,6 +177,10 @@ write PNGs, but the live-matrix default runner at lines 329-341 passes no `artif
 Fix direction: update the doc to say `.npz` (or make the writer emit PNGs); one canonical
 description of live artifacts in `MODEL_EVALUATION.md` and `benchmarks/README.md`.
 
+#### Solution (architect, 2027-01-01) — group G13
+
+Rewrite the MODEL_EVALUATION artifact spec to describe the benchmark writer’s actual `.npz`+JSON layout (metric depth/segmentation, both views), distinguishing the CLI run logger’s PNG behaviour in one sentence. No writer change and no duplication of PNGs that would double image storage for zero new information. [full solution](solutions/54.md). Same G13 PR as #63 (two commits, per-file order preserved); after #23’s migration note lands in the same file.
+
 #### M6 [implementation][confirmed by trace] `benchmarks/live_evaluation.py:366` — paired-task guarantee is recomputed per model, not enforced
 
 The docstring promises "The same scenario, seed, variation, and task are passed to every model"
@@ -166,6 +190,10 @@ nondeterministic factory would silently break pairing with no error.
 
 Fix direction: memoise tasks per `(scenario, seed)` before the model loop so the guarantee holds
 by construction.
+
+#### Solution (architect, 2027-01-01) — group G7
+
+Memoise `task_factory` per `(scenario, seed)` in a local dict built once before the model loop, so the same-task-to-every-model pairing holds by construction for any factory, not just today’s deterministic ones. Manifests read the cached string; loop shape otherwise unchanged in this issue. [full solution](solutions/55.md). Same G7c PR as #57 (one loop rewrite) — must read solutions/57.md and 49.md.
 
 #### M7 [tests/architecture][confirmed] `benchmarks/converted/simpler_agentic.py:113-122` — `run_case` has no injectable `episode_runner` (unlike LIBERO/CALVIN); its test asserts a mock seam
 
@@ -177,6 +205,10 @@ that cannot exercise the real matrix→golden-sidecar path end to end.
 
 Fix direction: add `episode_runner=None` passthrough to SIMPLER `run_case` (mirroring the other
 two) and rewrite the test against a fake runner like `test_converted_libero.py:38-64`.
+
+#### Solution (architect, 2027-01-01) — group G25
+
+Add the missing keyword-only `episode_runner` passthrough to SIMPLER’s `run_case` (mirroring LIBERO/CALVIN) and rewrite its test from mock-kwargs assertions to a fake-runner end-to-end run through the real matrix and golden writing. `main()` is unchanged. [full solution](solutions/56.md). Individual PR; read solutions/57.md (disjoint LIBERO work, same G7c train) and 53.md (later tolerance import in this file).
 
 ### RESIDUAL (grouped)
 
@@ -197,6 +229,10 @@ two) and rewrite the test against a fake runner like `test_converted_libero.py:3
   `benchmarks/README.md` has two consecutive "## Adapter smoke check" headings (lines 41, 54),
   the first actually describing native evaluation; README line 67 says upstream checkouts "are
   present locally" — false on a fresh clone/worktree (absent here), though no code depends on them.
+
+#### Solution (architect, 2027-01-01) — group G7
+
+Three residuals in one design: fail-fast finiteness validation in the adapters transform/action helpers, periodic plus finally-written partial `summary.json` with the in-flight episode finished as aborted on BaseException/KeyboardInterrupt, and LIBERO dead-branch/helper/README-heading cleanup. Interruption propagates; it is never swallowed or converted. [full solution](solutions/57.md). Same G7c PR as #55 (combined loop contract in ORCHESTRATION.md §6); must read solutions/55.md and 49.md.
 
 ## Verified sound
 

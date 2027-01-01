@@ -59,6 +59,10 @@ Interpreter: `/home/archit-gore/projects/robo-arm/.venv/bin/python`, cwd `/tmp/o
   double-close → open → object must not follow EE and verifier must agree.
 - **Issue:** #16 https://github.com/architgore050/robo-arm/issues/16
 
+#### Solution (architect, 2027-01-01) — group G1
+
+Reject a gripper-close while already holding (before any contact query or mutation), track the single grasp constraint through an explicit release helper, and only then create a new constraint — so `open` always clears the lease the verifier reads. The double-close regression sequence (grasp, lift, close again, open, move away) is pinned end-to-end. [full solution](solutions/16.md). Lands first in two-PR group G1; read solutions/17.md (same grasp block) before implementing.
+
 ### B2. Grasp acceptance accepts contact from any robot link and picks the first touching object
 - **Severity/confidence:** BLOCKING · confirmed by trace (normal finger-path contacts verified by
   execution; a synthetic non-finger contact could not be constructed — see below).
@@ -82,6 +86,10 @@ Interpreter: `/home/archit-gore/projects/robo-arm/.venv/bin/python`, cwd `/tmp/o
 - **Fix direction:** require contact on finger links 9/10 (ideally both fingers, with contact points
   between the jaws), select the held object from those contacts deterministically, reject otherwise.
 - **Issue:** #17 https://github.com/architgore050/robo-arm/issues/17
+
+#### Solution (architect, 2027-01-01) — group G1
+
+Require both finger links (9 and 10) to contact one single object, selected deterministically, and reject link-8-only or multi-object-ambiguous closes with `held` left untouched. A rejected close creates no constraint and clears nothing, which also removes the latent held-clearing lie in the old failure path. [full solution](solutions/17.md). Same PR as #16; the combined grasp ordering is specified in ORCHESTRATION.md §2.
 
 ## MINOR
 
@@ -113,6 +121,10 @@ Interpreter: `/home/archit-gore/projects/robo-arm/.venv/bin/python`, cwd `/tmp/o
   sketched in `docs/VISION_OCCLUSION_ARCHITECTURE.md:32-36`).
 - **Issue:** #18 https://github.com/architgore050/robo-arm/issues/18
 
+#### Solution (architect, 2027-01-01) — group G23
+
+Add nine synthetic tests pinning each healthy-primary fusion term independently (≥100px sliver vs larger/smaller wrist, `depth_valid=False` primary vs larger wrist, exactly-100px win, two-aux tie), each constructed to fail the branch if its term is dropped. Tests-only; assertions use only fields #19 freezes. [full solution](solutions/87.md). Individual PR before G2 — must read solutions/19.md §7 (contract: G2 keeps these pins green unmodified).
+
 ### M2. Estimate semantics are misleading: height = median surface z, width = visible bbox, confidence saturates at 30 px, `depth_valid` hardcoded, dead `<0` guard
 - **Severity/confidence:** MINOR · confirmed (probe + trace).
 - **Location:** `roboarm/perception.py:23-51`.
@@ -137,6 +149,10 @@ Interpreter: `/home/archit-gore/projects/robo-arm/.venv/bin/python`, cwd `/tmp/o
   as visible-extent; base confidence on visible fraction; emit invalid-depth objects with
   `depth_valid=False`; delete the dead guard.
 - **Issue:** #19 https://github.com/architgore050/robo-arm/issues/19
+
+#### Solution (architect, 2027-01-01) — group G2
+
+Redefine `height_cm` as the visible top (max-z) and `width_cm` as the world-span horizontal extent, emit flagged sub-5px estimates instead of dropping them, and centralise `grasp_z_cm = max(height, height/2+3.1)` in one shared helper used by intent and the scripted baseline. The model summary gains `source_frame`/`visible_px`/`depth_valid_fraction`/`median_surface_cm` so sliver estimates are recognisable as unreliable. [full solution](solutions/19.md). Combined PR with #78 (G2) after G1b; must read solutions/78.md and solutions/24.md (prompt version chain in ORCHESTRATION.md §3).
 
 ### M3. `z_cm` contract: EE sits at z−2, true fingertips at z−3.1; README calls z "above the table"; no fingertip/table guard
 - **Severity/confidence:** MINOR · confirmed (executed probe; reproduces diagnosis fingertip numbers
@@ -166,6 +182,10 @@ Interpreter: `/home/archit-gore/projects/robo-arm/.venv/bin/python`, cwd `/tmp/o
   `docs/APPROACH_AND_WRIST_ANGLE_CONTROL.md:177`.
 - **Issue:** #20 https://github.com/architgore050/robo-arm/issues/20
 
+#### Solution (architect, 2027-01-01) — group G1
+
+Add a destination-pose fingertip-AABB/table guard evaluated on the IK candidate before any motor command or physics step, rejecting moves whose predicted tips would go below the table top (0.2 cm threshold, joint state restored bit-identical on rejection). README is corrected to state EE at z−2 and tips at ~z−3.1. [full solution](solutions/20.md). Implemented inside #24’s rounds loop in the same G1b PR — must read solutions/24.md and solutions/28.md; standalone-guard framing is superseded (ORCHESTRATION.md §2).
+
 ### M4. Scenario jitter: "7 cm edge margin" docstring claim is false; variation ≤6 cm spawns interpenetrating cubes and can place an object on the goal
 - **Severity/confidence:** MINOR · confirmed (executed search + physics probe).
 - **Location:** `roboarm/scenarios.py:56-76` (esp. :59-72, goal comment :74).
@@ -184,6 +204,10 @@ Interpreter: `/home/archit-gore/projects/robo-arm/.venv/bin/python`, cwd `/tmp/o
 - **Fix direction:** clamp jitter to the stated margin, resample/reject overlapping or
   goal-adjacent placements (or per-scenario variation bounds), or correct the docstring/comment.
 - **Issue:** #21 https://github.com/architgore050/robo-arm/issues/21
+
+#### Solution (architect, 2027-01-01) — group G10
+
+Keep the existing RNG stream, clamp jittered centres to the stated 7 cm edge margin, and deterministically resample/shrink whole scenes that would interpenetrate or occupy the fixed goal footprint. Variation 0 stays byte-identical to the authored layouts, so seeded baselines do not churn. [full solution](solutions/21.md). Lands after #22 (derive bounds from constants.py — read solutions/22.md); same writer as #23 next.
 
 ### M5. Table/workspace constants duplicated across camera/sim/scenarios/verification; render-colour calibration hand-synced
 - **Severity/confidence:** MINOR · traced (+ margins measured).
@@ -205,6 +229,10 @@ Interpreter: `/home/archit-gore/projects/robo-arm/.venv/bin/python`, cwd `/tmp/o
   add a calibration assertion/test for rendered colour distances.
 - **Issue:** #22 https://github.com/architgore050/robo-arm/issues/22
 
+#### Solution (architect, 2027-01-01) — group G9
+
+Create stdlib-only `roboarm/constants.py` as the single source for table/workspace geometry and the render palette, delete the duplicated definitions across sim/camera/scenarios/verification/harness/smoke, and pin the palette against the perception 12000 gate with a synthetic test. All values and prompt/message bytes are unchanged. [full solution](solutions/22.md). Wave-A foundation PR, lands first; must read solutions/19.md, 21.md, 23.md, 53.md, 70.md — the tolerance constant deliberately stays in verification.py (ORCHESTRATION.md §4).
+
 ### M6. Placement oracles disagree: scripted evaluation is xy-only at 5 cm; harness verification is 3 cm with instant-velocity and upright-centre assumptions
 - **Severity/confidence:** MINOR · traced.
 - **Location:** `roboarm/evaluation.py:98-100`, `roboarm/scenarios.py:88-98`,
@@ -221,6 +249,10 @@ Interpreter: `/home/archit-gore/projects/robo-arm/.venv/bin/python`, cwd `/tmp/o
   settle steps before velocity measurement; derive expected centre-z from the body's actual
   AABB/orientation rather than spawn height.
 - **Issue:** #23 https://github.com/architgore050/robo-arm/issues/23
+
+#### Solution (architect, 2027-01-01) — group G10
+
+Replace the two divergent checks with one shared oracle in `verification.py` exposing strict (3 cm) and catalog (5 cm) levels over identical settled/AABB/released/stationary semantics, with the catalog delegating to it from `scenarios.evaluate_placement`. Strict success then implies catalog placement by construction, while episode-level rates remain explicitly non-comparable (migration note required). [full solution](solutions/23.md). After G1a (#16 invariant), G3 (STRICT constant — adopt, do not create; read solutions/70.md), and #45 pins; must read solutions/16.md and 70.md.
 
 ### M7. Move acceptance is a single current-seeded IK jump with a 2 cm tolerance — acceptance is path-dependent and some catalog poses are unreachable single-shot
 - **Severity/confidence:** MINOR · confirmed (executed probes in three protocols). Known-diagnostic
@@ -245,6 +277,10 @@ Interpreter: `/home/archit-gore/projects/robo-arm/.venv/bin/python`, cwd `/tmp/o
   staged approaches for near-corner targets.
 - **Issue:** #24 https://github.com/architgore050/robo-arm/issues/24
 
+#### Solution (architect, 2027-01-01) — group G1
+
+Restructure move acceptance into bounded settle-blocks × re-IK rounds (max 4 rounds, same 2 cm threshold and detail strings), so single-shot IK path-dependence no longer masquerades as task failure; the scripted place-descent uses `max(5.0, height_cm)` for tall held cubes. Genuinely unreachable poses still reject loudly at their plateau error, and the prompt/README gain the internal-retry contract sentence. [full solution](solutions/24.md). Same G1b PR as #20+#28 under the combined contract in ORCHESTRATION.md §2; this PR makes the prompt bump v3→v4.
+
 ### M8. Diagnostic `fingertips` in run logs are finger joint origins, ~5.8 cm above the true tips (sim-side evidence for harness logging)
 - **Severity/confidence:** MINOR · confirmed (executed probe; independently verifies diagnosis L1).
 - **Location:** `roboarm/harness.py:138-145` (outside assigned files; explicitly tasked). Sim-side
@@ -260,6 +296,18 @@ Interpreter: `/home/archit-gore/projects/robo-arm/.venv/bin/python`, cwd `/tmp/o
   point and tip-to-nearest-object-top clearance.
 - **Issue:** #25 https://github.com/architgore050/robo-arm/issues/25
 
+#### Solution (architect, 2027-01-01) — group G6
+
+Gate the diagnostic `tip_clearance_cm` headline (and nearest fields) on each fingertip corner lying within/near the candidate object’s AABB footprint expanded by one finger width, else `null` with an explanatory note; the per-object arithmetic dict stays complete and ungated. Selection is footprint-first with centre distance only as tie-break. [full solution](solutions/80.md). First sequential PR in G6; must read solutions/82.md and 83.md (schema-finality order). GT stays not-model-visible.
+
+#### Solution (architect, 2027-01-01) — group G6
+
+Emit symmetric contacts defaults (`contact_points=[]` plus `contacts_error`) when `getContactPoints` is missing instead of dropping the whole section, and add the seven degradation/cap/raising-logger tests (missing APIs, 32-contact truncation both ways, raising post-action image/capture inside `run_episode`). Success-path payloads stay byte-identical. [full solution](solutions/82.md). Second sequential PR in G6 after #80; must read solutions/80.md and 83.md (merge both contacts-bullet sentences, never duplicate).
+
+#### Solution (architect, 2027-01-01) — group G6
+
+Stamp `diagnostics_schema_version` into the manifest (single per-run stamp beside the existing version fields), document the canonical GT schema including finger_joint_origins-vs-fingertips semantics and 2-vs-3-element AABB vectors in `diagnostics.py`, and carry the rename/cost/length notes downstream into the README run-logs section. [full solution](solutions/83.md). Last PR in G6, after #80/#82 finalise the schema it describes as v1; must read solutions/80.md, 82.md, and 40.md (G5 manifest block).
+
 ### M9. Docs-sync: VISION_OCCLUSION_ARCHITECTURE.md (and BENCHMARK_FAILURE_ANALYSIS.md) describe a one-camera, terminal-rejection harness that no longer exists
 - **Severity/confidence:** MINOR · traced.
 - **Location:** `docs/VISION_OCCLUSION_ARCHITECTURE.md:5,7`; `docs/BENCHMARK_FAILURE_ANALYSIS.md:25`.
@@ -272,6 +320,10 @@ Interpreter: `/home/archit-gore/projects/robo-arm/.venv/bin/python`, cwd `/tmp/o
 - **Fix direction:** update both docs; keep the option analysis, mark implemented items.
 - **Issue:** #26 https://github.com/architgore050/robo-arm/issues/26
 
+#### Solution (architect, 2027-01-01) — group G14
+
+Banner the vision-occlusion doc as superseded-in-part and surgically rewrite only the stale present-tense claims (two views, wrist implemented, rejection feeding replan within the turn budget) with Implemented/Partial/Open status, keeping the supplied-run history and literature analysis; one line in BENCHMARK_FAILURE_ANALYSIS gets the same treatment. [full solution](solutions/26.md). Docs PR G14 (with #59/#60, shared banner convention); disjoint from #64’s APPROACH-doc line.
+
 ### M10. `TableSim(objects=[])` silently substitutes the default scene; `SimObject.x_cm/y_cm` are stale spawn snapshots
 - **Severity/confidence:** MINOR · traced.
 - **Location:** `roboarm/sim.py:61` (`defaults = objects or [...]`), `roboarm/sim.py:20-26,65`.
@@ -283,6 +335,10 @@ Interpreter: `/home/archit-gore/projects/robo-arm/.venv/bin/python`, cwd `/tmp/o
 - **Fix direction:** `objects if objects is not None else defaults`; rename to
   `spawn_x_cm/spawn_y_cm` or update per step.
 - **Issue:** #27 https://github.com/architgore050/robo-arm/issues/27
+
+#### Solution (architect, 2027-01-01) — group G19
+
+Make `TableSim(objects=[])` construct an empty scene via an `is not None` check (only None/no-arg gets defaults) and rename the stale spawn snapshots to `spawn_x_cm`/`spawn_y_cm` with no live sync or alias. `height_cm` stays as the static body height. [full solution](solutions/27.md). After #22 (read solutions/22.md for the new sim layout); hunks are disjoint from the G1 grasp/move blocks.
 
 ## RESIDUAL
 
@@ -300,6 +356,10 @@ Interpreter: `/home/archit-gore/projects/robo-arm/.venv/bin/python`, cwd `/tmp/o
   unimplemented and becomes load-bearing the moment tilt/roll fields ship (its probes measured
   20–97° silent orientation errors under position-only acceptance for angled requests).
 - **Issue:** #28 https://github.com/architgore050/robo-arm/issues/28
+
+#### Solution (architect, 2027-01-01) — group G1
+
+Gate every accepted move on both position (≤2 cm) and orientation (≤10°) measured on the settled pose, with position-first detail precedence so today’s position-failure string is byte-identical and the new orientation detail fires only for the position-passes/orientation-fails class. Accepted-move details gain the measured orientation error for future angle work. [full solution](solutions/28.md). Same G1b PR as #24+#20 — must read solutions/24.md; judged inside the rounds loop per ORCHESTRATION.md §2, not as a standalone post-step check.
 
 ### R2. Oracle-grade sensing (perfect segmentation + exact depth) and GT body-id matching in the scripted baseline — disclosed, accepted limitations
 - **Severity/confidence:** RESIDUAL · traced.

@@ -83,6 +83,10 @@ cold headroom.
   `RunArtifactsTests` (or `patch.dict` the complete policy env in both tests,
   as `test_manifest_policy_reflects_env_override` already does for one var).
 
+#### Solution (architect, 2027-01-01) — group G20
+
+Mirror the PR #8 env shield verbatim in `RunArtifactsTests.setUp` (empty-string `patch.dict` over the four `ROBOARM_MODEL_*` policy vars), protecting every manifest-policy assertion from shell env or a CWD `.env`. One file, ~15 lines, tests-only. [full solution](solutions/37.md). Wave-A individual PR; later G5/G6 writers editing this class must preserve the shield.
+
 ### M2 [minor][ci][confirmed] Coverage artifacts are generated only on the success path; `if: always()` on upload publishes nothing after a test failure
 
 - `.github/workflows/ci.yml:79-84` (report + XML generation) has no `if:`,
@@ -96,6 +100,10 @@ cold headroom.
   exists after a failed test run), keeping the `--fail-under=80` assertion
   after XML generation so a threshold failure still uploads.
 
+#### Solution (architect, 2027-01-01) — group G11
+
+Split coverage generation from the threshold: generate artifacts under `if: always()` with no-data tolerance, keep the existing always() upload, and run `--fail-under` only in a separate success-only step — so a test failure publishes partial artifacts instead of nothing. Floor value and denominator untouched in this PR. [full solution](solutions/39.md). G11 first PR (structure), before #44 — must read solutions/44.md and 64.md (SHA pins land before both).
+
 ### M3 [minor][hygiene][confirmed] `build/` and `dist/` in `.gitignore` are unanchored (PR #9 review minor still open)
 
 - `.gitignore:11-12`. Proven by probe: `src/build/x`, `src/dist/x`,
@@ -106,6 +114,10 @@ cold headroom.
   not duplicate, the PR #9 review minor.
 - **Fix:** anchor to `/build/` and `/dist/` (repo root has no packaging
   config, so anchoring is safe), or drop both lines.
+
+#### Solution (architect, 2027-01-01) — group G16
+
+Anchor the packaging ignores to `/build/` and `/dist/` so nested directories named build/dist (e.g. under docs/ or benchmarks/upstream/) are trackable again, while future root packaging outputs stay ignored. Two characters, lines stay in place. [full solution](solutions/41.md). Same G16 config PR as #102+#99; must read solutions/102.md and 99.md.
 
 ### M4 [minor][production-readiness][confirmed] Coverage floor headroom is thin and the denominator counts a 0% script CI runs outside coverage
 
@@ -123,6 +135,10 @@ cold headroom.
   add arg-validation tests for the `main()` entry points if the ratchet
   needs the statements.
 
+#### Solution (architect, 2027-01-01) — group G11
+
+Run `benchmarks.smoke` under coverage (`--append`) so its 41 statements enter the measured denominator instead of scoring 0%, update the baseline/policy comment, and ratchet the floor 80→85 inside #39’s threshold step. Headroom is ~55 statements post-fix; `harness.main()` argv tests are explicitly deferred with a recorded follow-up. [full solution](solutions/44.md). G11 second PR after #39; combined ci.yml shape is in ORCHESTRATION.md §7 (the §3 single-step draft is overridden — timeout stays out of the always() step).
+
 ### M5 [minor][tests][confirmed] A few assertions are tautological or disjunctive (would pass under consistently-wrong behaviour)
 
 - `tests/test_evaluation_suite.py:30-33`: `assertIsInstance(outcome.grasped, bool)`
@@ -137,6 +153,10 @@ cold headroom.
 - **Fix:** pin concrete outcomes (`assertTrue(outcome.success)`,
   exact detail string) — the scripted policy is deterministic and both
   assertions can be made exact.
+
+#### Solution (architect, 2027-01-01) — group G21
+
+Replace the isinstance-bool/recomputed-success and disjunctive-detail assertions with concrete pins on the deterministic `two_object_sort` episode (all stage flags, exact detail string, exact counts) in both evaluation test files, keeping genuinely invariant checks separately. Tests-only. [full solution](solutions/45.md). Individual PR before #23 (G10b re-probes; never relax back to a disjunction) — must read solutions/23.md.
 
 ### M6 [minor][tests][confirmed] Mock fidelity gaps: intent `urlopen` mocks and the harness FakeSim diverge from real paths
 
@@ -175,6 +195,10 @@ cold headroom.
 - **Fix:** pass temp `artifact_dir` (or `disable_run_artifacts=True` where
   logging is not under test) in the affected tests.
 
+#### Solution (architect, 2027-01-01) — group G22
+
+Pass `disable_run_artifacts=True` at the two `cli.run(model=True)` test call sites so the suite stops writing real `artifacts/runs/*` directories into the working tree. Neither test asserts anything about logging; no production change and no cwd-clean assertion added. [full solution](solutions/47.md). Individual tests-only PR after G3; must read solutions/38.md (same test file, disjoint methods).
+
 ### M8 [minor][docs-sync][confirmed] `AGENTS.md` test instructions omit the CI-enforced gates
 
 - `AGENTS.md:17` documents only `unittest discover` and
@@ -186,6 +210,10 @@ cold headroom.
   pass every documented command and still fail CI by adding untested code.
 - **Fix:** add the compileall/help/smoke commands and the 80% coverage
   floor (with the isolated-install note) to the Testing Guidelines.
+
+#### Solution (architect, 2027-01-01) — group G15
+
+Add one canonical gate block to AGENTS.md Testing Guidelines (ci.yml-canonical sentence plus the enumerated local commands in CI order, with the coverage-install/floor and smoke notes), shrinking the Build section line to a pointer so the commands exist exactly once. Docs-only; ci.yml wins on any disagreement. [full solution](solutions/48.md). Individual PR after G11 — must read solutions/44.md and 39.md: the drafted `--fail-under=80`/smoke-outside-coverage text is overridden to mirror final ci.yml (floor 85, smoke under coverage).
 
 ## RESIDUAL (documented, no separate issues per deliverable scope)
 
@@ -203,6 +231,10 @@ cold headroom.
 - `.editorconfig:21` sets `trim_trailing_whitespace = false` for `*.md`
   while CI's `git diff --check` (`ci.yml:58`) flags trailing whitespace in
   any changed file, including Markdown — editor/CI disagreement nit.
+#### Solution (architect, 2027-01-01) — group G16
+
+Set `trim_trailing_whitespace = true` for `[*.md]` in `.editorconfig` (aligning editor with CI’s unconditional `git diff --check`) and delete the single stray trailing space in the APPROACH doc; `ci.yml` unchanged. No tracked Markdown relies on trailing-space hard breaks. [full solution](solutions/99.md). Same G16 config PR as #41+#102; must read solutions/41.md and 102.md. G15 (#48) documents the gate afterwards.
+
 - `roboarm/intent.py:31` captures `OPENCODE_SESSION_ID` at import time;
   env changes after import are ignored (tests patch `_SESSION_ID` directly,
   `tests/test_simulation.py:167`). By design for process-lifetime sessions.
@@ -212,6 +244,10 @@ cold headroom.
   A neighbouring test (`:186`) does dump the whole event with an injected
   sleep, so the gap is narrow.
 - `x.swp.backup` is not ignored (`*.swp` only) — trivial.
+
+#### Solution (architect, 2027-01-01) — group G16
+
+Add `*.swp.backup` and the symmetric `*.swo.backup` to `.gitignore`, each adjacent to its base pattern, so backup-suffixed swap files are ignored at root, nested, and hidden paths. Two lines, probed against a scratch copy. [full solution](solutions/102.md). Same G16 config PR as #41+#99; must read solutions/41.md and 99.md.
 
 ## Verified sound
 
