@@ -838,6 +838,42 @@ class LiveMainDiscoveryTests(unittest.TestCase):
         self.assertEqual(result.matrix.call_args.kwargs["modality_by_model"],
                          {"free-image": "rgb+sensor_summary"})
 
+    def test_duplicate_explicit_models_are_parser_error_before_matrix(self):
+        # #147: repeated --model values exit 2 listing the duplicate,
+        # with no estimate output, traceback, or matrix call.
+        discovered = (_candidate("free-image"),)
+        for argv, duplicate in (
+            (["prog", "--model", "free-image", "--model", "free-image"], "free-image"),
+            (["prog", "--model", MODEL, "--model", MODEL], MODEL),
+        ):
+            with self.subTest(argv=argv):
+                result = self._run_main(argv, discovered=discovered)
+                self.assertEqual(result.code, 2)
+                self.assertEqual(result.matrix.call_count, 0)
+                self.assertIn("duplicate", result.stderr)
+                self.assertIn(duplicate, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn("worst_case_time_h", result.stdout)
+
+    def test_duplicate_catalog_ids_are_parser_error_before_matrix(self):
+        # #147: duplicate ids in catalog discovery likewise fail cleanly
+        # via default enrollment, before estimate/matrix/artifacts.
+        discovered = (_candidate("free-a"), _candidate("free-a"), _candidate("free-b"))
+        result = self._run_main(["prog"], discovered=discovered)
+        self.assertEqual(result.code, 2)
+        self.assertEqual(result.matrix.call_count, 0)
+        self.assertIn("duplicate", result.stderr)
+        self.assertIn("free-a", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("worst_case_time_h", result.stdout)
+
+    def test_model_plus_include_muse_is_not_a_duplicate(self):
+        result = self._run_main(["prog", "--model", MODEL, "--include-muse"],
+                                discovered=())
+        self.assertIsNone(result.code)
+        self.assertEqual(result.matrix.call_args.kwargs["models"],
+                         ["muse-ember-1.1:rgb"])
+
     def test_discovery_success_filters_text_only_from_default_enrollment(self):
         discovered = (_candidate("free-image"), _candidate("free-text", image=False))
         result = self._run_main(["prog", "--include-muse"], discovered=discovered)

@@ -675,6 +675,22 @@ def main() -> None:
     if args.max_models < 1:
         parser.error("--max-models must be positive")
 
+    def _duplicate_values(values: Iterable[str]) -> list[str]:
+        seen: set[str] = set()
+        duplicates: list[str] = []
+        for value in values:
+            if value in seen and value not in duplicates:
+                duplicates.append(value)
+            seen.add(value)
+        return duplicates
+
+    # #147: repeated --model values are a parser error, not a matrix
+    # ValueError traceback after the estimate has printed.
+    if args.model:
+        duplicate_models = _duplicate_values(args.model)
+        if duplicate_models:
+            parser.error(f"duplicate --model values: {', '.join(duplicate_models)}")
+
     # Preflight: the catalog fetch doubles as the endpoint reachability probe
     # (DNS/TCP/TLS/HTTP + parseable JSON on the provider host, no extra call).
     # It does not prove the authenticated inference path accepts calls.
@@ -731,6 +747,12 @@ def main() -> None:
     if not candidates:
         parser.error(f"the live Go catalog returned no active free image-capable chat models; use --include-muse to run {MODEL}")
 
+    # #147: duplicate catalog ids flow into default enrollment the same way
+    # repeated --model values do; reject both before estimate/matrix.
+    duplicate_candidate_ids = _duplicate_values(item.model_id for item in candidates)
+    if duplicate_candidate_ids:
+        parser.error(f"duplicate model ids in enrollment: {', '.join(duplicate_candidate_ids)}")
+
     labels: list[str] = []
     model_ids: dict[str, str] = {}
     modalities: dict[str, str] = {}
@@ -751,6 +773,10 @@ def main() -> None:
             modalities[model_id] = IMAGE_INPUT_MODALITY
             structured[model_id] = candidate.structured_output
             prices[model_id] = (candidate.input_price, candidate.output_price)
+
+    duplicate_labels = _duplicate_values(labels)
+    if duplicate_labels:
+        parser.error(f"duplicate model labels in enrollment: {', '.join(duplicate_labels)}")
 
     scenarios = tuple(args.scenario or scenario_names())
     seeds = tuple(range(args.seed_start, args.seed_start + args.repeats))
