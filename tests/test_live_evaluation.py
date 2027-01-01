@@ -413,6 +413,10 @@ class LiveEvaluationTests(unittest.TestCase):
             self.assertEqual(manifest["model_id"], "vision-api-id")
             self.assertEqual(manifest["input_modality"], "rgb+sensor_summary")
             self.assertNotIn("session_id", manifest)
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["episode_count"], 4)
+            self.assertTrue(summary["complete"])
+            self.assertIsNone(summary["interrupted_by"])
 
     def test_matrix_reuses_one_task_per_scenario_seed_across_models(self):
         factory_calls, seen = [], []
@@ -469,6 +473,61 @@ class LiveEvaluationTests(unittest.TestCase):
                                    "vision-b": "rgb+sensor_summary"},
             )
         self.assertEqual(runner.call_count, 0)
+
+    def test_keyboard_interrupt_finishes_in_flight_episode_and_writes_partial_summary(self):
+        calls = []
+
+        def episode_runner(**kwargs):
+            calls.append(kwargs)
+            if kwargs["seed"] == 1:
+                raise KeyboardInterrupt
+            kwargs["on_observation"](1, observation())
+            kwargs["on_request"]({"frame_id": 1, "latency_s": .2, "attempts": 1,
+                                  "retry_count": 0, "raw_response": "{}"})
+            return {"success": True}
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with self.assertRaises(KeyboardInterrupt):
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0, 1, 2),
+                    artifact_root=tempdir, episode_runner=episode_runner,
+                    task_factory=lambda s, seed: "task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                )
+            self.assertEqual(len(calls), 2)  # seed 2 never started
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["episode_count"], 2)
+            self.assertFalse(summary["complete"])
+            self.assertEqual(summary["interrupted_by"], "KeyboardInterrupt")
+            self.assertTrue(summary["episodes"][0]["success"])
+            self.assertFalse(summary["episodes"][1]["success"])
+            self.assertTrue(summary["episodes"][1]["error"].startswith("KeyboardInterrupt"))
+            self.assertEqual(summary["episodes"][1]["termination"], "episode_error")
+            seed0 = json.loads((Path(summary["episodes"][0]["artifact_dir"]) / "result.json").read_text())
+            self.assertTrue(seed0["success"])
+            seed1 = json.loads((Path(summary["episodes"][1]["artifact_dir"]) / "result.json").read_text())
+            self.assertFalse(seed1["success"])
+            self.assertTrue(seed1["outcome"]["aborted"])
+
+    def test_continue_after_error_false_records_episode_before_raising(self):
+        def episode_runner(**kwargs):
+            raise RuntimeError("bad model response")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with self.assertRaisesRegex(RuntimeError, "bad model response"):
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0, 1),
+                    artifact_root=tempdir, episode_runner=episode_runner,
+                    task_factory=lambda s, seed: "task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                    continue_after_error=False,
+                )
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["episode_count"], 1)
+            self.assertFalse(summary["complete"])
+            self.assertEqual(summary["interrupted_by"], "RuntimeError")
+            self.assertFalse(summary["episodes"][0]["success"])
+            self.assertEqual(summary["episodes"][0]["error"], "RuntimeError: bad model response")
 
     def test_termination_category_exact_string_fallback_table(self):
         budget = ("(per-attempt timeout 60s, nominal worst-case turn budget 183s; "

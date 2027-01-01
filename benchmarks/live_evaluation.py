@@ -332,6 +332,30 @@ class LiveMatrixReport:
         return result
 
 
+def _summary_payload(run_id, models, scenarios, seeds, results, *, complete, interrupted_by):
+    """Build the ``(report, payload)`` pair for ``summary.json`` from episodes so far."""
+    report = LiveMatrixReport(run_id, tuple(results))
+    return report, {
+        "run_id": run_id,
+        "models": models,
+        "scenarios": scenarios,
+        "seeds": seeds,
+        "episode_count": len(results),
+        "success_rate_by_model": report.success_rate_by_model,
+        "metrics_by_model_scenario": report.metrics_by_model_scenario,
+        "episodes": report.episodes,
+        "complete": complete,
+        "interrupted_by": interrupted_by,
+    }
+
+
+def _write_summary(run_dir: Path, payload) -> None:
+    """Write ``summary.json`` atomically via a temp file + rename."""
+    tmp_path = run_dir / "summary.json.tmp"
+    _write_json(tmp_path, payload)
+    tmp_path.replace(run_dir / "summary.json")
+
+
 def run_live_matrix(
     *,
     models: Iterable[str],
@@ -374,6 +398,13 @@ def run_live_matrix(
     returned mapping, then the last ``attempt_records`` outcome retained
     from ``on_request`` events (see ``EpisodeArtifacts.last_attempt_outcome``),
     then the fixed string rules in ``_termination_category``.
+
+    A ``BaseException`` from the runner (e.g. ``KeyboardInterrupt``) finishes
+    the in-flight episode as aborted, records it as a non-success (counted in
+    the denominator), writes a partial summary, and re-raises — interrupts are
+    never converted into tolerated episode failures. ``summary.json`` is
+    rewritten after each episode and once more in a ``finally`` block, with
+    additive ``complete``/``interrupted_by`` keys.
     """
     model_list, scenario_list, seed_list = tuple(models), tuple(scenarios), tuple(seeds)
     if not model_list or not scenario_list or not seed_list:
@@ -429,97 +460,138 @@ def run_live_matrix(
         python_packages["pybullet"] = getattr(pybullet, "__version__", "installed")
     except ImportError:
         python_packages["pybullet"] = "not-importable"
-    tasks = {
-        (scenario, seed): task_factory(scenario, seed)
-        for scenario in scenario_list
-        for seed in seed_list
-    }
-    for model in model_list:
-        for scenario in scenario_list:
-            for seed in seed_list:
-                episode_started = time.perf_counter()
-                modality = modality_by_model[model]
-                episode_dir = run_dir / _safe_component(model) / _safe_component(scenario) / f"seed-{seed}"
-                manifest = {
-                    "run_id": run_id,
-                    "started_at_utc": datetime.now(timezone.utc).isoformat(),
-                    "model": model,
-                    "model_id": model_ids.get(model, model),
-                    "input_modality": modality,
-                    "task": tasks[(scenario, seed)],
-                    "scenario": scenario,
-                    "seed": seed,
-                    "variation_cm": variation_cm,
-                    "max_turns": max_turns,
-                    "structured_output": structured.get(model, True),
-                    "prompt_version": "bounded-rgbd-next-action-v5",
-                    "endpoint_host": urlparse(endpoint).hostname,
-                    "git_revision": _git_revision(),
-                    "versions": python_packages,
-                }
-                artifacts = EpisodeArtifacts(episode_dir, manifest)
-                outcome: Mapping[str, Any] = {}
-                exception_outcome_kind = None
-                try:
-                    returned = episode_runner(
-                        model_id=model_ids.get(model, model),
-                        task=manifest["task"],
-                        scenario=scenario,
-                        seed=seed,
-                        variation_cm=variation_cm,
-                        max_turns=max_turns,
-                        include_image=modality == IMAGE_INPUT_MODALITY,
-                        structured_output=structured.get(model, True),
-                        session_id=f"roboarm-eval-{run_id}-{uuid.uuid4().hex}",
-                        on_observation=artifacts.record_observation,
-                        on_request=artifacts.on_request,
-                        on_action_result=artifacts.on_action_result,
-                    )
-                    if isinstance(returned, Mapping):
-                        outcome = returned
-                    elif hasattr(returned, "__dataclass_fields__"):
-                        outcome = asdict(returned)
-                    else:
-                        outcome = {"value": returned}
-                    success = bool(outcome.get("success", False))
-                    error = None
-                    artifacts.finish(success=success, outcome=outcome,
-                                     wall_seconds=time.perf_counter() - episode_started)
-                except Exception as exc:
-                    raw_outcome_kind = getattr(exc, "outcome_kind", None)
-                    exception_outcome_kind = raw_outcome_kind if isinstance(raw_outcome_kind, str) else None
-                    error_outcome = {"outcome_kind": exception_outcome_kind} if exception_outcome_kind else {}
-                    if not continue_after_error:
-                        artifacts.finish(success=False, outcome=error_outcome,
-                                         error=redact_text(f"{type(exc).__name__}: {exc}"),
-                                         wall_seconds=time.perf_counter() - episode_started)
-                        raise
-                    success = False
-                    error = redact_text(f"{type(exc).__name__}: {exc}")
-                    artifacts.finish(success=False, outcome=error_outcome, error=error,
-                                     wall_seconds=time.perf_counter() - episode_started)
-                distance = outcome.get("distance_cm") if isinstance(outcome, Mapping) else None
-                returned_outcome_kind = outcome.get("outcome_kind") if isinstance(outcome, Mapping) else None
-                if not isinstance(returned_outcome_kind, str):
-                    returned_outcome_kind = None
-                termination = _termination_category(error, success, outcome_kind=exception_outcome_kind or returned_outcome_kind, attempt_outcome=artifacts.last_attempt_outcome)
-                results.append(LiveEpisodeResult(
-                    model, model_ids.get(model, model), scenario, seed, modality, success, str(episode_dir), error,
-                    time.perf_counter() - episode_started, artifacts.model_requests, artifacts.request_retries,
-                    artifacts.accepted_actions, distance, termination))
 
-    report = LiveMatrixReport(run_id, tuple(results))
-    _write_json(run_dir / "summary.json", {
-        "run_id": run_id,
-        "models": model_list,
-        "scenarios": scenario_list,
-        "seeds": seed_list,
-        "episode_count": len(results),
-        "success_rate_by_model": report.success_rate_by_model,
-        "metrics_by_model_scenario": report.metrics_by_model_scenario,
-        "episodes": report.episodes,
-    })
-    return report
+    def _episode_result(*, model, scenario, seed, modality, episode_dir, success, error,
+                        episode_started, artifacts, outcome, exception_outcome_kind):
+        distance = outcome.get("distance_cm") if isinstance(outcome, Mapping) else None
+        returned_outcome_kind = outcome.get("outcome_kind") if isinstance(outcome, Mapping) else None
+        if not isinstance(returned_outcome_kind, str):
+            returned_outcome_kind = None
+        termination = _termination_category(
+            error, success, outcome_kind=exception_outcome_kind or returned_outcome_kind,
+            attempt_outcome=artifacts.last_attempt_outcome)
+        return LiveEpisodeResult(
+            model, model_ids.get(model, model), scenario, seed, modality, success, str(episode_dir), error,
+            time.perf_counter() - episode_started, artifacts.model_requests, artifacts.request_retries,
+            artifacts.accepted_actions, distance, termination)
+
+    complete = False
+    interrupted_by: str | None = None
+    try:
+        tasks = {
+            (scenario, seed): task_factory(scenario, seed)
+            for scenario in scenario_list
+            for seed in seed_list
+        }
+        for model in model_list:
+            for scenario in scenario_list:
+                for seed in seed_list:
+                    episode_started = time.perf_counter()
+                    modality = modality_by_model[model]
+                    episode_dir = run_dir / _safe_component(model) / _safe_component(scenario) / f"seed-{seed}"
+                    manifest = {
+                        "run_id": run_id,
+                        "started_at_utc": datetime.now(timezone.utc).isoformat(),
+                        "model": model,
+                        "model_id": model_ids.get(model, model),
+                        "input_modality": modality,
+                        "task": tasks[(scenario, seed)],
+                        "scenario": scenario,
+                        "seed": seed,
+                        "variation_cm": variation_cm,
+                        "max_turns": max_turns,
+                        "structured_output": structured.get(model, True),
+                        "prompt_version": "bounded-rgbd-next-action-v5",
+                        "endpoint_host": urlparse(endpoint).hostname,
+                        "git_revision": _git_revision(),
+                        "versions": python_packages,
+                    }
+                    artifacts = EpisodeArtifacts(episode_dir, manifest)
+                    outcome: Mapping[str, Any] = {}
+                    success = False
+                    error: str | None = None
+                    exception_outcome_kind = None
+                    finished = False
+                    try:
+                        returned = episode_runner(
+                            model_id=model_ids.get(model, model),
+                            task=manifest["task"],
+                            scenario=scenario,
+                            seed=seed,
+                            variation_cm=variation_cm,
+                            max_turns=max_turns,
+                            include_image=modality == IMAGE_INPUT_MODALITY,
+                            structured_output=structured.get(model, True),
+                            session_id=f"roboarm-eval-{run_id}-{uuid.uuid4().hex}",
+                            on_observation=artifacts.record_observation,
+                            on_request=artifacts.on_request,
+                            on_action_result=artifacts.on_action_result,
+                        )
+                        if isinstance(returned, Mapping):
+                            outcome = returned
+                        elif hasattr(returned, "__dataclass_fields__"):
+                            outcome = asdict(returned)
+                        else:
+                            outcome = {"value": returned}
+                        success = bool(outcome.get("success", False))
+                        error = None
+                        artifacts.finish(success=success, outcome=outcome,
+                                         wall_seconds=time.perf_counter() - episode_started)
+                        finished = True
+                    except Exception as exc:
+                        raw_outcome_kind = getattr(exc, "outcome_kind", None)
+                        exception_outcome_kind = raw_outcome_kind if isinstance(raw_outcome_kind, str) else None
+                        error_outcome = {"outcome_kind": exception_outcome_kind} if exception_outcome_kind else {}
+                        success = False
+                        error = redact_text(f"{type(exc).__name__}: {exc}")
+                        artifacts.finish(success=False, outcome=error_outcome, error=error,
+                                         wall_seconds=time.perf_counter() - episode_started)
+                        finished = True
+                        if not continue_after_error:
+                            results.append(_episode_result(
+                                model=model, scenario=scenario, seed=seed, modality=modality,
+                                episode_dir=episode_dir, success=success, error=error,
+                                episode_started=episode_started, artifacts=artifacts, outcome=outcome,
+                                exception_outcome_kind=exception_outcome_kind))
+                            raise
+                    except BaseException as exc:
+                        success = False
+                        error = redact_text(f"{type(exc).__name__}: {exc}")
+                        if not finished:
+                            try:
+                                artifacts.finish(success=False, outcome={"aborted": True}, error=error,
+                                                 wall_seconds=time.perf_counter() - episode_started)
+                            except Exception:
+                                pass  # never mask the interrupt with a recording failure
+                        results.append(_episode_result(
+                            model=model, scenario=scenario, seed=seed, modality=modality,
+                            episode_dir=episode_dir, success=success, error=error,
+                            episode_started=episode_started, artifacts=artifacts, outcome=outcome,
+                            exception_outcome_kind=exception_outcome_kind))
+                        raise
+                    results.append(_episode_result(
+                        model=model, scenario=scenario, seed=seed, modality=modality,
+                        episode_dir=episode_dir, success=success, error=error,
+                        episode_started=episode_started, artifacts=artifacts, outcome=outcome,
+                        exception_outcome_kind=exception_outcome_kind))
+                    _, payload = _summary_payload(
+                        run_id, model_list, scenario_list, seed_list, results,
+                        complete=False, interrupted_by=None)
+                    _write_summary(run_dir, payload)
+        complete = True
+    except BaseException as exc:
+        interrupted_by = type(exc).__name__
+        raise
+    finally:
+        try:
+            _, payload = _summary_payload(
+                run_id, model_list, scenario_list, seed_list, results,
+                complete=complete, interrupted_by=interrupted_by)
+            _write_summary(run_dir, payload)
+        except Exception:
+            if interrupted_by is None:
+                raise  # normal path: surface summary-write IO errors
+    return LiveMatrixReport(run_id, tuple(results))
 
 
 def _matrix_estimate(*, model_count, scenario_count, seed_count, max_turns, policy) -> dict:
