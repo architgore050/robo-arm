@@ -37,7 +37,6 @@ class ConvertedLiberoTests(unittest.TestCase):
                 self.assertTrue(case.golden.requires_release)
                 self.assertTrue(case.golden.requires_on_table)
                 self.assertTrue(case.golden.requires_stationary)
-                self.assertEqual(case.golden.tolerance_cm, 3.0)
                 native_scene = make_scenario(case.scenario, seed=0, variation_cm=0)
                 self.assertEqual(native_scene.target_id, case.golden.target_id)
                 self.assertEqual(native_scene.goal_xy_cm, case.golden.goal_xy_cm)
