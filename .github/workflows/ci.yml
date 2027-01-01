@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so the whitespace check can diff against the base SHA.
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          # Coverage is a CI-only measurement tool; deliberately not in
+          # requirements.txt so local installs stay runtime-only.
+          python -m pip install "coverage>=7,<8"
+
+      # PyBullet note: pybullet 3.2.7 publishes no cp312 wheel, so pip builds
+      # it from sdist on the runner (the preinstalled gcc/g++/make on
+      # ubuntu-latest are sufficient; the resulting cp312 build is what the
+      # maintainer's .venv uses). No Xvfb/display is needed: the simulator
+      # connects with p.DIRECT unless gui=True (roboarm/sim.py) and renders
+      # with p.ER_TINY_RENDERER (roboarm/camera.py), so tests run headless.
+
+      - name: Compile all sources
+        run: python -m compileall -q roboarm benchmarks tests
+
+      - name: Whitespace check on changed lines
+        shell: bash
+        run: |
+          BASE_SHA="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [[ "$BASE_SHA" =~ ^0+$ ]] || ! git rev-parse --verify -q "${BASE_SHA}^{commit}" >/dev/null; then
+            echo "No usable base SHA (${BASE_SHA}); skipping changed-line whitespace check"
+          else
+            git diff --check "${BASE_SHA}...HEAD"
+          fi
+
+      - name: Run unit tests under coverage
+        run: python -m coverage run --source=roboarm,benchmarks -m unittest discover -s tests -v
+
+      - name: CLI and benchmark help smokes
+        run: |
+          python -m roboarm.cli --help
+          python -m benchmarks.evaluation --help
+          python -m benchmarks.live_evaluation --help
+
+      - name: Benchmark smoke against a real PyBullet DIRECT frame
+        run: python -m benchmarks.smoke
+
+      # Baseline measured locally with coverage 7.18.1 on the commit that
+      # introduced this workflow: 81.2% over roboarm+benchmarks (76.4% before
+      # the accompanying test additions). The 80% floor sits just below that
+      # baseline to absorb tooling jitter; ratchet it up as coverage improves
+      # and never lower it silently -- a drop means tests were lost or new
+      # untested code landed, both of which should be addressed explicitly.
+      - name: Coverage report and threshold
+        run: |
+          python -m coverage report -m
+          python -m coverage report > coverage-report.txt
+          python -m coverage xml -o coverage.xml
+          python -m coverage report --fail-under=80
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            coverage.xml
+            coverage-report.txt
+          if-no-files-found: warn

@@ -1,11 +1,47 @@
+# Python bytecode and tool caches
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Coverage outputs (coverage.py is installed CI-only; see .github/workflows/ci.yml)
+.coverage
+.coverage.*
+coverage.xml
+coverage-report.txt
+htmlcov/
+
+# Virtual environments
 venv/
 .venv/
+
+# Local environment / secrets (the tracked template stays committable)
 .env
 .env.*
 !.env.example
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs and scratch files
 *.log
 *.tmp
-benchmarks/upstream/
+
+# RoboArm runtime outputs and local benchmark checkouts
 artifacts/
+benchmarks/upstream/
+native-eval*.json
