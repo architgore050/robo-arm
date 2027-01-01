@@ -1,5 +1,6 @@
 """Artifact and matrix tests for live model evaluation (no network calls)."""
 import contextlib
+import copy
 import io
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from dataclasses import dataclass
+from http.client import HTTPException
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
@@ -125,8 +127,12 @@ class LiveEvaluationTests(unittest.TestCase):
             ("absent", {"raw_response": "{}"}, (False, None, False)),
             ("trace-flag only present spelling",
              {"reasoning_present": True}, (True, None, False)),
+            # #139: session/chat ignore the response_ spelling entirely.
             ("trace-flag only response spelling",
-             {"response_reasoning_present": True}, (True, None, False)),
+             {"response_reasoning_present": True}, (False, None, False)),
+            ("contradictory response spelling flags",
+             {"reasoning_present": False, "response_reasoning_present": True},
+             (False, None, False)),
             ("multi-key precedence",
              {"response_message": {
                  "reasoning_details": [{"type": "reasoning.encrypted", "data": blob}],
@@ -143,11 +149,17 @@ class LiveEvaluationTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tempdir:
             artifacts = EpisodeArtifacts(Path(tempdir) / "episode", {"model_id": "fake"})
+            # #140: full deepcopy equality of every caller event, nested
+            # response_message included -- catches reasoning_present
+            # overwrites and nested in-place mutation the old two-key
+            # assertNotIn pin could not see.
+            caller_snapshots = [copy.deepcopy(event) for _name, event, _expected in cases]
             for _name, event, _expected in cases:
                 artifacts.record_model_event(1, event)
-            # Caller dict unmutated: shallow copy, no labels written back.
-            self.assertNotIn("reasoning_format", opaque_event)
-            self.assertNotIn("reasoning_readable", opaque_event)
+            for (name, event, _expected), snapshot in zip(cases, caller_snapshots):
+                with self.subTest(case=name):
+                    self.assertEqual(event, snapshot)
+            self.assertEqual(opaque_event, caller_snapshots[0])
 
             all_rows = [json.loads(line) for line in (Path(tempdir) / "episode" / "events.jsonl").read_text().splitlines()]
             rows = [row for row in all_rows if row["kind"] == "model_request"]
@@ -464,14 +476,22 @@ class LiveEvaluationTests(unittest.TestCase):
                 raise RuntimeError("factory boom")
             return "task"
 
-        with tempfile.TemporaryDirectory() as tempdir, self.assertRaisesRegex(RuntimeError, "factory boom"):
-            run_live_matrix(
-                models=("vision-a", "vision-b"), scenarios=("two_object_sort", "four_object_clutter"),
-                seeds=(4, 5), artifact_root=tempdir, episode_runner=runner,
-                task_factory=task_factory,
-                modality_by_model={"vision-a": "rgb+sensor_summary",
-                                   "vision-b": "rgb+sensor_summary"},
-            )
+        with tempfile.TemporaryDirectory() as tempdir:
+            with self.assertRaisesRegex(RuntimeError, "factory boom"):
+                run_live_matrix(
+                    models=("vision-a", "vision-b"), scenarios=("two_object_sort", "four_object_clutter"),
+                    seeds=(4, 5), artifact_root=tempdir, episode_runner=runner,
+                    task_factory=task_factory,
+                    modality_by_model={"vision-a": "rgb+sensor_summary",
+                                       "vision-b": "rgb+sensor_summary"},
+                )
+            # #168: the memoised-tasks failure still leaves the terminal
+            # 0-episode summary from the outer finally block.
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["episode_count"], 0)
+            self.assertEqual(summary["episodes"], [])
+            self.assertFalse(summary["complete"])
+            self.assertEqual(summary["interrupted_by"], "RuntimeError")
         self.assertEqual(runner.call_count, 0)
 
     def test_keyboard_interrupt_finishes_in_flight_episode_and_writes_partial_summary(self):
@@ -508,6 +528,141 @@ class LiveEvaluationTests(unittest.TestCase):
             seed1 = json.loads((Path(summary["episodes"][1]["artifact_dir"]) / "result.json").read_text())
             self.assertFalse(seed1["success"])
             self.assertTrue(seed1["outcome"]["aborted"])
+
+    def test_baseexception_outcome_kind_classifies_interrupted_episode(self):
+        # #169: a kind-carrying KeyboardInterrupt subclass follows the
+        # documented structured precedence, not the error-string fallback.
+        class KindInterrupt(KeyboardInterrupt):
+            outcome_kind = "timeout"
+
+        def episode_runner(**kwargs):
+            raise KindInterrupt("deadline exceeded")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with self.assertRaises(KindInterrupt):
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0,),
+                    artifact_root=tempdir, episode_runner=episode_runner,
+                    task_factory=lambda s, seed: "task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                )
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["interrupted_by"], "KindInterrupt")
+            self.assertEqual(summary["episode_count"], 1)
+            episode = summary["episodes"][0]
+            self.assertEqual(episode["error"], "KindInterrupt: deadline exceeded")
+            self.assertEqual(episode["termination"], "inference_timeout")
+            result = json.loads((Path(episode["artifact_dir"]) / "result.json").read_text())
+            self.assertEqual(result["outcome"],
+                             {"aborted": True, "outcome_kind": "timeout"})
+
+    def test_raising_outcome_kind_property_cannot_mask_terminal_exception(self):
+        # #169 (shared guarded helper, cf. #128): a raising outcome_kind
+        # property falls back to string classification and never masks
+        # either a BaseException interrupt or an ordinary episode error.
+        class BadKindInterrupt(KeyboardInterrupt):
+            @property
+            def outcome_kind(self):
+                raise RuntimeError("property boom")
+
+        class BadKindError(RuntimeError):
+            @property
+            def outcome_kind(self):
+                raise RuntimeError("property boom")
+
+        def interrupt_runner(**kwargs):
+            raise BadKindInterrupt
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with self.assertRaises(BadKindInterrupt):
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0,),
+                    artifact_root=tempdir, episode_runner=interrupt_runner,
+                    task_factory=lambda s, seed: "task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                )
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["interrupted_by"], "BadKindInterrupt")
+            self.assertEqual(summary["episode_count"], 1)
+            self.assertEqual(summary["episodes"][0]["termination"], "episode_error")
+            result = json.loads(
+                (Path(summary["episodes"][0]["artifact_dir"]) / "result.json").read_text())
+            self.assertEqual(result["outcome"], {"aborted": True})
+
+        def error_runner(**kwargs):
+            raise BadKindError("bad model response")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            report = run_live_matrix(
+                models=("vision",), scenarios=("two_object_sort",), seeds=(0,),
+                artifact_root=tempdir, episode_runner=error_runner,
+                task_factory=lambda s, seed: "task",
+                modality_by_model={"vision": "rgb+sensor_summary"},
+            )
+            episode = report.episodes[0]
+            self.assertEqual(episode.error, "BadKindError: bad model response")
+            self.assertEqual(episode.termination, "episode_error")
+            result = json.loads((Path(episode.artifact_dir) / "result.json").read_text())
+            self.assertEqual(result["outcome"], {})
+
+    def test_second_interrupt_during_aborted_finish_still_records_episode(self):
+        # #170.3: a second KeyboardInterrupt inside artifacts.finish
+        # (unguarded by the handler's except Exception) propagates, but
+        # the in-flight episode was already appended, so the finally
+        # summary still counts it.
+        def episode_runner(**kwargs):
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with patch.object(EpisodeArtifacts, "finish",
+                              side_effect=KeyboardInterrupt), \
+                    self.assertRaises(KeyboardInterrupt):
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0, 1),
+                    artifact_root=tempdir, episode_runner=episode_runner,
+                    task_factory=lambda s, seed: "task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                )
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["episode_count"], 1)
+            self.assertFalse(summary["complete"])
+            self.assertEqual(summary["interrupted_by"], "KeyboardInterrupt")
+            self.assertFalse(summary["episodes"][0]["success"])
+            self.assertTrue(summary["episodes"][0]["error"].startswith("KeyboardInterrupt"))
+            self.assertEqual(summary["episodes"][0]["termination"], "episode_error")
+
+    def test_periodic_summary_is_written_after_each_episode(self):
+        # #168: inspect summary.json *during* episode 2 -- the finally
+        # rewrite cannot mask a missing periodic write here, and this
+        # periodic file is the only summary that survives a hard kill.
+        captured = []
+
+        def episode_runner(**kwargs):
+            if kwargs["seed"] == 1:
+                summary_path = next(Path(tempdir).glob("*/summary.json"))
+                captured.append(json.loads(summary_path.read_text()))
+            return {"success": True}
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            report = run_live_matrix(
+                models=("vision",), scenarios=("two_object_sort",), seeds=(0, 1, 2),
+                artifact_root=tempdir, episode_runner=episode_runner,
+                task_factory=lambda s, seed: "task",
+                modality_by_model={"vision": "rgb+sensor_summary"},
+            )
+            self.assertEqual(len(report.episodes), 3)
+            self.assertEqual(len(captured), 1)
+            periodic = captured[0]
+            self.assertEqual(periodic["episode_count"], 1)
+            self.assertFalse(periodic["complete"])
+            self.assertIsNone(periodic["interrupted_by"])
+            self.assertEqual(len(periodic["episodes"]), 1)
+            self.assertEqual(periodic["episodes"][0]["seed"], 0)
+            self.assertTrue(periodic["episodes"][0]["success"])
+            final = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(final["episode_count"], 3)
+            self.assertTrue(final["complete"])
+            self.assertIsNone(final["interrupted_by"])
 
     def test_continue_after_error_false_records_episode_before_raising(self):
         def episode_runner(**kwargs):
@@ -770,6 +925,9 @@ class LiveMainDiscoveryTests(unittest.TestCase):
                                      "Service Unavailable", {}, None)),
             ("TimeoutError", TimeoutError("timed out")),
             ("JSONDecodeError", decode_error),
+            # #145: bare HTTPException is neither OSError nor ValueError;
+            # deleting it from main()'s tuple must fail these matrices.
+            ("HTTPException", HTTPException("malformed status line")),
         ]
 
     def test_discovery_failure_degrades_explicit_muse_runs(self):
@@ -837,6 +995,42 @@ class LiveMainDiscoveryTests(unittest.TestCase):
         self.assertEqual(result.matrix.call_args.kwargs["models"], ["free-image"])
         self.assertEqual(result.matrix.call_args.kwargs["modality_by_model"],
                          {"free-image": "rgb+sensor_summary"})
+
+    def test_duplicate_explicit_models_are_parser_error_before_matrix(self):
+        # #147: repeated --model values exit 2 listing the duplicate,
+        # with no estimate output, traceback, or matrix call.
+        discovered = (_candidate("free-image"),)
+        for argv, duplicate in (
+            (["prog", "--model", "free-image", "--model", "free-image"], "free-image"),
+            (["prog", "--model", MODEL, "--model", MODEL], MODEL),
+        ):
+            with self.subTest(argv=argv):
+                result = self._run_main(argv, discovered=discovered)
+                self.assertEqual(result.code, 2)
+                self.assertEqual(result.matrix.call_count, 0)
+                self.assertIn("duplicate", result.stderr)
+                self.assertIn(duplicate, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn("worst_case_time_h", result.stdout)
+
+    def test_duplicate_catalog_ids_are_parser_error_before_matrix(self):
+        # #147: duplicate ids in catalog discovery likewise fail cleanly
+        # via default enrollment, before estimate/matrix/artifacts.
+        discovered = (_candidate("free-a"), _candidate("free-a"), _candidate("free-b"))
+        result = self._run_main(["prog"], discovered=discovered)
+        self.assertEqual(result.code, 2)
+        self.assertEqual(result.matrix.call_count, 0)
+        self.assertIn("duplicate", result.stderr)
+        self.assertIn("free-a", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("worst_case_time_h", result.stdout)
+
+    def test_model_plus_include_muse_is_not_a_duplicate(self):
+        result = self._run_main(["prog", "--model", MODEL, "--include-muse"],
+                                discovered=())
+        self.assertIsNone(result.code)
+        self.assertEqual(result.matrix.call_args.kwargs["models"],
+                         ["muse-ember-1.1:rgb"])
 
     def test_discovery_success_filters_text_only_from_default_enrollment(self):
         discovered = (_candidate("free-image"), _candidate("free-text", image=False))

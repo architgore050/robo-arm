@@ -132,6 +132,19 @@ def _termination_category(error: str | None, success: bool, *, outcome_kind=None
     return "episode_error"
 
 
+def _safe_outcome_kind(exc: BaseException) -> str | None:
+    """Structured ``outcome_kind`` on ``exc``, or ``None``.
+
+    Guarded (#169/#128): a raising ``outcome_kind`` property must not mask
+    the terminal exception or drop the episode being recorded.
+    """
+    try:
+        raw_outcome_kind = getattr(exc, "outcome_kind", None)
+    except Exception:
+        return None
+    return raw_outcome_kind if isinstance(raw_outcome_kind, str) else None
+
+
 def _observation_summary(observation: Any) -> dict[str, Any]:
     frame = observation.frame
     cam = frame.camera
@@ -228,6 +241,9 @@ class EpisodeArtifacts:
         before ``_append_event`` sanitizes the payload (labels included). The
         reasoning payload itself is not replaced by a reference (single copy
         in this artifact layout); only its classification is added.
+        ``reasoning_present`` mirrors chat/session exactly (#139): the trace
+        ``reasoning_present`` flag OR the message-derived label; the
+        ``response_reasoning_present`` spelling is not consulted.
         """
         self.model_requests += 1
         self.request_retries += max(0, int(event.get("retry_count", max(0, int(event.get("attempts", 1)) - 1))))
@@ -241,7 +257,7 @@ class EpisodeArtifacts:
         payload = dict(event)
         response_message = event.get("response_message")
         payload["reasoning_present"] = bool(
-            event.get("reasoning_present") or event.get("response_reasoning_present")
+            event.get("reasoning_present")
         ) or reasoning_present(response_message)
         payload["reasoning_format"] = reasoning_format(response_message)
         payload["reasoning_readable"] = reasoning_readable(response_message)
@@ -563,8 +579,7 @@ def run_live_matrix(
                                          wall_seconds=time.perf_counter() - episode_started)
                         finished = True
                     except Exception as exc:
-                        raw_outcome_kind = getattr(exc, "outcome_kind", None)
-                        exception_outcome_kind = raw_outcome_kind if isinstance(raw_outcome_kind, str) else None
+                        exception_outcome_kind = _safe_outcome_kind(exc)
                         error_outcome = {"outcome_kind": exception_outcome_kind} if exception_outcome_kind else {}
                         success = False
                         error = redact_text(f"{type(exc).__name__}: {exc}")
@@ -579,19 +594,29 @@ def run_live_matrix(
                                 exception_outcome_kind=exception_outcome_kind))
                             raise
                     except BaseException as exc:
+                        # #169: structured precedence applies to interrupts
+                        # too, not only the Exception path above.
+                        exception_outcome_kind = _safe_outcome_kind(exc)
                         success = False
                         error = redact_text(f"{type(exc).__name__}: {exc}")
-                        if not finished:
-                            try:
-                                artifacts.finish(success=False, outcome={"aborted": True}, error=error,
-                                                 wall_seconds=time.perf_counter() - episode_started)
-                            except Exception:
-                                pass  # never mask the interrupt with a recording failure
+                        # #170.3: append before finish -- the Exception
+                        # guard below cannot catch a second interrupt
+                        # landing inside finish, and it must not drop
+                        # the in-flight episode from the summary.
                         results.append(_episode_result(
                             model=model, scenario=scenario, seed=seed, modality=modality,
                             episode_dir=episode_dir, success=success, error=error,
                             episode_started=episode_started, artifacts=artifacts, outcome=outcome,
                             exception_outcome_kind=exception_outcome_kind))
+                        if not finished:
+                            aborted_outcome: dict[str, Any] = {"aborted": True}
+                            if exception_outcome_kind:
+                                aborted_outcome["outcome_kind"] = exception_outcome_kind
+                            try:
+                                artifacts.finish(success=False, outcome=aborted_outcome, error=error,
+                                                 wall_seconds=time.perf_counter() - episode_started)
+                            except Exception:
+                                pass  # never mask the interrupt with a recording failure
                         raise
                     results.append(_episode_result(
                         model=model, scenario=scenario, seed=seed, modality=modality,
@@ -675,6 +700,22 @@ def main() -> None:
     if args.max_models < 1:
         parser.error("--max-models must be positive")
 
+    def _duplicate_values(values: Iterable[str]) -> list[str]:
+        seen: set[str] = set()
+        duplicates: list[str] = []
+        for value in values:
+            if value in seen and value not in duplicates:
+                duplicates.append(value)
+            seen.add(value)
+        return duplicates
+
+    # #147: repeated --model values are a parser error, not a matrix
+    # ValueError traceback after the estimate has printed.
+    if args.model:
+        duplicate_models = _duplicate_values(args.model)
+        if duplicate_models:
+            parser.error(f"duplicate --model values: {', '.join(duplicate_models)}")
+
     # Preflight: the catalog fetch doubles as the endpoint reachability probe
     # (DNS/TCP/TLS/HTTP + parseable JSON on the provider host, no extra call).
     # It does not prove the authenticated inference path accepts calls.
@@ -731,6 +772,12 @@ def main() -> None:
     if not candidates:
         parser.error(f"the live Go catalog returned no active free image-capable chat models; use --include-muse to run {MODEL}")
 
+    # #147: duplicate catalog ids flow into default enrollment the same way
+    # repeated --model values do; reject both before estimate/matrix.
+    duplicate_candidate_ids = _duplicate_values(item.model_id for item in candidates)
+    if duplicate_candidate_ids:
+        parser.error(f"duplicate model ids in enrollment: {', '.join(duplicate_candidate_ids)}")
+
     labels: list[str] = []
     model_ids: dict[str, str] = {}
     modalities: dict[str, str] = {}
@@ -751,6 +798,10 @@ def main() -> None:
             modalities[model_id] = IMAGE_INPUT_MODALITY
             structured[model_id] = candidate.structured_output
             prices[model_id] = (candidate.input_price, candidate.output_price)
+
+    duplicate_labels = _duplicate_values(labels)
+    if duplicate_labels:
+        parser.error(f"duplicate model labels in enrollment: {', '.join(duplicate_labels)}")
 
     scenarios = tuple(args.scenario or scenario_names())
     seeds = tuple(range(args.seed_start, args.seed_start + args.repeats))
