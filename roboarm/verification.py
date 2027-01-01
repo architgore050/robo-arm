@@ -56,7 +56,9 @@ def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *, 
     catalog: ``CATALOG_PLACEMENT_TOLERANCE_CM``). ``height_tolerance_cm`` is the
     tolerance on the AABB bottom gap to the table surface. Measurement happens
     after ``settle_steps`` physics steps, which advances the sim; ``settle_steps=0``
-    restores pure-snapshot behaviour.
+    restores pure-snapshot behaviour. A stub sim exposing neither ``_step`` nor
+    ``stepSimulation`` skips the settle entirely (the same degradation as the
+    ``getAABB`` fallback below) instead of crashing.
     """
     if level not in _LEVEL_TOLERANCES_CM:
         raise ValueError(f"unknown placement level: {level!r}")
@@ -76,9 +78,13 @@ def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *, 
         # TableSim: step through its clock so the settle is counted in
         # read_state().step_count / sim_time_s; only the arm reset may bypass it.
         step(settle_steps)
-    else:  # stub sims without _step: step the backend directly
-        for _ in range(settle_steps):
-            p.stepSimulation(physicsClientId=sim.client)
+    else:  # stub sims without _step: step the backend directly, if it can step
+        step_simulation = getattr(p, "stepSimulation", None)
+        if step_simulation is not None:
+            for _ in range(settle_steps):
+                step_simulation(physicsClientId=sim.client)
+        # else: no stepping surface at all -- skip the settle (snapshot), so a
+        # stub sim that worked before the settle existed does not crash (#141).
     pos, _ = p.getBasePositionAndOrientation(obj.body_id, physicsClientId=sim.client)
     linear, angular = p.getBaseVelocity(obj.body_id, physicsClientId=sim.client)
     actual_xy_cm = ((pos[0] - WORKSPACE_ORIGIN_M[0]) * 100, (pos[1] - WORKSPACE_ORIGIN_M[1]) * 100)

@@ -191,6 +191,31 @@ class SafetyVerificationTests(unittest.TestCase):
         verify_placement(stub, "stub-cube", (30, 30), settle_steps=0)
         self.assertEqual(steps, [])
 
+    def test_stub_sim_without_any_step_surface_skips_settle(self):
+        # #141: a stub exposing neither _step nor stepSimulation (and no
+        # getAABB) must not crash at the default settle -- the settle is
+        # skipped (snapshot) and on_table takes the centre-z fallback, the
+        # same degradation the getAABB fallback already gave.
+        class StubPhysics:
+            def getBasePositionAndOrientation(self, body_id, physicsClientId=None):
+                return (WORKSPACE_ORIGIN_M[0] + 0.30, WORKSPACE_ORIGIN_M[1] + 0.30,
+                        TABLE_Z_M + 0.025), (0, 0, 0, 1)
+
+            def getBaseVelocity(self, body_id, physicsClientId=None):
+                return (0, 0, 0), (0, 0, 0)
+
+        stub = SimpleNamespace(
+            objects=[SimpleNamespace(object_id="stub-cube", body_id=1, height_cm=5.0)],
+            p=StubPhysics(), client=0, table_z=TABLE_Z_M, held=None, _grasp_constraint=None,
+        )
+        self.assertFalse(hasattr(stub.p, "stepSimulation"))
+        self.assertFalse(hasattr(stub.p, "getAABB"))
+
+        settled = verify_placement(stub, "stub-cube", (30, 30))  # default settle_steps
+
+        self.assertTrue(settled.on_table)
+        self.assertTrue(settled.success, settled.detail)
+
     def test_move_result_reports_measured_end_effector_error(self):
         result = self.sim.execute(Action("move", 35, 16, 15))
         self.assertTrue(result.accepted, result.detail)
