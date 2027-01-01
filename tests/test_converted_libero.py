@@ -105,5 +105,19 @@ class ConvertedLiberoTests(unittest.TestCase):
         self.assertEqual(run_case_mock.call_args.kwargs["model_id"], MODEL)
 
 
+    def test_run_case_without_image_input_is_rejected_before_runner(self):
+        calls = []
+
+        def episode_runner(**kwargs):
+            calls.append(kwargs)
+            return {"success": True}
+
+        with TemporaryDirectory() as temp_dir:
+            with self.assertRaisesRegex(ValueError, "image input is required"):
+                run_case("object_alphabet_soup_basket", include_image=False,
+                         episode_runner=episode_runner, artifact_root=temp_dir)
+        self.assertEqual(calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

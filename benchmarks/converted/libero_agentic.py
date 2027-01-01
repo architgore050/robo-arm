@@ -7,10 +7,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import argparse
-import json
 from pathlib import Path
 
-from benchmarks.converted.common import validate_image_model
+from benchmarks.converted.common import validate_image_model, write_golden_sidecars
 from benchmarks.live_evaluation import IMAGE_INPUT_MODALITY, run_live_matrix
 from roboarm.settings import MODEL
 
@@ -132,9 +131,7 @@ def run_case(case_id: str, *, seed: int = 0, variation_cm: float = 2.0,
         "requires_stationary": case.golden.requires_stationary,
         "tolerance_cm": case.golden.tolerance_cm,
     }
-    for episode in report.episodes:
-        Path(episode.artifact_dir, "golden.json").write_text(
-            json.dumps(golden, indent=2) + "\n", encoding="utf-8")
+    write_golden_sidecars(report, lambda _episode: golden)
     return report
 
 
