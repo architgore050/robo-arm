@@ -132,6 +132,19 @@ def _termination_category(error: str | None, success: bool, *, outcome_kind=None
     return "episode_error"
 
 
+def _safe_outcome_kind(exc: BaseException) -> str | None:
+    """Structured ``outcome_kind`` on ``exc``, or ``None``.
+
+    Guarded (#169/#128): a raising ``outcome_kind`` property must not mask
+    the terminal exception or drop the episode being recorded.
+    """
+    try:
+        raw_outcome_kind = getattr(exc, "outcome_kind", None)
+    except Exception:
+        return None
+    return raw_outcome_kind if isinstance(raw_outcome_kind, str) else None
+
+
 def _observation_summary(observation: Any) -> dict[str, Any]:
     frame = observation.frame
     cam = frame.camera
@@ -563,8 +576,7 @@ def run_live_matrix(
                                          wall_seconds=time.perf_counter() - episode_started)
                         finished = True
                     except Exception as exc:
-                        raw_outcome_kind = getattr(exc, "outcome_kind", None)
-                        exception_outcome_kind = raw_outcome_kind if isinstance(raw_outcome_kind, str) else None
+                        exception_outcome_kind = _safe_outcome_kind(exc)
                         error_outcome = {"outcome_kind": exception_outcome_kind} if exception_outcome_kind else {}
                         success = False
                         error = redact_text(f"{type(exc).__name__}: {exc}")
@@ -579,11 +591,17 @@ def run_live_matrix(
                                 exception_outcome_kind=exception_outcome_kind))
                             raise
                     except BaseException as exc:
+                        # #169: structured precedence applies to interrupts
+                        # too, not only the Exception path above.
+                        exception_outcome_kind = _safe_outcome_kind(exc)
                         success = False
                         error = redact_text(f"{type(exc).__name__}: {exc}")
                         if not finished:
+                            aborted_outcome: dict[str, Any] = {"aborted": True}
+                            if exception_outcome_kind:
+                                aborted_outcome["outcome_kind"] = exception_outcome_kind
                             try:
-                                artifacts.finish(success=False, outcome={"aborted": True}, error=error,
+                                artifacts.finish(success=False, outcome=aborted_outcome, error=error,
                                                  wall_seconds=time.perf_counter() - episode_started)
                             except Exception:
                                 pass  # never mask the interrupt with a recording failure

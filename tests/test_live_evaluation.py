@@ -509,6 +509,82 @@ class LiveEvaluationTests(unittest.TestCase):
             self.assertFalse(seed1["success"])
             self.assertTrue(seed1["outcome"]["aborted"])
 
+    def test_baseexception_outcome_kind_classifies_interrupted_episode(self):
+        # #169: a kind-carrying KeyboardInterrupt subclass follows the
+        # documented structured precedence, not the error-string fallback.
+        class KindInterrupt(KeyboardInterrupt):
+            outcome_kind = "timeout"
+
+        def episode_runner(**kwargs):
+            raise KindInterrupt("deadline exceeded")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with self.assertRaises(KindInterrupt):
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0,),
+                    artifact_root=tempdir, episode_runner=episode_runner,
+                    task_factory=lambda s, seed: "task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                )
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["interrupted_by"], "KindInterrupt")
+            self.assertEqual(summary["episode_count"], 1)
+            episode = summary["episodes"][0]
+            self.assertEqual(episode["error"], "KindInterrupt: deadline exceeded")
+            self.assertEqual(episode["termination"], "inference_timeout")
+            result = json.loads((Path(episode["artifact_dir"]) / "result.json").read_text())
+            self.assertEqual(result["outcome"],
+                             {"aborted": True, "outcome_kind": "timeout"})
+
+    def test_raising_outcome_kind_property_cannot_mask_terminal_exception(self):
+        # #169 (shared guarded helper, cf. #128): a raising outcome_kind
+        # property falls back to string classification and never masks
+        # either a BaseException interrupt or an ordinary episode error.
+        class BadKindInterrupt(KeyboardInterrupt):
+            @property
+            def outcome_kind(self):
+                raise RuntimeError("property boom")
+
+        class BadKindError(RuntimeError):
+            @property
+            def outcome_kind(self):
+                raise RuntimeError("property boom")
+
+        def interrupt_runner(**kwargs):
+            raise BadKindInterrupt
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with self.assertRaises(BadKindInterrupt):
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0,),
+                    artifact_root=tempdir, episode_runner=interrupt_runner,
+                    task_factory=lambda s, seed: "task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                )
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["interrupted_by"], "BadKindInterrupt")
+            self.assertEqual(summary["episode_count"], 1)
+            self.assertEqual(summary["episodes"][0]["termination"], "episode_error")
+            result = json.loads(
+                (Path(summary["episodes"][0]["artifact_dir"]) / "result.json").read_text())
+            self.assertEqual(result["outcome"], {"aborted": True})
+
+        def error_runner(**kwargs):
+            raise BadKindError("bad model response")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            report = run_live_matrix(
+                models=("vision",), scenarios=("two_object_sort",), seeds=(0,),
+                artifact_root=tempdir, episode_runner=error_runner,
+                task_factory=lambda s, seed: "task",
+                modality_by_model={"vision": "rgb+sensor_summary"},
+            )
+            episode = report.episodes[0]
+            self.assertEqual(episode.error, "BadKindError: bad model response")
+            self.assertEqual(episode.termination, "episode_error")
+            result = json.loads((Path(episode.artifact_dir) / "result.json").read_text())
+            self.assertEqual(result["outcome"], {})
+
     def test_continue_after_error_false_records_episode_before_raising(self):
         def episode_runner(**kwargs):
             raise RuntimeError("bad model response")
