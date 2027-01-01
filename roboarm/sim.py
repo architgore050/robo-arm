@@ -176,6 +176,8 @@ class TableSim:
         Temporarily places the arm joints at the candidate solution and reads the
         finger-link AABBs (same links/metric as harness GT, PR #73) without
         stepping; restores the exact prior joint positions AND velocities.
+        Certifies the commanded destination pose only, not the transit path
+        taken while stepping to it (explicit non-claim, #132).
         """
         p = self.p
         saved = [p.getJointState(self.robot, j, physicsClientId=self.client)[:2]
@@ -186,9 +188,20 @@ class TableSim:
             return min((p.getAABB(self.robot, link, physicsClientId=self.client)[0][2]
                         - self.table_z) * 100 for link in self.gripper_joints)
         finally:
+            # Per-joint guarded (#132): one failed restore must not strand the
+            # remaining joints at the IK candidate. Every joint is attempted;
+            # the first failure is re-raised afterwards so the caller still
+            # fails closed (see the guard except in execute).
+            restore_error = None
             for j, (q, v) in zip(self.arm_joints, saved):
-                p.resetJointState(self.robot, j, q, targetVelocity=v,
-                                  physicsClientId=self.client)
+                try:
+                    p.resetJointState(self.robot, j, q, targetVelocity=v,
+                                      physicsClientId=self.client)
+                except Exception as exc:
+                    if restore_error is None:
+                        restore_error = exc
+            if restore_error is not None:
+                raise restore_error
 
     def execute(self, action: Action) -> ActionResult:
         p = self.p
