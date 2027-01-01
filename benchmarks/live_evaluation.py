@@ -64,22 +64,54 @@ def _safe_component(value: str) -> str:
     return cleaned.strip(".")[:96] or "unnamed"
 
 
-def _termination_category(error: str | None, success: bool) -> str:
+def _termination_category(error: str | None, success: bool, *, outcome_kind=None, attempt_outcome=None) -> str:
     if success:
         return "verified_success"
-    text = (error or "").lower()
-    if "timeout" in text or "timed out" in text:
+    if outcome_kind == "max_turns_exhausted":
+        return "action_budget_exhausted"
+    if outcome_kind == "timeout":
         return "inference_timeout"
-    if "http " in text or "connection" in text or "urlopen" in text:
+    if outcome_kind in ("transport_error", "http_error"):
         return "provider_transport_error"
+    if attempt_outcome == "timeout":
+        return "inference_timeout"
+    if attempt_outcome in ("transport_error", "http_error"):
+        return "provider_transport_error"
+    text = (error or "").lower()
+    # F1: budget prefix first, before any feedback term in a trailing
+    # "; last rejected decision: ..." tail. Strip an optional leading
+    # "<type>: " prefix (the live runner prepends "RuntimeError: ").
+    stripped = text
+    prefix, separator, remainder = text.partition(": ")
+    if separator and prefix and " " not in prefix and all(char.isalnum() or char == "_" for char in prefix):
+        stripped = remainder
+    if stripped.startswith("model did not complete within") or "max_turns" in text:
+        return "action_budget_exhausted"
+    # F2: strip the budget parenthetical, then verb/transport terms. The
+    # parenthetical embeds "per-attempt timeout ..." for every exhausted
+    # request, so any remaining "timeout"/"timed out" is a real one.
+    without_parenthetical = text
+    start = text.find("(per-attempt timeout")
+    if start >= 0:
+        end = text.find(")", start)
+        if end >= 0:
+            without_parenthetical = text[:start] + text[end + 1:]
+    if "timed out" in without_parenthetical or "timeout" in without_parenthetical:
+        return "inference_timeout"
+    transport_tokens = (
+        "http ", "urlopen", "connection", "gaierror", "name or service not known",
+        "nodename nor servname", "temporary failure in name resolution",
+        "connection reset", "broken pipe", "[errno",
+    )
+    if any(token in without_parenthetical for token in transport_tokens):
+        return "provider_transport_error"
+    # F3: existing feedback branches, unchanged, on the original text.
     if "invalid action" in text or "json" in text:
         return "invalid_model_action"
     if "completion claim" in text or "verification" in text or "placement" in text:
         return "verification_failure"
     if "move failed" in text or "grasp" in text or "simulator" in text:
         return "simulator_action_failure"
-    if "did not complete" in text or "max_turns" in text:
-        return "action_budget_exhausted"
     return "episode_error"
 
 
@@ -132,6 +164,7 @@ class EpisodeArtifacts:
         self.model_requests = 0
         self.request_retries = 0
         self.accepted_actions = 0
+        self.last_attempt_outcome: str | None = None
 
     def _append_event(self, kind: str, turn: int | None, payload: Mapping[str, Any]) -> None:
         event = {"event_index": self._event_count, "kind": kind, "turn": turn,
@@ -182,6 +215,13 @@ class EpisodeArtifacts:
             raise ValueError("model artifact must not contain credentials, session IDs, or request headers")
         self.model_requests += 1
         self.request_retries += max(0, int(event.get("retry_count", max(0, int(event.get("attempts", 1)) - 1))))
+        attempt_records = event.get("attempt_records")
+        if isinstance(attempt_records, (list, tuple)) and attempt_records:
+            last_record = attempt_records[-1]
+            if isinstance(last_record, Mapping):
+                retained_outcome = last_record.get("outcome")
+                if isinstance(retained_outcome, str):
+                    self.last_attempt_outcome = retained_outcome
         self._append_event("model_request", turn, event)
 
     def on_request(self, event: Mapping[str, Any]) -> None:
@@ -303,6 +343,13 @@ def run_live_matrix(
     episodes and, by default, do not prevent the remaining matrix from running.
     ``modality_by_model`` values are explicit labels such as ``text`` or
     ``rgb+sensor_summary``; ``include_image`` is derived from the label.
+
+    Termination classification prefers structured ``outcome_kind`` signals
+    over error-string fallback, in this precedence: an ``outcome_kind``
+    attribute on the terminal exception, then an ``outcome_kind`` key in a
+    returned mapping, then the last ``attempt_records`` outcome retained
+    from ``on_request`` events (see ``EpisodeArtifacts.last_attempt_outcome``),
+    then the fixed string rules in ``_termination_category``.
     """
     model_list, scenario_list, seed_list = tuple(models), tuple(scenarios), tuple(seeds)
     if not model_list or not scenario_list or not seed_list:
@@ -376,6 +423,7 @@ def run_live_matrix(
                 }
                 artifacts = EpisodeArtifacts(episode_dir, manifest)
                 outcome: Mapping[str, Any] = {}
+                exception_outcome_kind = None
                 try:
                     returned = episode_runner(
                         model_id=model_ids.get(model, model),
@@ -402,16 +450,22 @@ def run_live_matrix(
                     artifacts.finish(success=success, outcome=outcome,
                                      wall_seconds=time.perf_counter() - episode_started)
                 except Exception as exc:
+                    raw_outcome_kind = getattr(exc, "outcome_kind", None)
+                    exception_outcome_kind = raw_outcome_kind if isinstance(raw_outcome_kind, str) else None
+                    error_outcome = {"outcome_kind": exception_outcome_kind} if exception_outcome_kind else {}
                     if not continue_after_error:
-                        artifacts.finish(success=False, outcome={}, error=f"{type(exc).__name__}: {exc}",
+                        artifacts.finish(success=False, outcome=error_outcome, error=f"{type(exc).__name__}: {exc}",
                                          wall_seconds=time.perf_counter() - episode_started)
                         raise
                     success = False
                     error = f"{type(exc).__name__}: {exc}"
-                    artifacts.finish(success=False, outcome={}, error=error,
+                    artifacts.finish(success=False, outcome=error_outcome, error=error,
                                      wall_seconds=time.perf_counter() - episode_started)
                 distance = outcome.get("distance_cm") if isinstance(outcome, Mapping) else None
-                termination = _termination_category(error, success)
+                returned_outcome_kind = outcome.get("outcome_kind") if isinstance(outcome, Mapping) else None
+                if not isinstance(returned_outcome_kind, str):
+                    returned_outcome_kind = None
+                termination = _termination_category(error, success, outcome_kind=exception_outcome_kind or returned_outcome_kind, attempt_outcome=artifacts.last_attempt_outcome)
                 results.append(LiveEpisodeResult(
                     model, model_ids.get(model, model), scenario, seed, modality, success, str(episode_dir), error,
                     time.perf_counter() - episode_started, artifacts.model_requests, artifacts.request_retries,
