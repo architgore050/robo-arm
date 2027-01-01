@@ -16,9 +16,16 @@ in any model prompt, sensor summary, or chat request):
   each finger link. ``tip_z_above_table_cm`` (alias
   ``z_above_table_cm``) is that corner's height above the table;
   ``lowest_point``/``lowest_point_world_m`` give its position.
-  ``tip_clearance_cm`` is tip height minus the nearest scene object's
-  top (negative = tip below the top, i.e. straddling the object);
-  ``tip_clearance_vs_objects_cm`` gives the same per object.
+  ``tip_clearance_cm`` is tip height minus the top of the object whose
+  AABB footprint contains the tip corner xy (or, failing that, lies
+  within one finger-AABB width of it; strict containment wins, then
+  nearest footprint edge/centre); when no footprint qualifies it and
+  ``nearest_object_id``/``nearest_object_top_z_above_table_cm`` are
+  ``null`` with a ``tip_clearance_note`` (negative = tip below the top,
+  i.e. straddling the object). ``tip_clearance_vs_objects_cm`` is
+  **ungated arithmetic** -- tip height minus *every* object's top
+  regardless of position -- so far-object entries are not beneath-tip
+  clearance.
   ``joint_origin_z_above_table_cm`` keeps the origin height alongside
   for reference.
 - ``objects[]``: centre pose plus ``aabb`` (world min/max, workspace

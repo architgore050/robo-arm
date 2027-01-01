@@ -1860,6 +1860,130 @@ class RunArtifactsTests(unittest.TestCase):
         self.assertIn("centre_delta_vs_end_effector_cm", gt["held_offset"])
         self.assertIn(blue_body, [c["object_body_id"] for c in gt["contact_points"]])
 
+    def test_tip_clearance_headline_null_over_empty_table(self):
+        from roboarm.sim import TableSim
+
+        sim = TableSim()  # blue-cube (35,16,h5), red-cube (42,42,h8)
+        try:
+            moved = sim.execute(Action("move", 10, 10, 10))
+            self.assertTrue(moved.accepted, moved.detail)
+            gt = capture_diagnostic_ground_truth(sim, Action("move", 10, 10, 10))
+        finally:
+            sim.close()
+        self.assertEqual(len(gt["fingertips"]), 2)
+        for tip in gt["fingertips"]:
+            self.assertIsNone(tip["tip_clearance_cm"])
+            self.assertIsNone(tip["nearest_object_id"])
+            self.assertIsNone(tip["nearest_object_top_z_above_table_cm"])
+            self.assertIn("no object footprint", tip["tip_clearance_note"])
+        # The per-object dict stays ungated arithmetic (link 9 pinned).
+        link9_dict = gt["fingertips"][0]["tip_clearance_vs_objects_cm"]
+        self.assertAlmostEqual(link9_dict["blue-cube"], 2.623, delta=0.5)
+        self.assertAlmostEqual(link9_dict["red-cube"], -0.377, delta=0.5)
+
+    def test_tip_clearance_headline_null_between_objects(self):
+        from roboarm.sim import TableSim
+
+        sim = TableSim([("blue", "blue", 22, 20, 5), ("red", "red", 38, 20, 8)])
+        try:
+            moved = sim.execute(Action("move", 30, 20, 10))
+            self.assertTrue(moved.accepted, moved.detail)
+            gt = capture_diagnostic_ground_truth(sim, Action("move", 30, 20, 10))
+        finally:
+            sim.close()
+        self.assertEqual(len(gt["fingertips"]), 2)
+        for tip in gt["fingertips"]:
+            self.assertIsNone(tip["tip_clearance_cm"])
+            self.assertIsNone(tip["nearest_object_id"])
+            self.assertIsNone(tip["nearest_object_top_z_above_table_cm"])
+            self.assertIn("no object footprint", tip["tip_clearance_note"])
+            self.assertAlmostEqual(tip["tip_clearance_vs_objects_cm"]["blue"], 1.91, delta=0.3)
+            self.assertAlmostEqual(tip["tip_clearance_vs_objects_cm"]["red"], -1.09, delta=0.3)
+
+    def test_tip_clearance_headline_selects_footprint_object_over_taller_neighbour(self):
+        from roboarm.sim import TableSim
+
+        sim = TableSim([("blue", "blue", 28, 20, 5), ("red", "red", 34, 20, 8)])
+        try:
+            moved = sim.execute(Action("move", 28, 20, 10))
+            self.assertTrue(moved.accepted, moved.detail)
+            gt = capture_diagnostic_ground_truth(sim, Action("move", 28, 20, 10))
+        finally:
+            sim.close()
+        link9, link10 = gt["fingertips"]
+        # South finger's corner is 4.55 cm from blue's footprint (> one
+        # finger-AABB width in y): gated out, never the taller neighbour.
+        self.assertIsNone(link9["tip_clearance_cm"])
+        self.assertIsNone(link9["nearest_object_id"])
+        self.assertIsNone(link9["nearest_object_top_z_above_table_cm"])
+        self.assertIn("no object footprint", link9["tip_clearance_note"])
+        # North finger is within one finger width of blue (rect-dist 1.07)
+        # and far from red by footprint (5.06): headline is blue's top.
+        self.assertEqual(link10["nearest_object_id"], "blue")
+        self.assertAlmostEqual(link10["tip_clearance_cm"], 1.904, delta=0.3)
+        self.assertAlmostEqual(link10["tip_clearance_cm"],
+                               link10["tip_clearance_vs_objects_cm"]["blue"], delta=0.001)
+        self.assertAlmostEqual(link10["tip_clearance_vs_objects_cm"]["red"], -1.096, delta=0.3)
+        self.assertNotIn("tip_clearance_note", link10)
+
+    def test_tip_clearance_headline_strict_containment_beats_expanded_neighbour(self):
+        from roboarm.sim import TableSim
+
+        sim = TableSim([("blue", "blue", 28, 20, 8), ("red", "red", 28, 26, 5)])
+        try:
+            moved = sim.execute(Action("move", 28, 20, 10))
+            self.assertTrue(moved.accepted, moved.detail)
+            gt = capture_diagnostic_ground_truth(sim, Action("move", 28, 20, 10))
+        finally:
+            sim.close()
+        link9, link10 = gt["fingertips"]
+        self.assertIsNone(link9["tip_clearance_cm"])
+        self.assertIsNone(link9["nearest_object_id"])
+        self.assertIsNone(link9["nearest_object_top_z_above_table_cm"])
+        self.assertIn("no object footprint", link9["tip_clearance_note"])
+        # Link 10's corner is strictly inside red's footprint ([23.501,
+        # 28.501] in y) while only near blue's expanded footprint: strict
+        # containment wins, so the headline is red, not the taller blue.
+        self.assertEqual(link10["nearest_object_id"], "red")
+        self.assertAlmostEqual(link10["tip_clearance_cm"], 1.904, delta=0.3)
+        self.assertAlmostEqual(link10["tip_clearance_cm"],
+                               link10["tip_clearance_vs_objects_cm"]["red"], delta=0.001)
+        self.assertAlmostEqual(link10["tip_clearance_vs_objects_cm"]["blue"], -1.096, delta=0.3)
+        self.assertNotIn("tip_clearance_note", link10)
+
+    def test_tip_clearance_headline_nearest_centre_among_containing_footprints(self):
+        def fake_aabb(self_p, body, link=-1, physicsClientId=None):
+            if body == 5:
+                # ws footprint [15,25]^2, top 5 cm (centre ws (20,20) below).
+                return (0.30, -0.15, 0.625), (0.40, -0.05, 0.675)
+            if body == 6:
+                # ws footprint [17,27]^2, top 7 cm (centre ws (19,19) below).
+                return (0.32, -0.13, 0.625), (0.42, -0.03, 0.695)
+            if link == 11:
+                return (0.34, -0.11, 0.695), (0.36, -0.09, 0.715)
+            # Finger links: corner ws (18,18), tip z 0 above table.
+            return (0.33, -0.12, 0.625), (0.37, -0.08, 0.73)
+
+        def fake_base(self_p, body_id, physicsClientId=None):
+            positions = {5: (0.35, -0.1, 0.65), 6: (0.34, -0.11, 0.66)}
+            return positions[body_id], (0.0, 0.0, 0.0, 1.0)
+
+        with patch.object(FakeP, "getAABB", fake_aabb), \
+                patch.object(FakeP, "getBasePositionAndOrientation", fake_base):
+            gt = capture_diagnostic_ground_truth(FakeSim())
+        self.assertEqual(len(gt["fingertips"]), 2)
+        for tip in gt["fingertips"]:
+            self.assertEqual(tip["lowest_point"]["workspace_cm"], [18.0, 18.0])
+            # Corner (18,18) is strictly inside both footprints, so the
+            # strict tier resolves by nearest centre: red (dist 1.41) beats
+            # blue (2.83) even though blue is first in sim-object order.
+            self.assertEqual(tip["nearest_object_id"], "red-cube")
+            self.assertEqual(tip["nearest_object_top_z_above_table_cm"], 7.0)
+            self.assertEqual(tip["tip_clearance_cm"], -7.0)
+            self.assertEqual(tip["tip_clearance_vs_objects_cm"],
+                             {"blue-cube": -5.0, "red-cube": -7.0})
+            self.assertNotIn("tip_clearance_note", tip)
+
     def test_diagnostic_capture_degrades_per_section_without_aabb_or_joint_state(self):
         sim = FakeSim()
         missing = {"getAABB": AttributeError("no aabb"), "getJointState": AttributeError("no joint state")}

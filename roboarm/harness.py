@@ -105,8 +105,13 @@ def capture_diagnostic_ground_truth(sim, commanded_action=None) -> dict:
     Schema highlights (all ``not_model_visible``, diagnostic only):
     ``finger_joint_origins`` are the link 9/10 joint origins (NOT tips);
     ``fingertips`` are the true tips = lowest AABB corner per finger link,
-    with ``tip_z_above_table_cm`` and per-object/nearest-object top
-    clearance (negative = tip below the object top); ``objects`` carry
+    with ``tip_z_above_table_cm`` and clearance: the headline
+    ``tip_clearance_cm``/``nearest_object_*`` trio is footprint-gated (the
+    object whose AABB footprint contains the tip corner xy, or failing
+    that lies within one finger-AABB width of it; ``null`` plus a
+    ``tip_clearance_note`` when no footprint qualifies), while
+    ``tip_clearance_vs_objects_cm`` is ungated arithmetic vs every object
+    top (negative = tip below the object top); ``objects`` carry
     ``aabb``/``top_z_above_table_cm``/``size_cm``; ``gripper`` carries
     finger joint positions and the held-object offset; ``contact_points``
     list scene-object contacts capped at ``_DIAGNOSTIC_CONTACT_POINT_CAP``.
@@ -223,7 +228,9 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
         return payload
 
     objects: list[dict] = []
-    object_tops: list[tuple] = []  # (object_id, body_id, top_z_above_table_cm, centre_workspace_cm)
+    # (object_id, body_id, top_z_above_table_cm, centre_workspace_cm,
+    # footprint (min_workspace_cm, max_workspace_cm))
+    object_tops: list[tuple] = []
     try:
         for obj in getattr(sim, "objects", ()) or ():
             try:
@@ -242,7 +249,8 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
                     entry["top_z_above_table_cm"] = payload["top_z_above_table_cm"]
                     entry["size_cm"] = payload["size_cm"]
                     object_tops.append((entry["object_id"], body_id,
-                                        payload["top_z_above_table_cm"], entry["workspace_cm"]))
+                                        payload["top_z_above_table_cm"], entry["workspace_cm"],
+                                        (payload["min_workspace_cm"], payload["max_workspace_cm"])))
                 objects.append(entry)
             except Exception as exc:
                 objects.append({
@@ -287,19 +295,42 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
                 tip["lowest_point"] = _workspace_pose(lowest, table_z)
                 tip["tip_z_above_table_cm"] = tip_z
                 tip["z_above_table_cm"] = tip_z
+                tip_xy = tip["lowest_point"]["workspace_cm"]
+                # The tip point is the finger AABB min corner (#79 wont-fix);
+                # the finger body extends up to its full AABB size from there,
+                # so the near tier expands footprints by that size per axis.
+                sx, sy = float(payload["size_cm"][0]), float(payload["size_cm"][1])
                 clearance: dict = {}
-                nearest = None
-                for object_id, _body_id, top_z, centre_cm in object_tops:
+                winner = None  # (rank, object_id, top_z, value)
+                for order, (object_id, _body_id, top_z, centre_cm, footprint) in enumerate(object_tops):
                     value = round(tip_z - float(top_z), 3)
                     clearance[object_id if object_id is not None else _body_id] = value
-                    dist = math.dist(_workspace_pose(lowest, table_z)["workspace_cm"], centre_cm)
-                    if nearest is None or dist < nearest[0]:
-                        nearest = (dist, object_id, top_z, value)
+                    (min_x, min_y), (max_x, max_y) = footprint
+                    inside = min_x <= tip_xy[0] <= max_x and min_y <= tip_xy[1] <= max_y
+                    near = (min_x - sx <= tip_xy[0] <= max_x + sx
+                            and min_y - sy <= tip_xy[1] <= max_y + sy)
+                    if not (inside or near):
+                        continue
+                    rect_dx = max(min_x - tip_xy[0], 0.0, tip_xy[0] - max_x)
+                    rect_dy = max(min_y - tip_xy[1], 0.0, tip_xy[1] - max_y)
+                    rank = (0 if inside else 1, math.hypot(rect_dx, rect_dy),
+                            math.dist(tip_xy, centre_cm), order)
+                    if winner is None or rank < winner[0]:
+                        winner = (rank, object_id, top_z, value)
                 tip["tip_clearance_vs_objects_cm"] = clearance
-                if nearest is not None:
-                    tip["nearest_object_id"] = nearest[1]
-                    tip["nearest_object_top_z_above_table_cm"] = nearest[2]
-                    tip["tip_clearance_cm"] = nearest[3]
+                if winner is not None:
+                    tip["nearest_object_id"] = winner[1]
+                    tip["nearest_object_top_z_above_table_cm"] = winner[2]
+                    tip["tip_clearance_cm"] = winner[3]
+                else:
+                    tip["nearest_object_id"] = None
+                    tip["nearest_object_top_z_above_table_cm"] = None
+                    tip["tip_clearance_cm"] = None
+                    tip["tip_clearance_note"] = (
+                        "no object footprint contains tip xy or lies within one "
+                        f"finger-AABB width ({sx:.3g} x {sy:.3g} cm) of it; "
+                        "tip_clearance_cm is null (per-object dict remains "
+                        "ungated arithmetic)")
             tips.append(tip)
         gt["finger_joint_origins"] = origins
         gt["fingertips"] = tips
