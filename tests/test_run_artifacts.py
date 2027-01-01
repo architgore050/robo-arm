@@ -2226,14 +2226,25 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertTrue(result.success)
             self.assertTrue(fake.sim.closed)
             self.assertIn("warning: post-action image capture failed: record boom", out.getvalue())
-            kinds = [e["kind"] for e in load_events(directory)]
+            events = load_events(directory)
+            kinds = [e["kind"] for e in events]
             self.assertIn("action_result", kinds)
             self.assertIn("episode_end", kinds)
             self.assertNotIn("action_image", kinds)  # mock replaced the method: no event appended
+            # #166: the failure is persisted, not stdout-only.
+            failures = [e for e in events if e["kind"] == "post_action_image_failed"]
+            self.assertEqual(len(failures), 1)
+            self.assertEqual(failures[0]["turn"], 1)
+            self.assertEqual(failures[0]["batch_index"], 1)
+            self.assertEqual(failures[0]["error_type"], "RuntimeError")
+            self.assertIn("record boom", failures[0]["error"])
             self.assertEqual(list((directory / "images").glob("*post_action*")), [])
             summary = json.loads((directory / "summary.json").read_text())
             self.assertEqual(summary["outcome"], "verified_success")  # successful close still reported
             self.assertEqual(summary["counts"]["post_action_images"], 0)
+            self.assertEqual(summary["counts"]["post_action_image_failures"], 1)
+            self.assertIn("Post-action image failures",
+                          (directory / "summary.md").read_text())
 
     def test_raising_post_action_capture_does_not_crash_episode(self):
         plans = [(Action("gripper", state="closed"),), DONE]
@@ -2255,16 +2266,46 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertTrue(result.success)
             self.assertTrue(fake.sim.closed)
             self.assertIn("warning: post-action image capture failed: capture boom", out.getvalue())
-            kinds = [e["kind"] for e in load_events(directory)]
+            events = load_events(directory)
+            kinds = [e["kind"] for e in events]
             self.assertIn("action_result", kinds)
             self.assertIn("episode_end", kinds)
             self.assertNotIn("action_image", kinds)
+            # #166: capture-side failures persist the same way.
+            failures = [e for e in events if e["kind"] == "post_action_image_failed"]
+            self.assertEqual(len(failures), 1)
+            self.assertEqual(failures[0]["error_type"], "RuntimeError")
+            self.assertIn("capture boom", failures[0]["error"])
             self.assertEqual(list((directory / "images").glob("*post_action*")), [])
             summary = json.loads((directory / "summary.json").read_text())
             self.assertEqual(summary["outcome"], "verified_success")
             self.assertEqual(summary["counts"]["post_action_images"], 0)
+            self.assertEqual(summary["counts"]["post_action_image_failures"], 1)
             # Turn-1 pre-action, failed post-action attempt, turn-2 pre-action.
             self.assertEqual(len(calls), 3)
+
+    def test_record_post_action_image_failure_persists_event_and_count(self):
+        # #166 direct logger pin: event + summary count, null no-op,
+        # and a finished logger records/counts nothing further.
+        self.assertEqual(
+            NULL_LOGGER.record_post_action_image_failure(1, 1, RuntimeError("x")), {})
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            refs = logger.record_post_action_image_failure(2, 3, RuntimeError("boom"))
+            self.assertEqual(refs["error_type"], "RuntimeError")
+            self.assertEqual(refs["error"], "boom")
+            logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            self.assertEqual(
+                logger.record_post_action_image_failure(2, 3, RuntimeError("late")), {})
+            events = load_events(directory)
+            failures = [e for e in events if e["kind"] == "post_action_image_failed"]
+            self.assertEqual(len(failures), 1)
+            self.assertEqual(failures[0]["turn"], 2)
+            self.assertEqual(failures[0]["batch_index"], 3)
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["counts"]["post_action_image_failures"], 1)
+            self.assertEqual(summary["counts"]["post_action_images"], 0)
 
     def test_reasoning_blob_deduped_in_events_with_hash_ref_matching_chat(self):
         blob = "x" * 60000 + f" {SECRET}"

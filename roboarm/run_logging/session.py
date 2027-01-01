@@ -310,6 +310,7 @@ class RunLogger:
         self.rejected_decisions = 0
         self._model_latency_total_s = 0.0
         self._post_action_image_count = 0
+        self._post_action_image_failures: list[dict[str, Any]] = []
         # Cost rollup accumulators (filled from recorded traces in
         # log_model_call; see _record_cost).
         self._cost_attempts_total = 0
@@ -661,6 +662,45 @@ class RunLogger:
             refs = {**refs, "event_error": f"{type(exc).__name__}: {exc}"}
         return refs
 
+    def record_post_action_image_failure(self, turn: int, batch_index: int,
+                                         error: Any) -> dict[str, Any]:
+        """Persist a harness-side post-action capture/record failure (#166).
+
+        The harness guard around ``sim.capture()``/``record_action_image``
+        catches exceptions so a failure never crashes the episode; this
+        is the artifact-side counterpart, appending a
+        ``post_action_image_failed`` event (sanitized via ``_append``)
+        carrying the reason and counting it for
+        ``counts.post_action_image_failures`` in the summary -- archived
+        runs can then distinguish capture-failed from feature-inactive.
+        Contract: ``record_post_action_image_failure(turn, batch_index,
+        error) -> dict`` where ``error`` is the caught exception (or a
+        plain message). Never raises: an event-append failure is noted
+        as ``event_error`` on the returned refs; returns ``{}`` when
+        disabled/finished/closed (nothing is counted then).
+        """
+        if not self.is_enabled or self._finished or self._events.closed:
+            return {}
+        if isinstance(error, BaseException):
+            error_type: Any = type(error).__name__
+            message = str(error)
+        else:
+            error_type = None
+            message = str(error)
+        refs: dict[str, Any] = {
+            "turn": turn,
+            "batch_index": batch_index,
+            "stage": "post_action",
+            "error_type": error_type,
+            "error": message,
+        }
+        self._post_action_image_failures.append(refs)
+        try:
+            self._append("post_action_image_failed", turn, refs)
+        except Exception as exc:
+            refs["event_error"] = f"{type(exc).__name__}: {exc}"
+        return refs
+
     def record_simulator(self, simulator: Any) -> dict[str, Any]:
         """Complete the manifest's simulator keys from the constructed backend.
 
@@ -775,6 +815,7 @@ class RunLogger:
                 "accepted_actions": self.accepted_actions,
                 "rejected_decisions": self.rejected_decisions,
                 "post_action_images": self._post_action_image_count,
+                "post_action_image_failures": len(self._post_action_image_failures),
                 "synthesized_model_events": self._synthesized_model_events,
             },
             "cost": self._cost_summary(),
@@ -901,6 +942,11 @@ class RunLogger:
             lines.append(
                 f"- Synthesized model events (no intent trace; system_prompt null by design): "
                 f"{counts.get('synthesized_model_events')}")
+        if counts.get("post_action_image_failures"):
+            lines.append(
+                f"- Post-action image failures (capture/record failed; "
+                f"post_action_image_failed events in events.jsonl): "
+                f"{counts.get('post_action_image_failures')}")
         lines += [
             "",
             "## Cost and usage",
@@ -987,6 +1033,9 @@ class NullRunLogger:
         return None
 
     def record_action_image(self, turn, batch_index, frame):
+        return {}
+
+    def record_post_action_image_failure(self, turn, batch_index, error):
         return {}
 
     def record_simulator(self, simulator):

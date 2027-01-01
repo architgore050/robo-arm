@@ -966,6 +966,21 @@ def run_episode(
                             record_image(turn, index, sim.capture())
                         except Exception as exc:
                             print(f"warning: post-action image capture failed: {exc}")
+                            # Persist the failure to the run artifacts
+                            # (#166), not stdout only: a guarded optional
+                            # logger method (loggers predating it keep the
+                            # stdout-only warning), itself guarded so a
+                            # recording failure never crashes the episode
+                            # or disables the logger.
+                            record_failure = getattr(
+                                logger, "record_post_action_image_failure", None)
+                            if callable(record_failure):
+                                try:
+                                    record_failure(turn, index, exc)
+                                except Exception as failure_exc:
+                                    print(
+                                        "warning: post-action image failure "
+                                        f"recording failed: {failure_exc}")
                         finally:
                             recording_total_s += time.perf_counter() - image_started
                 print(
