@@ -1,14 +1,24 @@
 """Artifact and matrix tests for live model evaluation (no network calls)."""
+import contextlib
+import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from dataclasses import dataclass
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 
 import numpy as np
 
-from benchmarks.live_evaluation import EpisodeArtifacts, _safe_component, _termination_category, run_live_matrix
+from benchmarks.live_evaluation import (
+    EpisodeArtifacts, _matrix_estimate, _safe_component, _termination_category,
+    main as live_main, run_live_matrix,
+)
+from benchmarks.model_catalog import ModelCandidate
+from roboarm.settings import MODEL, ModelRequestPolicy, model_request_policy
 from roboarm.types import Action, ActionResult
 
 
@@ -350,6 +360,47 @@ class LiveEvaluationTests(unittest.TestCase):
             self.assertEqual(result["outcome"], {"outcome_kind": "max_turns_exhausted"})
             self.assertEqual(by_model["returned-model"].termination, "inference_timeout")
 
+    def test_matrix_rejects_unknown_modality_labels_without_artifacts(self):
+        runner = Mock(return_value={"success": True})
+        for label in ("not_rgb_at_all", "rgb", "image", "RGB+sensor_summary",
+                      "rgb+sensor_summary ", ""):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tempdir:
+                root = Path(tempdir) / "artifacts"
+                with self.assertRaisesRegex(ValueError, "unsupported input modality"):
+                    run_live_matrix(
+                        models=("m1",), scenarios=("two_object_sort",), seeds=(0,),
+                        artifact_root=root, episode_runner=runner,
+                        task_factory=lambda s, seed: "test",
+                        modality_by_model={"m1": label},
+                    )
+                self.assertEqual(runner.call_count, 0)
+                self.assertFalse(root.exists())
+
+    def test_matrix_known_text_label_honors_require_flag_but_unknown_still_fails(self):
+        calls = []
+
+        def runner(**kwargs):
+            calls.append(kwargs)
+            return {"success": True}
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with patch("benchmarks.live_evaluation.REQUIRE_IMAGE_INPUT", False):
+                report = run_live_matrix(
+                    models=("m1",), scenarios=("two_object_sort",), seeds=(0,),
+                    artifact_root=Path(tempdir) / "ok", episode_runner=runner,
+                    task_factory=lambda s, seed: "test",
+                    modality_by_model={"m1": "sensor_summary_only"},
+                )
+                self.assertEqual(len(report.episodes), 1)
+                self.assertFalse(calls[-1]["include_image"])
+                with self.assertRaisesRegex(ValueError, "unsupported input modality"):
+                    run_live_matrix(
+                        models=("m1",), scenarios=("two_object_sort",), seeds=(0,),
+                        artifact_root=Path(tempdir) / "bad", episode_runner=runner,
+                        task_factory=lambda s, seed: "test",
+                        modality_by_model={"m1": "not_rgb_at_all"},
+                    )
+
     def test_rejects_empty_matrix_or_missing_modality(self):
         with tempfile.TemporaryDirectory() as tempdir:
             for kwargs in (
@@ -366,6 +417,242 @@ class LiveEvaluationTests(unittest.TestCase):
                     artifact_root=Path(tempdir) / "text-only", episode_runner=lambda **kw: {"success": True},
                     task_factory=lambda s, seed: "test", modality_by_model={"text-only": "sensor_summary_only"},
                 )
+
+
+def _candidate(model_id, *, image=True, input_price=0.0, output_price=0.0):
+    return ModelCandidate(model_id, model_id,
+                          ("text", "image/png") if image else ("text",),
+                          True, input_price, output_price)
+
+
+class LiveMainDiscoveryTests(unittest.TestCase):
+    """main() discovery guard (#51) and, later in this file, #52/#50 pins."""
+
+    def _run_main(self, argv, *, discovered=(), discovery_exc=None):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        matrix = Mock(return_value=SimpleNamespace(
+            success_rate_by_model={}, metrics_by_model_scenario={}, episodes=(), run_id="test"))
+        discover = Mock(side_effect=discovery_exc) if discovery_exc is not None \
+            else Mock(return_value=discovered)
+        code = None
+        with patch("benchmarks.model_catalog.discover_free_models", discover), \
+                patch("benchmarks.live_evaluation.run_live_matrix", matrix), \
+                patch.object(sys, "argv", argv), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                live_main()
+            except SystemExit as exc:
+                code = exc.code
+        return SimpleNamespace(code=code, stdout=stdout.getvalue(), stderr=stderr.getvalue(),
+                               matrix=matrix, discover=discover)
+
+    @staticmethod
+    def _discovery_errors():
+        try:
+            json.loads(b"{")
+        except json.JSONDecodeError as exc:
+            decode_error = exc
+        return [
+            ("URLError", URLError("Name or service not known")),
+            ("HTTPError", HTTPError("https://opencode.ai/inference/go/v1/models", 503,
+                                     "Service Unavailable", {}, None)),
+            ("TimeoutError", TimeoutError("timed out")),
+            ("JSONDecodeError", decode_error),
+        ]
+
+    def test_discovery_failure_degrades_explicit_muse_runs(self):
+        for name, exc in self._discovery_errors():
+            for argv in (["prog", "--include-muse"], ["prog", "--model", "muse-ember-1.1"]):
+                with self.subTest(error=name, argv=argv):
+                    result = self._run_main(argv, discovery_exc=exc)
+                    self.assertIsNone(result.code)
+                    self.assertEqual(result.matrix.call_count, 1)
+                    self.assertEqual(result.matrix.call_args.kwargs["models"],
+                                     ["muse-ember-1.1:rgb"])
+                    self.assertIn("live catalog discovery failed", result.stderr)
+                    self.assertIn(name, result.stderr)
+
+    def test_discovery_failure_without_explicit_models_is_infrastructure_error(self):
+        for name, exc in self._discovery_errors():
+            with self.subTest(error=name):
+                result = self._run_main(["prog"], discovery_exc=exc)
+                self.assertEqual(result.code, 2)
+                self.assertEqual(result.matrix.call_count, 0)
+                self.assertIn("infrastructure unavailable", result.stderr)
+                self.assertIn(name, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn("worst_case_time_h", result.stdout)
+
+    def test_discovery_failure_makes_explicit_free_model_unverifiable(self):
+        exc = URLError("Name or service not known")
+        for argv in (["prog", "--model", "some-free"],
+                     ["prog", "--model", "muse-ember-1.1", "--model", "some-free"]):
+            with self.subTest(argv=argv):
+                result = self._run_main(argv, discovery_exc=exc)
+                self.assertEqual(result.code, 2)
+                self.assertEqual(result.matrix.call_count, 0)
+                self.assertIn("cannot be verified", result.stderr)
+                self.assertIn("catalog unavailable", result.stderr)
+                self.assertIn("some-free", result.stderr)
+                self.assertNotIn("is not a current free model", result.stderr)
+
+    def test_empty_catalog_controls_have_no_degradation_warning(self):
+        for argv in (["prog", "--include-muse"], ["prog", "--model", "muse-ember-1.1"]):
+            with self.subTest(argv=argv):
+                result = self._run_main(argv, discovered=())
+                self.assertIsNone(result.code)
+                self.assertEqual(result.matrix.call_args.kwargs["models"],
+                                 ["muse-ember-1.1:rgb"])
+                self.assertNotIn("live catalog discovery failed", result.stderr)
+        result = self._run_main(["prog"], discovered=())
+        self.assertEqual(result.code, 2)
+        self.assertIn("returned no active free image-capable chat models", result.stderr)
+        result = self._run_main(["prog", "--model", "some-free"], discovered=())
+        self.assertEqual(result.code, 2)
+        self.assertIn("is not a current free model", result.stderr)
+
+    def test_explicit_text_only_free_model_reports_text_only_not_absent(self):
+        discovered = (_candidate("free-text", image=False), _candidate("free-image"))
+        result = self._run_main(["prog", "--model", "free-text"], discovered=discovered)
+        self.assertEqual(result.code, 2)
+        self.assertEqual(result.matrix.call_count, 0)
+        self.assertIn("is text-only", result.stderr)
+        self.assertIn("free-text", result.stderr)
+        self.assertNotIn("is not a current free model", result.stderr)
+
+        result = self._run_main(["prog", "--model", "free-image"], discovered=discovered)
+        self.assertIsNone(result.code)
+        self.assertEqual(result.matrix.call_args.kwargs["models"], ["free-image"])
+        self.assertEqual(result.matrix.call_args.kwargs["modality_by_model"],
+                         {"free-image": "rgb+sensor_summary"})
+
+    def test_discovery_success_filters_text_only_from_default_enrollment(self):
+        discovered = (_candidate("free-image"), _candidate("free-text", image=False))
+        result = self._run_main(["prog", "--include-muse"], discovered=discovered)
+        self.assertIsNone(result.code)
+        self.assertEqual(result.matrix.call_args.kwargs["models"],
+                         ["free-image", "muse-ember-1.1:rgb"])
+
+
+    def test_matrix_estimate_uses_injected_policy(self):
+        policy = ModelRequestPolicy(timeout_seconds=10, max_attempts=2,
+                                    backoff_base_seconds=1, backoff_max_seconds=8)
+        self.assertEqual(policy.worst_case_seconds, 21.0)
+        estimate = _matrix_estimate(model_count=2, scenario_count=7, seed_count=3,
+                                    max_turns=12, policy=policy)
+        self.assertEqual(estimate["episodes_per_model"], 21)
+        self.assertEqual(estimate["episodes"], 42)
+        self.assertEqual(estimate["max_policy_calls"], 504)
+        self.assertEqual(estimate["max_attempts"], 1008)
+        self.assertEqual(estimate["worst_case_seconds_per_turn"], 21.0)
+        self.assertEqual(estimate["worst_case_seconds"], 10584)
+
+    def test_matrix_estimate_defaults_match_live_policy(self):
+        policy = model_request_policy()
+        estimate = _matrix_estimate(model_count=1, scenario_count=7, seed_count=3,
+                                    max_turns=12, policy=policy)
+        self.assertEqual(estimate["episodes_per_model"], 21)
+        self.assertEqual(estimate["episodes"], 21)
+        self.assertEqual(estimate["max_policy_calls"], 252)
+        self.assertEqual(estimate["max_attempts"], 756)
+        self.assertEqual(estimate["worst_case_seconds"], 46116)
+        self.assertAlmostEqual(estimate["worst_case_seconds"] / 3600, 12.81)
+        estimate15 = _matrix_estimate(model_count=15, scenario_count=7, seed_count=3,
+                                      max_turns=12, policy=policy)
+        self.assertEqual(estimate15["episodes"], 315)
+        self.assertEqual(estimate15["max_attempts"], 11340)
+        self.assertAlmostEqual(estimate15["worst_case_seconds"] / 3600, 192.15)
+
+    def test_default_enrollment_over_cap_is_gated_before_matrix(self):
+        discovered = tuple(_candidate(f"free-{suffix}") for suffix in "abcd")
+        result = self._run_main(["prog"], discovered=discovered)
+        self.assertEqual(result.code, 2)
+        self.assertEqual(result.matrix.call_count, 0)
+        self.assertIn("models=4", result.stdout)
+        self.assertIn("episodes=84", result.stdout)
+        self.assertIn("max_policy_calls=1008", result.stdout)
+        self.assertIn("worst_case_time_h=", result.stdout)
+        for suffix in "abcd":
+            self.assertIn(f"free-{suffix}", result.stderr)
+        self.assertIn("--max-models", result.stderr)
+        self.assertIn("--yes", result.stderr)
+
+    def test_cap_bypasses_run_matrix(self):
+        cases = [
+            (["prog", "--yes"], 4),
+            (["prog", "--max-models=4"], 4),
+            (["prog", "--max-models=1", "--yes"], 4),
+            (["prog"], 3),
+        ]
+        for argv, count in cases:
+            with self.subTest(argv=argv, count=count):
+                discovered = tuple(_candidate(f"free-{suffix}") for suffix in "abcd"[:count])
+                result = self._run_main(argv, discovered=discovered)
+                self.assertIsNone(result.code)
+                self.assertEqual(result.matrix.call_count, 1)
+
+    def test_max_models_validation_precedes_discovery(self):
+        result = self._run_main(["prog", "--max-models=0"],
+                                discovered=(_candidate("free-a"),))
+        self.assertEqual(result.code, 2)
+        self.assertEqual(result.discover.call_count, 0)
+        self.assertEqual(result.matrix.call_count, 0)
+
+    def test_explicit_models_bypass_cap(self):
+        discovered = tuple(_candidate(f"free-{suffix}") for suffix in "abcde")
+        argv = ["prog"] + [item for suffix in "abcde" for item in ("--model", f"free-{suffix}")]
+        result = self._run_main(argv, discovered=discovered)
+        self.assertIsNone(result.code)
+        self.assertEqual(result.matrix.call_count, 1)
+        self.assertIn("enrollment=explicit", result.stdout)
+
+        result = self._run_main(["prog", "--model", MODEL],
+                                discovered=tuple(_candidate(f"free-{s}") for s in "abcd"))
+        self.assertIsNone(result.code)
+        self.assertEqual(result.matrix.call_count, 1)
+
+    def test_include_muse_counts_toward_cap(self):
+        discovered = tuple(_candidate(f"free-{suffix}") for suffix in "abc")
+        result = self._run_main(["prog", "--include-muse"], discovered=discovered)
+        self.assertEqual(result.code, 2)
+        self.assertEqual(result.matrix.call_count, 0)
+        self.assertIn(MODEL, result.stderr)
+        for suffix in "abc":
+            self.assertIn(f"free-{suffix}", result.stderr)
+
+        discovered = tuple(_candidate(f"free-{suffix}") for suffix in "ab")
+        result = self._run_main(["prog", "--include-muse"], discovered=discovered)
+        self.assertIsNone(result.code)
+        self.assertEqual(result.matrix.call_count, 1)
+
+    def test_estimate_prints_prices_without_fabricated_total(self):
+        discovered = (_candidate("free-a"), _candidate("free-b"))
+        result = self._run_main(["prog", "--include-muse"], discovered=discovered)
+        self.assertIsNone(result.code)
+        self.assertIn("models=3", result.stdout)
+        self.assertIn("episodes_per_model=21", result.stdout)
+        self.assertIn("worst_case_seconds_per_turn=183", result.stdout)
+        self.assertIn("worst_case_time_s=138348", result.stdout)
+        self.assertIn("worst_case_time_h=", result.stdout)
+        self.assertIn("enrollment=default", result.stdout)
+        self.assertIn("catalog_status=ok", result.stdout)
+        lines = result.stdout.splitlines()
+        free_line = next(line for line in lines if line.startswith("candidate=free-a "))
+        self.assertIn("input_price=0 ", free_line + " ")
+        self.assertIn("output_price=0", free_line)
+        muse_line = next(line for line in lines if line.startswith("candidate=muse-ember-1.1:rgb "))
+        self.assertIn("input_price=0.07", muse_line)
+        self.assertIn("output_price=0.35", muse_line)
+        self.assertIn("paid_allowance_tokens_unknown=true", muse_line)
+        self.assertNotIn("$", result.stdout)
+
+    def test_degraded_discovery_estimates_single_muse_model(self):
+        result = self._run_main(["prog", "--include-muse"],
+                                discovery_exc=URLError("Name or service not known"))
+        self.assertIsNone(result.code)
+        self.assertIn("models=1", result.stdout)
+        self.assertIn("catalog_status=unavailable-degraded", result.stdout)
+        self.assertIn("worst_case_time_s=46116", result.stdout)
 
 
 if __name__ == "__main__":

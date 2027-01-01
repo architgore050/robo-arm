@@ -14,8 +14,10 @@ from pathlib import Path
 import platform
 import math
 import subprocess
+import sys
 import time
 import uuid
+from http.client import HTTPException
 from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import urlparse
 
@@ -35,7 +37,12 @@ from roboarm.settings import (
     MODEL_OUTPUT_PRICE,
     MODEL_STRUCTURED_OUTPUT,
     REQUIRE_IMAGE_INPUT,
+    model_request_policy,
 )
+
+IMAGE_INPUT_MODALITY = "rgb+sensor_summary"
+TEXT_INPUT_MODALITIES = frozenset({"text", "sensor_summary_only"})
+_KNOWN_INPUT_MODALITIES = TEXT_INPUT_MODALITIES | {IMAGE_INPUT_MODALITY}
 
 
 def _json_default(value: Any) -> Any:
@@ -361,8 +368,11 @@ def run_live_matrix(
     The same scenario, seed, variation, and task are passed to every model.
     Each pair receives a fresh session ID. Exceptions are recorded as failed
     episodes and, by default, do not prevent the remaining matrix from running.
-    ``modality_by_model`` values are explicit labels such as ``text`` or
-    ``rgb+sensor_summary``; ``include_image`` is derived from the label.
+    ``modality_by_model`` values must be exact known labels: the canonical
+    ``rgb+sensor_summary`` image label or a known text label (``text`` /
+    ``sensor_summary_only``); unknown labels are always rejected and text
+    labels are rejected when ``REQUIRE_IMAGE_INPUT``. ``include_image`` is
+    derived by exact equality with the canonical image label.
 
     Termination classification prefers structured ``outcome_kind`` signals
     over error-string fallback, in this precedence: an ``outcome_kind``
@@ -383,9 +393,16 @@ def run_live_matrix(
     missing = [model for model in model_list if model not in modality_by_model]
     if missing:
         raise ValueError(f"missing input modality for models: {missing}")
+    unknown = [(model, modality_by_model[model]) for model in model_list
+               if not isinstance(modality_by_model[model], str)
+               or modality_by_model[model] not in _KNOWN_INPUT_MODALITIES]
+    if unknown:
+        raise ValueError(
+            f"unsupported input modality for models: {unknown}; "
+            f"allowed input modalities: {sorted(_KNOWN_INPUT_MODALITIES)}")
     if REQUIRE_IMAGE_INPUT:
         text_only = [model for model in model_list
-                     if not any(token in modality_by_model[model].lower() for token in ("image", "rgb"))]
+                     if modality_by_model[model] in TEXT_INPUT_MODALITIES]
         if text_only:
             raise ValueError(f"RGB image input is required for VLA evaluation; text-only models: {text_only}")
     structured = structured_output_by_model or {}
@@ -452,7 +469,7 @@ def run_live_matrix(
                         seed=seed,
                         variation_cm=variation_cm,
                         max_turns=max_turns,
-                        include_image="image" in modality.lower() or "rgb" in modality.lower(),
+                        include_image=modality == IMAGE_INPUT_MODALITY,
                         structured_output=structured.get(model, True),
                         session_id=f"roboarm-eval-{run_id}-{uuid.uuid4().hex}",
                         on_observation=artifacts.record_observation,
@@ -505,6 +522,31 @@ def run_live_matrix(
     return report
 
 
+def _matrix_estimate(*, model_count, scenario_count, seed_count, max_turns, policy) -> dict:
+    """Worst-case pre-run estimate from the resolved model-request policy.
+
+    ``policy.worst_case_seconds`` is nominal (every attempt times out at its
+    per-attempt timeout plus backoff ceilings; the socket timeout is not a
+    total deadline) and excludes simulator overhead. No dollar total is
+    computed: tokens-per-call and price units are unknown pre-run, so a
+    future cost estimate would be
+    ``Σ_models calls_m × (in_tokens × input_price + out_tokens × out_price) / unit``
+    once units/token expectations exist; per-candidate prices are instead
+    printed verbatim in ``main()``.
+    """
+    episodes_per_model = scenario_count * seed_count
+    episodes = model_count * episodes_per_model
+    calls = episodes * max_turns
+    return {
+        "episodes_per_model": episodes_per_model,
+        "episodes": episodes,
+        "max_policy_calls": calls,
+        "max_attempts": calls * policy.max_attempts,
+        "worst_case_seconds_per_turn": policy.worst_case_seconds,
+        "worst_case_seconds": calls * policy.worst_case_seconds,
+    }
+
+
 def main() -> None:
     """Paired image-conditioned pilot using catalog-discovered free vision models."""
     from benchmarks.model_catalog import ModelCandidate, discover_free_models
@@ -524,16 +566,44 @@ def main() -> None:
                         help="add image-capable Muse Ember 1.1 (may use paid allowance)")
     parser.add_argument("--model", action="append",
                         help="run an explicit image-capable model ID instead of catalog-discovered free image models")
+    parser.add_argument("--max-models", type=int, default=3,
+                        help="maximum models enrolled from catalog discovery when no --model is given; "
+                             "explicit --model selections are unaffected (default: 3)")
+    parser.add_argument("--yes", action="store_true",
+                        help="acknowledge the printed estimate and run a default enrollment larger than --max-models")
     args = parser.parse_args()
     if args.repeats < 1 or args.max_turns < 1 or not 0 <= args.variation_cm <= 6:
         parser.error("repeats/max-turns must be positive and variation-cm must be in [0, 6]")
+    if args.max_models < 1:
+        parser.error("--max-models must be positive")
 
+    # Preflight: the catalog fetch doubles as the endpoint reachability probe
+    # (DNS/TCP/TLS/HTTP + parseable JSON on the provider host, no extra call).
+    # It does not prove the authenticated inference path accepts calls.
     # VLA capability evaluation requires an image-capable endpoint. Keep the
     # catalog parser broad for reporting, but exclude text-only candidates from
     # every runnable matrix.
-    free_models = tuple(item for item in discover_free_models() if item.supports_image)
+    try:
+        discovered = discover_free_models()
+    except (OSError, ValueError, HTTPException) as exc:
+        discovery_error = exc
+        discovered = ()
+    else:
+        discovery_error = None
+    free_models = tuple(item for item in discovered if item.supports_image)
+    # Unfiltered map for explicit-model verdicts: a known text-only free
+    # model must report "text-only", not "not a current free model".
+    by_id = {item.model_id: item for item in discovered}
+    if discovery_error is not None:
+        if not args.model and not args.include_muse:
+            parser.error(
+                f"live model catalog unavailable ({type(discovery_error).__name__}: {discovery_error}); "
+                f"infrastructure unavailable — retry when the provider is reachable, "
+                f"or use --include-muse to run {MODEL}")
+        print(f"warning: live catalog discovery failed ({type(discovery_error).__name__}: {discovery_error}); "
+              "continuing with explicit models only — catalog preflight did not pass, "
+              "inference calls may fail while the provider is unreachable", file=sys.stderr)
     if args.model:
-        by_id = {item.model_id: item for item in free_models}
         candidates = []
         for model_id in args.model:
             if model_id == MODEL:
@@ -541,6 +611,11 @@ def main() -> None:
                     model_id, MODEL_NAME, tuple(MODEL_INPUT_MODALITIES), MODEL_STRUCTURED_OUTPUT,
                     MODEL_INPUT_PRICE, MODEL_OUTPUT_PRICE,
                 ))
+            elif discovery_error is not None:
+                parser.error(
+                    f"model {model_id!r} cannot be verified: live catalog unavailable "
+                    f"({type(discovery_error).__name__}: {discovery_error}); "
+                    f"use --include-muse for {MODEL} or retry when the catalog is reachable")
             elif model_id in by_id:
                 candidate = by_id[model_id]
                 if not candidate.supports_image:
@@ -562,31 +637,55 @@ def main() -> None:
     model_ids: dict[str, str] = {}
     modalities: dict[str, str] = {}
     structured: dict[str, bool] = {}
+    prices: dict[str, tuple[float, float]] = {}
     for candidate in candidates:
         model_id = candidate.model_id
         if model_id == MODEL:
             label = f"{model_id}:rgb"
             labels.append(label)
             model_ids[label] = model_id
-            modalities[label] = "rgb+sensor_summary"
+            modalities[label] = IMAGE_INPUT_MODALITY
             structured[label] = candidate.structured_output
+            prices[label] = (candidate.input_price, candidate.output_price)
         else:
             labels.append(model_id)
             model_ids[model_id] = model_id
-            modalities[model_id] = "rgb+sensor_summary" if candidate.supports_image else "sensor_summary_only"
+            modalities[model_id] = IMAGE_INPUT_MODALITY
             structured[model_id] = candidate.structured_output
+            prices[model_id] = (candidate.input_price, candidate.output_price)
 
     scenarios = tuple(args.scenario or (
         "two_object_sort", "four_object_clutter", "tall_and_short", "occluded_pair",
         "edge_to_edge", "dense_cluster", "height_variety",
     ))
     seeds = tuple(range(args.seed_start, args.seed_start + args.repeats))
-    max_calls = len(labels) * len(scenarios) * len(seeds) * args.max_turns
+    policy = model_request_policy()
+    estimate = _matrix_estimate(
+        model_count=len(labels), scenario_count=len(scenarios), seed_count=len(seeds),
+        max_turns=args.max_turns, policy=policy)
+    enrollment = "explicit" if args.model else "default"
+    catalog_status = "unavailable-degraded" if discovery_error is not None else "ok"
     print(f"models={len(labels)} scenarios={len(scenarios)} seeds={len(seeds)} "
-          f"max_policy_calls={max_calls} max_turns={args.max_turns}")
+          f"episodes_per_model={estimate['episodes_per_model']} episodes={estimate['episodes']} "
+          f"max_policy_calls={estimate['max_policy_calls']} max_turns={args.max_turns} "
+          f"max_models={args.max_models} enrollment={enrollment} catalog_status={catalog_status}")
+    print(f"estimate_attempts={estimate['max_attempts']} "
+          f"worst_case_seconds_per_turn={estimate['worst_case_seconds_per_turn']:g} "
+          f"worst_case_time_s={estimate['worst_case_seconds']:g} "
+          f"worst_case_time_h={estimate['worst_case_seconds'] / 3600:g} "
+          "(nominal: every turn exhausts all attempts; excludes sim overhead)")
     for label in labels:
+        paid_flag = " paid_allowance_tokens_unknown=true" if model_ids[label] == MODEL else ""
         print(f"candidate={label} api_model={model_ids[label]} input={modalities[label]} "
-              f"structured_output={structured[label]}")
+              f"structured_output={structured[label]} "
+              f"input_price={prices[label][0]:g} output_price={prices[label][1]:g}{paid_flag}")
+
+    if not args.model and len(candidates) > args.max_models and not args.yes:
+        parser.error(
+            f"default enrollment is {len(candidates)} models, exceeding "
+            f"--max-models={args.max_models}: {', '.join(c.model_id for c in candidates)}. "
+            "Re-run with explicit --model <id> per model, a larger --max-models, "
+            "or --yes to acknowledge the estimate above")
 
     def task_factory(scenario: str, seed: int) -> str:
         scene = make_scenario(scenario, seed, args.variation_cm)
