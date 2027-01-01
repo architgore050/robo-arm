@@ -25,8 +25,13 @@ from typing import Any, Mapping
 
 import numpy as np
 
-_API_KEY_ENV_FALLBACK = "OPENAI_API_KEY"
-_SECRET_ENV_NAMES = (_API_KEY_ENV_FALLBACK, "OPENCODE_SESSION_ID")
+from .. import settings
+
+# settings is stdlib-only (math/os/dataclasses/pathlib), so importing it here
+# cannot cycle. The provider key env name is read from
+# settings.API_KEY_ENV at use time in _secret_values() (issue #117) rather
+# than copied here, so renaming it there cannot silently diverge.
+_EXTRA_SECRET_ENV_NAMES = ("OPENCODE_SESSION_ID",)
 _SECRET_ENV_HINTS = (
     "API_KEY", "SECRET", "TOKEN", "PASSWORD", "AUTHORIZATION",
     "SESSION", "CREDENTIAL", "PRIVATE",
@@ -69,6 +74,10 @@ _NUMERIC_VALUE_RE = re.compile(r"-?\d+(\.\d+)?")
 # value is likewise bounded to 64 chars so a preserved match never rescans
 # a long token; a value that is actually redacted is extended to the full
 # token end by the scanner (see _credential_assignment_replacement).
+# Keys over 64 chars are not left fail-open (issue #133): the separate
+# long-run rescue below (_redact_long_credential_assignments) redacts them
+# with a single forward scan over maximal key runs instead of by enlarging
+# this bound.
 _CREDENTIAL_ASSIGNMENT_RE = re.compile(
     r"(?P<prefix>\\?[\"']?)"
     r"(?P<key>[A-Za-z][A-Za-z0-9_.\-~]{0,63})"
@@ -79,6 +88,16 @@ _CREDENTIAL_ASSIGNMENT_RE = re.compile(
     r"|(?P<vu>[^\s\"',;&<>\[\]\)}]{1,64}))"
 )
 _UNQUOTED_VALUE_TAIL_RE = re.compile(r"[^\s\"',;&<>\[\]\)}]*")
+# Long-key rescue (issue #133): maximal key-char runs of 65+ chars, their
+# separator, and quoted/unquoted values delimited exactly as in
+# _CREDENTIAL_ASSIGNMENT_RE above.
+_LONG_KEY_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.\-~]{64,}")
+_LONG_KEY_SEP_RE = re.compile(r"\s*([:=])\s*")
+_DOUBLE_QUOTED_VALUE_RE = re.compile(
+    r"(?P<open>\\?\")(?P<value>(?:[^\"\\]|\\(?!\"))*)(?P<close>\\?\")")
+_SINGLE_QUOTED_VALUE_RE = re.compile(
+    r"(?P<open>\\?')(?P<value>(?:[^'\\]|\\(?!'))*)(?P<close>\\?')")
+_UNQUOTED_VALUE_RUN_RE = re.compile(r"[^\s\"',;&<>\[\]\)}]+")
 _AUTHORIZATION_RE = re.compile(
     r"(?i)\b(authorization)(\s*[:=]\s*)"
     r"(?:([A-Za-z][A-Za-z0-9_-]*)\s+)?"
@@ -87,10 +106,13 @@ _AUTHORIZATION_RE = re.compile(
     # the single-token `=` rule re-redact the scheme word on a re-pass.
     r"((?:\[REDACTED\]|[^\s,;\"'<>\[\]\)}]+))"
 )
-# Scheme and username are bounded for the same linearity reason as the
-# credential key above (issue #124); real values are far shorter.
+# Scheme is bounded (issue #124); username is delimiter-bounded only
+# (issue #133): a username scan can only start after a <=32-char scheme
+# plus the `://` anchor, and stops at the next `:@/\s` delimiter, so
+# email-shaped usernames over 64 chars redact without rescanning -- even
+# a 500KB no-colon run is one linear scan (verified by timing probes).
 _URL_USERINFO_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s/:@\"'<>]{1,64}:)([^\s/@\"'<>]+)(@)"
+    r"([A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s/:@\"'<>]+:)([^\s/@\"'<>]+)(@)"
 )
 _CREDENTIAL_PATH_RE = re.compile(
     r"(?i)/(api[-_]?key|credentials|credential|signature|token|secret|"
@@ -99,11 +121,15 @@ _CREDENTIAL_PATH_RE = re.compile(
 
 
 def _secret_values() -> list[str]:
+    # Derived at use time (issue #117), mirroring session.py: a renamed
+    # settings.API_KEY_ENV with no credential hint substring (e.g.
+    # MY_PROVIDER_KEY) is still collected by name.
+    secret_env_names = {settings.API_KEY_ENV, *_EXTRA_SECRET_ENV_NAMES}
     values: set[str] = set()
     for name, value in os.environ.items():
         upper = name.upper()
         if value and len(value) >= 4 and (
-            name in _SECRET_ENV_NAMES or any(hint in upper for hint in _SECRET_ENV_HINTS)
+            name in secret_env_names or any(hint in upper for hint in _SECRET_ENV_HINTS)
         ):
             values.add(value)
     return sorted(values, key=len, reverse=True)
@@ -246,6 +272,82 @@ def _redact_credential_assignments(text: str) -> str:
         parts.append(replacement)
         copied_until = next_index
         cursor = next_index
+    parts.append(text[copied_until:])
+    return _redact_long_credential_assignments("".join(parts))
+
+
+def _redact_long_credential_assignments(text: str) -> str:
+    """Redact values of >64-char secret keys the bounded scanner misses (#133).
+
+    A token-prefixed long key (``token`` + 60 chars + ``=...``) has no
+    64-char match start that both fits the bound and contains the secret
+    substring, so the bounded scanner passes it through. This rescue makes
+    one forward search for maximal key runs of 65+ chars -- each run is
+    examined once, the cursor never moves backwards, and values are taken
+    to the same delimiter bounds as the primary scanner -- so long
+    unspaced tokens and dense separators stay linear (no per-separator
+    backward rescan). Gates mirror _credential_assignment_replacement:
+    secret-shaped key, non-empty value, numeric token-count carve-out,
+    and unquoted-colon shaping. (An exact ``authorization`` key is 13
+    chars, so its deferral to the Authorization rule needs no analogue
+    here at 65+ chars.)
+    """
+    parts: list[str] = []
+    copied_until = 0
+    cursor = 0
+    length = len(text)
+    while True:
+        match = _LONG_KEY_RE.search(text, cursor)
+        if match is None:
+            break
+        key = match.group(0)
+        key_end = match.end()
+        cursor = key_end
+        if not _key_is_secret(key):
+            continue
+        pos = key_end
+        if pos < length and text[pos] == "\\":
+            pos += 1
+        if pos < length and text[pos] in "\"'":
+            pos += 1
+        sep_match = _LONG_KEY_SEP_RE.match(text, pos)
+        if sep_match is None:
+            continue
+        sep = sep_match.group(1)
+        value_start = sep_match.end()
+        quoted_match = (
+            _DOUBLE_QUOTED_VALUE_RE.match(text, value_start)
+            or _SINGLE_QUOTED_VALUE_RE.match(text, value_start)
+        )
+        if quoted_match is not None:
+            value = quoted_match.group("value")
+            content_start = quoted_match.start("value")
+            close_delim = quoted_match.group("close")
+            effective_end = quoted_match.end()
+            quoted = True
+        else:
+            value_match = _UNQUOTED_VALUE_RUN_RE.match(text, value_start)
+            if value_match is None:
+                continue
+            value = value_match.group(0)
+            content_start = value_start
+            close_delim = ""
+            effective_end = value_match.end()
+            quoted = False
+        if not value:
+            continue
+        normalized = _normalize_key(key)
+        if _is_token_count_name(normalized) and _NUMERIC_VALUE_RE.fullmatch(value):
+            cursor = effective_end
+            continue
+        if sep == ":" and not quoted and "-" not in key \
+                and not _is_credential_shaped(value):
+            continue
+        parts.append(text[copied_until:content_start])
+        parts.append(_REDACTED)
+        parts.append(close_delim)
+        copied_until = effective_end
+        cursor = effective_end
     parts.append(text[copied_until:])
     return "".join(parts)
 
