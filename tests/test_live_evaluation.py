@@ -1,5 +1,6 @@
 """Artifact and matrix tests for live model evaluation (no network calls)."""
 import contextlib
+import copy
 import io
 import json
 from pathlib import Path
@@ -147,11 +148,17 @@ class LiveEvaluationTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tempdir:
             artifacts = EpisodeArtifacts(Path(tempdir) / "episode", {"model_id": "fake"})
+            # #140: full deepcopy equality of every caller event, nested
+            # response_message included -- catches reasoning_present
+            # overwrites and nested in-place mutation the old two-key
+            # assertNotIn pin could not see.
+            caller_snapshots = [copy.deepcopy(event) for _name, event, _expected in cases]
             for _name, event, _expected in cases:
                 artifacts.record_model_event(1, event)
-            # Caller dict unmutated: shallow copy, no labels written back.
-            self.assertNotIn("reasoning_format", opaque_event)
-            self.assertNotIn("reasoning_readable", opaque_event)
+            for (name, event, _expected), snapshot in zip(cases, caller_snapshots):
+                with self.subTest(case=name):
+                    self.assertEqual(event, snapshot)
+            self.assertEqual(opaque_event, caller_snapshots[0])
 
             all_rows = [json.loads(line) for line in (Path(tempdir) / "episode" / "events.jsonl").read_text().splitlines()]
             rows = [row for row in all_rows if row["kind"] == "model_request"]
