@@ -12,11 +12,15 @@ Thinking fields are never fabricated: absence is recorded as
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 from typing import Any, Mapping
 
-from .sanitize import sanitize
+from .sanitize import json_default, sanitize
 
 REASONING_KEYS = ("reasoning_content", "reasoning", "thinking", "reasoning_details")
+# Human-text sub-fields inside a reasoning value (a bare string counts too).
+_REASONING_TEXT_KEYS = ("text", "content", "reasoning", "reasoning_content", "thinking")
 
 
 def reasoning_present(message: Any) -> bool:
@@ -26,6 +30,64 @@ def reasoning_present(message: Any) -> bool:
         key in message and message[key] not in (None, "", [], {})
         for key in REASONING_KEYS
     )
+
+
+def reasoning_format(message: Any) -> str | None:
+    """First present reasoning key in ``message`` (or ``None`` when absent)."""
+    if not isinstance(message, Mapping):
+        return None
+    for key in REASONING_KEYS:
+        if key in message and message[key] not in (None, "", [], {}):
+            return key
+    return None
+
+
+def _value_has_text(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, Mapping):
+        return any(
+            isinstance(value.get(key), str) and value.get(key).strip()
+            for key in _REASONING_TEXT_KEYS
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_value_has_text(item) for item in value)
+    return False
+
+
+def reasoning_readable(message: Any) -> bool:
+    """True when any present reasoning value has a human-text field.
+
+    Opaque provider blobs (e.g. ``reasoning_details[i].data`` with no text
+    field) are not readable even though they are captured verbatim in the
+    chat artifact. ``reasoning_format`` names the first present key; this
+    flag is over all present keys (per-key refs stay per-key).
+    """
+    if not isinstance(message, Mapping):
+        return False
+    return any(
+        key in message and message[key] not in (None, "", [], {})
+        and _value_has_text(message[key])
+        for key in REASONING_KEYS
+    )
+
+
+def reasoning_ref(key: str, value: Any, *, stored_in: Any = None) -> dict[str, Any]:
+    """Hash/length reference for one reasoning payload (sanitized first).
+
+    The sha256 is over the canonical JSON serialization of the sanitized
+    value -- exactly the value stored in the chat artifact -- so a reader
+    can recompute it from the chat file. Secrets never enter the ref.
+    """
+    cleaned = sanitize(value)
+    serialized = json.dumps(cleaned, sort_keys=True, default=json_default).encode("utf-8")
+    return {
+        "sha256": hashlib.sha256(serialized).hexdigest(),
+        "length": len(serialized),
+        "format": key,
+        "readable": _value_has_text(cleaned),
+        "stored_in": stored_in,
+    }
 
 
 def _sensor_summary(trace: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -48,10 +110,21 @@ def _object_ids(trace: Mapping[str, Any]) -> list:
     return [o.get("id") for o in objects if isinstance(o, Mapping) and o.get("id") is not None]
 
 
-def _enrich_image_parts(messages: list, image_refs: list[Mapping[str, Any]]) -> None:
-    """Link image message parts to saved PNG refs by sha256, falling back to order."""
+def enrich_image_parts(messages: list, image_refs: list[Mapping[str, Any]]) -> None:
+    """Link image parts to saved PNG refs by sha256 (issue #92 rules).
+
+    - A part carrying a ``png_sha256`` matches only by sha: if that sha is
+      not in the registry the part is left unenriched (no positional guess
+      that could attach another view's PNG).
+    - Positional fallback applies only to parts with no sha, in order,
+      skipping refs already claimed by an earlier part.
+    - Fields (``saved_path``/``view``/dimensions/byte length) are written
+      only when the matched ref actually carries a non-``None`` value --
+      a view whose save failed yields no ``saved_path: null`` entries.
+    """
     by_sha = {ref.get("sha256"): ref for ref in image_refs if ref.get("sha256")}
-    image_index = 0
+    claimed: set[int] = set()
+    positional = 0
     for message in messages:
         if not isinstance(message, Mapping) or message.get("role") != "user":
             continue
@@ -61,21 +134,31 @@ def _enrich_image_parts(messages: list, image_refs: list[Mapping[str, Any]]) -> 
         for part in content:
             if not isinstance(part, dict) or part.get("type") not in ("image_url", "image"):
                 continue
-            ref = by_sha.get(part.get("png_sha256"))
-            if ref is None and image_index < len(image_refs):
-                ref = image_refs[image_index]
-            image_index += 1
+            sha = part.get("png_sha256")
+            ref = by_sha.get(sha) if sha else None
             if ref is not None:
-                part["saved_path"] = ref.get("path")
-                part["view"] = ref.get("view")
-                if part.get("width_px") is None:
-                    part["width_px"] = ref.get("width_px")
-                if part.get("height_px") is None:
-                    part["height_px"] = ref.get("height_px")
-                if part.get("png_sha256") is None:
-                    part["png_sha256"] = ref.get("sha256")
-                if part.get("png_byte_length") is None:
-                    part["png_byte_length"] = ref.get("png_byte_length")
+                claimed.add(id(ref))
+            elif not sha:
+                while positional < len(image_refs) and id(image_refs[positional]) in claimed:
+                    positional += 1
+                if positional < len(image_refs):
+                    ref = image_refs[positional]
+                    positional += 1
+                    claimed.add(id(ref))
+            if ref is None:
+                continue
+            for field, ref_key in (("saved_path", "path"), ("view", "view")):
+                if part.get(field) is None and ref.get(ref_key) is not None:
+                    part[field] = ref.get(ref_key)
+            for field in ("width_px", "height_px", "png_byte_length"):
+                if part.get(field) is None and ref.get(field) is not None:
+                    part[field] = ref.get(field)
+            if part.get("png_sha256") is None and ref.get("sha256") is not None:
+                part["png_sha256"] = ref.get("sha256")
+
+
+# Back-compatible private alias.
+_enrich_image_parts = enrich_image_parts
 
 
 def build_chat_artifact(trace: Mapping[str, Any], *, turn: int | None, call_id: str,
@@ -97,7 +180,7 @@ def build_chat_artifact(trace: Mapping[str, Any], *, turn: int | None, call_id: 
             {"role": "system", "content": trace.get("system_prompt")},
             {"role": "user", "content": [{"type": "text", "text": user_text}]},
         ]
-    _enrich_image_parts(messages, list(image_refs or []))
+    enrich_image_parts(messages, list(image_refs or []))
 
     response_message = trace.get("response_message")
     response_source = "response_message" if isinstance(response_message, Mapping) else None
@@ -126,6 +209,8 @@ def build_chat_artifact(trace: Mapping[str, Any], *, turn: int | None, call_id: 
         "response_message_source": response_source,
         "response_content": trace.get("raw_response"),
         "reasoning_present": has_reasoning,
+        "reasoning_format": reasoning_format(response_message),
+        "reasoning_readable": reasoning_readable(response_message),
         "finish_reason": trace.get("response_finish_reason", trace.get("finish_reason")),
         "response_id": trace.get("response_id"),
         "usage": trace.get("usage"),

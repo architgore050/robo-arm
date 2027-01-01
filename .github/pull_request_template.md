@@ -23,4 +23,6 @@
       `benchmarks/upstream/`, `native-eval*.json`), or caches committed.
 - [ ] Model-evaluation changes label input modality and only rank
       image-capable models in VLA matrices; no live inference was run
-      unless explicitly stated here:
+      unless explicitly stated here: <!-- state model id + modality +
+      paid-allowance note if any live call was made, else write
+      "no live inference run" -->

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from benchmarks.live_evaluation import EpisodeArtifacts, run_live_matrix
+from benchmarks.live_evaluation import EpisodeArtifacts, _safe_component, _termination_category, run_live_matrix
 from roboarm.types import Action, ActionResult
 
 
@@ -85,6 +85,19 @@ class LiveEvaluationTests(unittest.TestCase):
             summary = json.loads(saved.with_suffix(".json").read_text())
             self.assertEqual(summary["auxiliary_cameras"], [])
 
+    def test_safe_component_rejects_dot_segments(self):
+        self.assertEqual(_safe_component(".."), "unnamed")
+        self.assertEqual(_safe_component("."), "unnamed")
+        self.assertEqual(_safe_component(""), "unnamed")
+        self.assertEqual(_safe_component("muse-ember-1.1_rgb"), "muse-ember-1.1_rgb")
+        with tempfile.TemporaryDirectory() as tempdir:
+            run_dir = Path(tempdir) / "run"
+            component = _safe_component("../../x")
+            self.assertNotIn("/", component)
+            self.assertNotIn("\\", component)
+            self.assertNotIn(component, (".", "..", ""))
+            self.assertTrue((run_dir / component).resolve().is_relative_to(run_dir.resolve()))
+
     def test_matrix_pairs_tasks_across_models_and_records_failures(self):
         calls = []
 
@@ -132,6 +145,149 @@ class LiveEvaluationTests(unittest.TestCase):
             self.assertEqual(manifest["model_id"], "vision-api-id")
             self.assertEqual(manifest["input_modality"], "rgb+sensor_summary")
             self.assertNotIn("session_id", manifest)
+
+    def test_termination_category_exact_string_fallback_table(self):
+        budget = ("(per-attempt timeout 60s, nominal worst-case turn budget 183s; "
+                  "per-attempt socket timeouts, not a total deadline)")
+        cases = [
+            (f"RuntimeError: OpenCode vision action request timed out after 3 attempts {budget}: TimeoutError: timed out",
+             "inference_timeout"),
+            (f"RuntimeError: OpenCode vision action request failed after 3 attempts {budget}: "
+             "<urlopen error [Errno -2] Name or service not known>",
+             "provider_transport_error"),
+            (f"RuntimeError: OpenCode vision action request failed after 3 attempts {budget}: "
+             "[Errno 104] Connection reset by peer",
+             "provider_transport_error"),
+            (f"RuntimeError: OpenCode Go vision request failed (HTTP 500) after 3 attempts {budget}",
+             "provider_transport_error"),
+            (f"RuntimeError: OpenCode Go vision request failed (HTTP 400) after 1 attempts {budget}",
+             "provider_transport_error"),
+            ("RuntimeError: model did not complete within 12 observation/action turns",
+             "action_budget_exhausted"),
+            ("RuntimeError: model did not complete within 12 observation/action turns; "
+             "last rejected decision: move failed: IK error",
+             "action_budget_exhausted"),
+            ("RuntimeError: model did not complete within 12 observation/action turns; "
+             "last rejected decision: completion claim rejected: placement not verified",
+             "action_budget_exhausted"),
+            ("RuntimeError: model did not complete within 12 observation/action turns; "
+             "last rejected decision: model returned an invalid action: bad json",
+             "action_budget_exhausted"),
+            ("RuntimeError: model did not complete within 12 observation/action turns; "
+             "last rejected decision: grasp failed: gripper missed",
+             "action_budget_exhausted"),
+            (f"RuntimeError: OpenCode vision action request failed after 3 attempts {budget}: "
+             "[Errno -2] Name or service not known",
+             "provider_transport_error"),
+            (f"RuntimeError: OpenCode vision action request timed out after 3 attempts {budget}: "
+             "[Errno 110] Connection timed out",
+             "inference_timeout"),
+            ("RuntimeError: bad model response", "episode_error"),
+            ("RuntimeError: model returned an invalid action: bad json", "invalid_model_action"),
+            ("RuntimeError: completion claim rejected: placement not verified", "verification_failure"),
+            ("RuntimeError: move failed: IK error", "simulator_action_failure"),
+        ]
+        for error, expected in cases:
+            with self.subTest(error=error):
+                self.assertEqual(_termination_category(error, False), expected)
+        self.assertEqual(_termination_category("RuntimeError: timeout http bad model response", True),
+                         "verified_success")
+
+    def test_structured_exception_outcome_kind_wins_over_error_text(self):
+        budget = ("(per-attempt timeout 60s, nominal worst-case turn budget 183s; "
+                  "per-attempt socket timeouts, not a total deadline)")
+
+        def make_error(text, outcome_kind):
+            exc = RuntimeError(text)
+            exc.outcome_kind = outcome_kind
+            return exc
+
+        failures = {
+            "http-model": make_error(
+                f"OpenCode Go vision request failed (HTTP 503) after 3 attempts {budget}", "http_error"),
+            "timeout-model": make_error(
+                f"OpenCode vision action request failed after 3 attempts {budget}: Connection reset by peer",
+                "timeout"),
+            "transport-model": make_error(
+                f"OpenCode vision action request timed out after 3 attempts {budget}: TimeoutError: timed out",
+                "transport_error"),
+        }
+
+        def episode_runner(**kwargs):
+            raise failures[kwargs["model_id"]]
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            report = run_live_matrix(
+                models=tuple(failures), scenarios=("two_object_sort",), seeds=(0,),
+                artifact_root=tempdir, episode_runner=episode_runner,
+                task_factory=lambda scenario, seed: "same task",
+                modality_by_model={model: "rgb+sensor_summary" for model in failures},
+            )
+            expected = {"http-model": "provider_transport_error", "timeout-model": "inference_timeout",
+                        "transport-model": "provider_transport_error"}
+            self.assertEqual({row.model: row.termination for row in report.episodes}, expected)
+            for row in report.episodes:
+                with self.subTest(model=row.model):
+                    self.assertEqual(row.error, f"RuntimeError: {failures[row.model]}")
+                    result = json.loads((Path(row.artifact_dir) / "result.json").read_text())
+                    self.assertEqual(result["outcome"],
+                                     {"outcome_kind": failures[row.model].outcome_kind})
+
+    def test_retained_attempt_outcome_classifies_unannotated_errors(self):
+        def episode_runner(**kwargs):
+            model = kwargs["model_id"]
+            if model == "ok-model":
+                kwargs["on_request"]({"frame_id": 1, "attempts": 1, "retry_count": 0,
+                                      "attempt_records": [{"outcome": "http_error", "status_code": 503}]})
+                kwargs["on_request"]({"frame_id": 1, "attempts": 1, "retry_count": 0,
+                                      "attempt_records": [{"outcome": "ok", "status_code": 200}]})
+                raise RuntimeError("model did not complete within 12 observation/action turns; "
+                                   "last rejected decision: move failed: IK error")
+            outcome = {"http-model": "http_error", "timeout-model": "timeout"}[model]
+            kwargs["on_request"]({"frame_id": 1, "attempts": 3, "retry_count": 2,
+                                  "attempt_records": [{"outcome": outcome,
+                                                       "status_code": 503 if outcome == "http_error" else None}]})
+            raise RuntimeError("OpenCode vision action request failed after 3 attempts: provider unavailable")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            report = run_live_matrix(
+                models=("http-model", "timeout-model", "ok-model"), scenarios=("two_object_sort",), seeds=(0,),
+                artifact_root=tempdir, episode_runner=episode_runner,
+                task_factory=lambda scenario, seed: "same task",
+                modality_by_model={model: "rgb+sensor_summary"
+                                   for model in ("http-model", "timeout-model", "ok-model")},
+            )
+            self.assertEqual({row.model: row.termination for row in report.episodes},
+                             {"http-model": "provider_transport_error", "timeout-model": "inference_timeout",
+                              "ok-model": "action_budget_exhausted"})
+
+    def test_exception_outcome_kind_beats_retained_attempt_and_string(self):
+        def episode_runner(**kwargs):
+            if kwargs["model_id"] == "returned-model":
+                return {"success": False, "outcome_kind": "timeout"}
+            kwargs["on_request"]({"frame_id": 1, "attempts": 3, "retry_count": 2,
+                                  "attempt_records": [{"outcome": "http_error", "status_code": 503}]})
+            exc = RuntimeError("model did not complete within 12 observation/action turns; "
+                               "last rejected decision: move failed: IK error")
+            exc.outcome_kind = "max_turns_exhausted"
+            raise exc
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            report = run_live_matrix(
+                models=("precedence-model", "returned-model"), scenarios=("two_object_sort",), seeds=(0,),
+                artifact_root=tempdir, episode_runner=episode_runner,
+                task_factory=lambda scenario, seed: "same task",
+                modality_by_model={"precedence-model": "rgb+sensor_summary",
+                                   "returned-model": "rgb+sensor_summary"},
+            )
+            by_model = {row.model: row for row in report.episodes}
+            self.assertEqual(by_model["precedence-model"].termination, "action_budget_exhausted")
+            self.assertEqual(by_model["precedence-model"].error,
+                             "RuntimeError: model did not complete within 12 observation/action turns; "
+                             "last rejected decision: move failed: IK error")
+            result = json.loads((Path(by_model["precedence-model"].artifact_dir) / "result.json").read_text())
+            self.assertEqual(result["outcome"], {"outcome_kind": "max_turns_exhausted"})
+            self.assertEqual(by_model["returned-model"].termination, "inference_timeout")
 
     def test_rejects_empty_matrix_or_missing_modality(self):
         with tempfile.TemporaryDirectory() as tempdir:

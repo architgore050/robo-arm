@@ -38,10 +38,20 @@ class BenchmarkEvaluationTests(unittest.TestCase):
 
     def test_real_single_pair_keeps_episode_details(self):
         report = evaluate_matrix(("two_object_sort",), (0,))
-        self.assertEqual(report.episode_count, 1)
+        episode, task = report.episodes[0], report.tasks[0]
         self.assertEqual(report.episodes[0].scenario, "two_object_sort")
-        self.assertIn(report.episodes[0].detail, report.tasks[0].failure_details + ("grasped, released, and placed within tolerance",))
-        self.assertEqual(len(report.episodes[0].trace), report.episodes[0].action_count)
+        self.assertEqual(episode.seed, 0)
+        self.assertEqual((report.episode_count, report.success_count, report.failure_count), (1, 1, 0))
+        self.assertEqual((task.episode_count, task.success_count, task.failure_count), (1, 1, 0))
+        self.assertEqual(task.failure_details, ())
+        self.assertTrue(episode.success)
+        self.assertTrue(episode.grasped)
+        self.assertTrue(episode.released)
+        self.assertTrue(episode.placed)
+        self.assertTrue(episode.terminated)
+        self.assertEqual(episode.action_count, 6)
+        self.assertEqual(episode.detail, "grasped, released, and placed within tolerance")
+        self.assertEqual(len(episode.trace), episode.action_count)
         serialized = json.dumps(report, default=lambda item: item.__dict__)
         self.assertIn('"accepted"', serialized)
 

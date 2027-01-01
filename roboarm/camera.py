@@ -3,20 +3,23 @@ import time
 
 import numpy as np
 
+from .constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from .types import CameraFrame, CameraInfo
 
 
 class BulletCamera:
     def __init__(self, client_id: int, *, width=320, height=240,
                  eye=(0.45, 0, 1.35), target=(0.45, 0, 0.55), fov_deg=60,
-                 near_m=0.05, far_m=2.0):
+                 near_m=0.05, far_m=2.0,
+                 table_z_m: float = TABLE_Z_M,
+                 workspace_origin_m: tuple[float, float] = WORKSPACE_ORIGIN_M):
         import pybullet as p
         self.p, self.client = p, client_id
         self.width, self.height = width, height
         self.near_m, self.far_m = near_m, far_m
         view = p.computeViewMatrix(eye, target, (0, 1, 0))
         projection = p.computeProjectionMatrixFOV(fov_deg, width / height, near_m, far_m)
-        self.info = CameraInfo(width, height, near_m, far_m, tuple(view), tuple(projection), tuple(eye), tuple(target), fov_deg, 0.625, (0.15, -0.3))
+        self.info = CameraInfo(width, height, near_m, far_m, tuple(view), tuple(projection), tuple(eye), tuple(target), fov_deg, table_z_m, workspace_origin_m)
         self.frame_id = 0
 
     def set_pose(self, eye, target, up=(0, 1, 0)) -> None:

@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
+from .constants import WORKSPACE_ORIGIN_M
+
 
 @dataclass(frozen=True)
 class PlacementVerification:
@@ -32,7 +34,7 @@ def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *,
     p = sim.p
     pos, _ = p.getBasePositionAndOrientation(obj.body_id, physicsClientId=sim.client)
     linear, angular = p.getBaseVelocity(obj.body_id, physicsClientId=sim.client)
-    x_cm, y_cm = (pos[0] - 0.15) * 100, (pos[1] + 0.3) * 100
+    x_cm, y_cm = (pos[0] - WORKSPACE_ORIGIN_M[0]) * 100, (pos[1] - WORKSPACE_ORIGIN_M[1]) * 100
     distance_cm = math.hypot(x_cm - target_xy_cm[0], y_cm - target_xy_cm[1])
     released = sim.held is None and sim._grasp_constraint is None
     at_target = distance_cm <= tolerance_cm

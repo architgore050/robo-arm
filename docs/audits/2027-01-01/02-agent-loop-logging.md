@@ -30,6 +30,14 @@
 
 ---
 
+#### Solution (architect, 2027-01-01) — group G3
+
+Create `STRICT_PLACEMENT_TOLERANCE_CM = 3.0` in `verification.py` (the oracle module owning the default) and adopt it at the harness gate, the explicit `verify_placement` call, and both feedback texts formatted `:g` — byte-identical strings at today’s value, with the sharing pinned behaviourally by a custom-tolerance test. README prose stays literal by documented decision. [full solution](solutions/70.md). First commit of the G3 PR and the single creation point for #23/#53 (ORCHESTRATION.md §4); must read solutions/38.md for the final formats.
+
+#### Solution (architect, 2027-01-01) — group G3
+
+Add one test that patches `harness.make_scenario` to a custom goal (10, 20) and asserts done-rejection feedback discloses “(10, 20)” and not “(54, 8)”, closing the mutation-surviving hardcode gap. Existing default-scene literal pins stay as the native-rendering pins beside it. [full solution](solutions/72.md). Same G3 PR, lands last internally; must read solutions/38.md and 70.md (shared `expected_goal`).
+
 ## MINOR
 
 ### F2 [minor][implementation][confirmed] Prompt gives no grasp-depth rule linking `z_cm` to `height_cm` / fingertip reach
@@ -38,6 +46,10 @@
 - Diagnosis H2 ruled this IN as enabling cause (REPORT.md:146-152): successful closes at `z=5`/`z=6` (R1/R3) vs R2 never below `z=10`; geometry threshold derived at REPORT.md:75-91 (tips enter a 5 cm cube's span only when `z_cm ≲ 8.1`; at `z=10` tips sit ≈1.9 cm above the top).
 - **Consequence:** descent/close depth is improvised per run (diagnosis H8 stochastic variance); premature closes above the object are one sampled decision away at all times.
 - **Fix direction:** add one prompt sentence anchoring grasp z to the perceived `height_cm` (e.g. descend so commanded `z_cm` is at/below `height_cm` before closing, and keep using the last known `height_cm` if the object drops out of the summary at close approach), with geometry numbers validated against the hand model. Regression-test the prompt text pins the rule.
+
+#### Solution (architect, 2027-01-01) — group G2
+
+Make the prompt state explicitly that descend-to-`grasp_z_cm` and close are separate checked steps in separate responses — never batched — with `grasp_z_cm` named authoritative and the `height/2+3.1` gloss demoted to derivation-only. This preserves the PR #69 intent and the post-descend wrist-centring check instead of flipping policy on a legibility fix. [full solution](solutions/78.md). Combined into the G2 PR with #19 (single v4→v5 bump after G1b); must read solutions/19.md.
 
 ### F3 [minor][security][confirmed] Sanitizer misses free-text `key=value` / `key: value` / JSON-in-string / `sig=` secret forms
 
@@ -53,6 +65,10 @@
 - **Consequence:** secrets that reach artifacts via provider error bodies (see #14 — bodies are not yet captured, but any future capture flows through this sanitizer), signed-URL `sig` params, or model/provider free text in exceptions/`raw_response` strings are persisted verbatim in shared run artifacts. The configured API key itself is covered by exact-value scrubbing, which is why this is MINOR not BLOCKING.
 - **Fix direction:** extend `redact_text` with a `key\s*[:=]\s*"?value` pattern for credential-shaped key names (incl. `sig`/`signature`), which also catches JSON-in-string; preserve the narrative carve-outs (`token count is 3` stays, A5-style short alphabetic values stay ambiguous by design). Add probe-style regression cases to `test_run_artifacts.py` alongside the existing `:197` test.
 
+#### Solution (architect, 2027-01-01) — group G4
+
+Extend `redact_text` with one credential vocabulary for free text: `key[:=]value` assignments (including JSON-in-string and `sig` without substring false positives), `Authorization` Basic/raw forms, and URL userinfo/`sig` parameters, applied idempotently after the existing env-exact pass. Dict-key and Bearer handling already work and are untouched. [full solution](solutions/32.md). Lands first in G4 (same writer’s #33 PR follows, reusing the token-count helper — read solutions/33.md), and before #58 consumes these patterns.
+
 ### F4 [minor][implementation][confirmed] Token-usage detail dicts wholesale redacted — cost accounting destroyed in artifacts
 
 - `roboarm/run_logging/sanitize.py:71-74`: `_is_token_count_key` exempts a key only when its value is numeric. Dict-valued usage details (`completion_tokens_details`, `prompt_tokens_details`, `opencode.tokens`) hit the `token` substring rule (`:26-30`, applied `:109`) and become `"[REDACTED]"`.
@@ -60,12 +76,20 @@
 - **Consequence:** per-run artifacts cannot answer cost questions the logging was built for; readers cannot tell logger redaction from provider behaviour (provenance unstated).
 - **Fix direction:** exempt known usage-detail key families (`*_tokens_details`, `tokens` subtrees whose leaves are all numeric counts) by recursing instead of replacing; keep redacting any string leaf. Note provenance in summary rendering.
 
+#### Solution (architect, 2027-01-01) — group G4
+
+Recurse the known `*_tokens_details`/`opencode.tokens` subtrees in counts-only mode — numeric leaves preserved, everything else redacted — instead of wholesale-redacting the dict and losing cached/reasoning/cache breakdowns. Cost aggregation is verified unchanged. [full solution](solutions/33.md). Second sequential PR in G4 after #32 (separate PR by design); must read solutions/32.md and reuse its extracted helper.
+
 ### F5 [minor][implementation][confirmed] Opaque `reasoning_details` blobs stored verbatim twice (events + chat), unreadable for diagnosis
 
 - `roboarm/intent.py:330-334` detects reasoning across `reasoning_content`/`reasoning`/`thinking`/`reasoning_details`; `roboarm/run_logging/chat_history.py:125` stores the full `response_message` verbatim, and `session.py:269-277` copies the whole trace (including `response_message`) into the `model_request` event. Live diagnosis L2: provider returned `reasoning_details[0].data` opaque blobs (5.5k–175k chars, no text field) on 31/31 successful calls; events files 449–527 KB for 8–12 turns.
 - Probe C10/C11 executed with a 4k-char opaque blob: `reasoning_present=True`, blob present in chat JSON **and** counted once in `events.jsonl` + once in `chat/*.json` (2 verbatim copies per call); chat `usage` also shows F4 redaction.
 - **Consequence:** the artifact cannot answer "why z=21?" (diagnosis had to infer from actions), and storage/duplication grows linearly with opaque reasoning size. Fidelity claim in `README.md:62-64` ("full provider response message (all fields…)") is currently honoured — any fix must update that claim deliberately.
 - **Fix direction:** classify reasoning payloads (`reasoning_readable` + decoded text when a text field exists; else store sha256+length+format once, referenced between events/chat). Keep exactly-one-verbatim-copy rule. Update README/session summary wording in the same change.
+
+#### Solution (architect, 2027-01-01) — group G8
+
+Enrich a shallow copy in the benchmark recorder with `reasoning_present`/`reasoning_format`/`reasoning_readable` derived by the existing public `chat_history` helpers, so live-benchmark events carry the same labelling triad as chat artifacts. No reasoning payload is copied, moved, or de-duplicated (that boundary is #58’s). [full solution](solutions/34.md). G8 first PR, before #58 and after #32; must read solutions/58.md — #58 keeps these assignments verbatim.
 
 ### F6 [minor][production-readiness][confirmed] Exhausted transport retries are terminal for the whole episode, not a recoverable turn
 
@@ -82,6 +106,10 @@
 - **Consequence:** `summary.json`/`summary.md` timings understate inference whenever the (common) invalid-action recovery path fires; latency analysis built on these fields (e.g. timeout-policy recalibration) is biased.
 - **Fix direction:** accumulate inference time in the `except` branch too (measure before `reject_turn`). Add a two-turn invalid-then-done timing test.
 
+#### Solution (architect, 2027-01-01) — group G3
+
+Accumulate the harness phase timer in the invalid-action `except RuntimeError` branch before `reject_turn`, so summary `inference_s` includes invalid-action turns (per-attempt and total latencies were already correct). One production line plus an invalid-then-done timing test. [full solution](solutions/36.md). Same G3 PR after #42 (read solutions/42.md); console output unchanged.
+
 ### F8 [minor][security/purity][confirmed] Done-rejection feedback discloses simulator target body ID derived from sim state, bypassing perception
 
 - `roboarm/harness.py:514-520`: on a wrong-object done claim the harness computes `expected_visible_id = f"body-{target.body_id}"` from `sim.objects`/`scene.target_id` and puts `"task target is body-N"` into the feedback string, which `reject_turn` (`:444-451`) appends to `history` → next prompt's `recent_turns`. This is simulator truth injected into model-visible input (cf. skill §3: GT must score episodes, never inform them).
@@ -89,11 +117,19 @@
 - **Consequence:** small but real purity leak — one ID mapping per rejection; also teaches the model to expect body-ID answers rather than task-description grounding. Bounded scope (no coordinates) ⇒ MINOR.
 - **Fix direction:** phrase rejection by task description ("the named object is not the task target; re-identify it from the latest sensor summary") without the expected body ID, or only name IDs already present in the current perceived list.
 
+#### Solution (architect, 2027-01-01) — group G3
+
+Gate the wrong-object done-rejection’s “task target is body-N” clause on the target being in the current observation: visible keeps the disclosed id, occluded/not-in-summary falls back to a generic re-observe/re-identify reason, always keeping the shared expected-goal suffix. The ratified final feedback formats for all four branches are tabulated in the solution §5. [full solution](solutions/38.md). Same G3 PR as #70 (constant-parameterised strings) — must read solutions/70.md; formats in ORCHESTRATION.md §5.
+
 ### F9 [minor][docs-sync/observability][confirmed] Manifest lacks runtime versions and policy provenance (env override vs default)
 
 - `roboarm/run_logging/session.py:521-549` `create_run_logger` manifest: task/model/modalities/scenario/seed/git/endpoint host + `settings.model_request_policy` snapshot (`:46-61`) — no Python/PyBullet versions, no source flag for policy values. Probe E3 executed: manifest keys contain no version fields; policy snapshot has no `source` field. Diagnosis L9 notes the same gap.
 - What works (probe E1/E2): env override `ROBOARM_MODEL_TIMEOUT_SECONDS=7` snapshots `timeout_seconds=7.0, worst_case_seconds=24.0`; invalid value snapshots `{"available": False, "error_type": "ValueError"}` with the offending value absent from the file. Per-turn traces also record the resolved policy (`intent.py:233-237`), which mitigates — but manifest readers still cannot tell defaults from overrides or reproduce the runtime stack.
 - **Fix direction:** add `python_version`, `pybullet_version`, and a `source: "env"|"default"` (per-variable at most) to the policy snapshot; keep the never-leak-value property of E2.
+
+#### Solution (architect, 2027-01-01) — group G5
+
+Add presence-only per-variable `source: "env"|"default"` to the manifest policy snapshot via a new `settings` helper merged by the snapshot, keeping the never-leak-value property and the exact invalid-env error shape. Presence (not value comparison) is what distinguishes explicit-equal-to-default from default. [full solution](solutions/40.md). Same G5 PR as #15+#96, after #64’s session-fallback change — must read solutions/64.md, 15.md, 96.md.
 
 ### F10 [minor][implementation][confirmed] Caller `on_request` callback exceptions propagate through `intent`'s `finally` and crash the episode
 
@@ -101,6 +137,10 @@
 - Probe G executed: successful mocked response + `on_request` raising `RuntimeError("caller callback exploded")` → `choose_actions` raises that `RuntimeError` instead of returning the parsed action. In the harness that text does not start with the invalid-action prefix, so by `:495-496` it is terminal.
 - **Consequence:** a buggy consumer callback (benchmark adapter printing/writing) kills an otherwise healthy episode — inconsistent with the module's own "logging failure must never crash an episode" invariant (`harness.py:356-370`), and it can mask the real model outcome.
 - **Fix direction:** guard the callback invocation (catch, record into trace as `callback_error`, optionally re-surface as warning) in `intent.py` finally and/or harness `_recorder_on_request`; add a test that a raising callback still returns actions.
+
+#### Solution (architect, 2027-01-01) — group G3
+
+Guard both `on_request` layers — intent’s `finally` and the harness recorder — recording `callback_error` in the trace, warning, and preserving the model outcome and in-flight exception identity (`except Exception` only; process-control exceptions still propagate). The harness snapshots the trace before invoking the user callback so a mutating callback cannot rewrite the persisted artifact. [full solution](solutions/42.md). Same G3 PR, internally before #36; must read solutions/36.md, 38.md, 70.md. Its `callback_error` stays events-only (never promoted to chat by #15).
 
 ### F11 [minor][implementation][confirmed] Diagnostic `"fingertips"` are finger-joint origins, not tips — actively misleading at grasp depth
 
@@ -115,6 +155,10 @@
 - **#13 (shape-invalid 200 records `ok`)** — still present. Probe B1: body `{"id":"x","usage":{}}` → `attempt_records=[{attempt:1, outcome:'ok', status_code:200, error:None}]` while raising `model returned an invalid action: 'choices'` (`roboarm/intent.py:270-276` appends `ok` before `body["choices"][0]` at `:325`). Malformed-JSON bodies correctly get `invalid_response` (`:262-269`, test at `test_intent_harness.py:129`) — but probe B3 shows they are **not retried** (1 urlopen call): the re-raise at `:269` exits the retry loop into the invalid-action path. Recorded as residual R1 below; schema fix remains #13's.
 - **#14 (HTTP error bodies not captured)** — still present. Probe B2: mocked 401 with body `{"error":"bad key … quota"}` → record is only `HTTP 401: Unauthorized` (`intent.py:278-289` never reads `exc` body); body absent from trace. Note interaction with F3: if bodies are captured per #14's fix, sanitizer gaps in F3 must be closed first/in the same change.
 - **#15 (grouped residuals)** — all three items still accurate: (1) choice-level fields beyond `message`/`finish_reason` dropped at `intent.py:325-328` (chat stores `finish_reason`/`response_id`/`usage`/`response_message`, `chat_history.py:125-131`; `system_fingerprint`/`logprobs` nowhere); (2) synthesized events still `system_prompt: None` (`harness.py:435`, summary truncated to ids at `:407-409`) — diagnosis confirms 0 occurrences in the 3 live runs; (3) `events.jsonl` flushed per event, never fsynced (`session.py:156-157`).
+#### Solution (architect, 2027-01-01) — group G5
+
+Promote the bounded fingerprint/choice fields into the chat artifact verbatim from the trace, keep synthesized events’ honest `system_prompt: null` but flag them (`synthesized_by_harness` + a summary count), and add best-effort per-event `os.fsync` (events file only) after flush in `RunLogger._append`. [full solution](solutions/15.md). Same G5 PR as #40+#96 (session `finish()` union); must read solutions/40.md, 96.md, and 42.md §2.1.
+
 
 ## Verified sound (with evidence)
 
@@ -132,10 +176,18 @@
 
 - **R1** Malformed-JSON 200 is not retried (probe B3; `intent.py:269` re-raise exits loop) — harness invalid-action recovery mitigates at one-turn cost. Overlaps #13's schema fix area.
 - **R2** Env bounds compose: at operator-set maxima (600 s × 10 attempts + 9 × 600 s backoff ceilings, `settings.py:48-50,124-128`) nominal worst case ≈ 3.2 h/turn despite the anti-hang comment; defaults (183 s) are sound. Operator-explicit, hence residual.
+#### Solution (architect, 2027-01-01) — group G24
+
+Add a combined `MODEL_REQUEST_WORST_CASE_UPPER_BOUND_SECONDS = 600.0` cap rejected in `ModelRequestPolicy.__post_init__`, so per-field maxima cannot compose to ~3.2 h/turn (a 60→600 typo gives 1803 s today vs 183 s default); per-field caps unchanged, stated in the settings comment and `.env.example`, with maxima-composition tests. [full solution](solutions/94.md). Individual PR after G5 (#40); must read solutions/40.md (error-shape consistency) and 53.md (settings region).
+
 - **R3** `session.py:30-43` fallback hardcodes `muse-ember-1.1` etc. if `settings` import fails (pragma no-cover dead path) — duplication risk only on a path that cannot currently trigger.
 - **R4** Events `sensor_summary` re-serialisation ≠ `user_text` bytes (sorted keys at `session.py:156`; diagnosis L9) — authoritative text preserved in `user_text`/`request_messages`, so diagnosis unaffected.
 - **R5** `_enrich_image_parts` order-fallback (`chat_history.py:64-67`) can mislink `saved_path` if sha256 is missing/mismatched; live diagnosis verified 64/64 links, so latent only.
 - **R6** Diagnosis logger gaps not separately filed (all RESIDUAL, see REPORT.md L3–L9): no per-object visibility metrics, images only `pre_action` (no post-action/batch-step), object GT centre+quaternion without AABB/top, no gripper-joint/contact geometry, no cost aggregation in summary, backoff sleeps not a field, console output not teed into artifacts, events-side `chat_request` image parts lack `saved_path`/`view`. F11 covers L1 (the actively misleading one) as MINOR.
+#### Solution (architect, 2027-01-01) — group G5
+
+Tee harness stdout into a `console.log` run artifact via a harness-owned `_Tee` under `redirect_stdout` for the episode (warn-and-continue on file errors, lifetime = episode), and record per-capture diagnostic times (list/count/max) alongside the episode total instead of only scalar `diagnostic_s`. Print contents themselves are unchanged. [full solution](solutions/96.md). Same G5 PR as #15+#40; must read solutions/15.md, 40.md, and 83.md (G6 documents final wording after).
+
 - **R7** Batched gripper-close executes blind between images by design (prompt caution only, `intent.py:151-153`); diagnosis H4 found no instance in 32 calls.
 
 ## Not reviewed / assumptions

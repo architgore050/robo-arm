@@ -5,15 +5,28 @@ from dataclasses import dataclass, replace
 import math
 
 from .camera import BulletCamera
+from .constants import (
+    COLORS,
+    TABLE_Z_M,
+    WORKSPACE_HEIGHT_CM,
+    WORKSPACE_MAX_Z_CM,
+    WORKSPACE_ORIGIN_M,
+    WORKSPACE_WIDTH_CM,
+)
 from .types import Action, ActionResult
 
 
-COLORS = {
-    "blue": ((0.08, 0.22, 0.9, 1), (30, 80, 235)),
-    "red": ((0.9, 0.08, 0.05, 1), (235, 45, 40)),
-    "green": ((0.05, 0.8, 0.12, 1), (30, 200, 70)),
-    "yellow": ((0.95, 0.78, 0.05, 1), (240, 210, 25)),
-}
+def _orientation_error_deg(actual, commanded) -> float:
+    """Angle in degrees ([0, 180]) between two xyzw quaternions."""
+    dot = abs(sum(a * b for a, b in zip(actual, commanded)))
+    return math.degrees(2.0 * math.acos(min(1.0, dot)))
+
+
+def _move_accepted(position_error_m, orientation_error_deg,
+                   position_tolerance_m, orientation_tolerance_deg) -> bool:
+    """Both-gate acceptance for a stepped move (see TableSim.execute)."""
+    return (position_error_m <= position_tolerance_m
+            and orientation_error_deg <= orientation_tolerance_deg)
 
 
 @dataclass
@@ -21,18 +34,23 @@ class SimObject:
     object_id: str
     color: str
     body_id: int
-    x_cm: float
-    y_cm: float
-    height_cm: float
+    spawn_x_cm: float   # workspace cm at spawn; NEVER updated as the body moves —
+    spawn_y_cm: float   # live pose comes from Bullet state / perception estimates
+    height_cm: float    # static body dimension
 
 
 class TableSim:
     """A real 3D rigid-body simulation with sensor output from the simulated camera."""
 
-    width_cm = 60.0
-    height_cm = 60.0
-    table_z = 0.625
+    width_cm = WORKSPACE_WIDTH_CM
+    height_cm = WORKSPACE_HEIGHT_CM
+    table_z = TABLE_Z_M
     move_tolerance_m = 0.02
+    move_max_rounds = 4        # IK rounds per commanded move
+    move_settle_blocks = 3     # 180-step blocks per round (540 steps max/round)
+    move_stall_cm = 0.1        # <0.1 cm improvement over a block/round = stalled
+    min_tip_clearance_cm = 0.2
+    move_orientation_tolerance_deg = 10.0
 
     def __init__(self, objects=None, *, gui: bool = False):
         try:
@@ -58,16 +76,17 @@ class TableSim:
         self.arm_joints = [0, 1, 2, 3, 4, 5, 6]
         self.gripper_joints = [9, 10]
         self.objects: list[SimObject] = []
-        defaults = objects or [("blue-cube", "blue", 35, 16, 5), ("red-cube", "red", 42, 42, 8)]
+        scene_objects = objects if objects is not None else [
+            ("blue-cube", "blue", 35, 16, 5), ("red-cube", "red", 42, 42, 8)]
         self.body_colors: dict[int, str] = {}
-        for name, color, x_cm, y_cm, height_cm in defaults:
+        for name, color, x_cm, y_cm, height_cm in scene_objects:
             bid = self._make_box(color, x_cm, y_cm, height_cm)
             self.objects.append(SimObject(name, color, bid, float(x_cm), float(y_cm), float(height_cm)))
             self.body_colors[bid] = color
         self.held: SimObject | None = None
         self._grasp_constraint: int | None = None
         self._reset_arm()
-        self.camera = BulletCamera(self.client, eye=(0.45, 0, 1.45), target=(0.45, 0, self.table_z), width=320, height=240)
+        self.camera = BulletCamera(self.client, eye=(0.45, 0, 1.45), target=(0.45, 0, self.table_z), width=320, height=240, table_z_m=self.table_z, workspace_origin_m=WORKSPACE_ORIGIN_M)
         self.wrist_camera = BulletCamera(
             self.client,
             eye=(0.0, 0.0, 0.0),
@@ -77,6 +96,8 @@ class TableSim:
             fov_deg=75,
             near_m=0.015,
             far_m=0.8,
+            table_z_m=self.table_z,
+            workspace_origin_m=WORKSPACE_ORIGIN_M,
         )
 
     @classmethod
@@ -90,7 +111,7 @@ class TableSim:
         side = 0.05
         visual = p.createVisualShape(p.GEOM_BOX, halfExtents=(side / 2, side / 2, height_cm / 200), rgbaColor=rgba, physicsClientId=self.client)
         collision = p.createCollisionShape(p.GEOM_BOX, halfExtents=(side / 2, side / 2, height_cm / 200), physicsClientId=self.client)
-        pos = (0.15 + x_cm / 100, -0.3 + y_cm / 100, self.table_z + height_cm / 200)
+        pos = (WORKSPACE_ORIGIN_M[0] + x_cm / 100, WORKSPACE_ORIGIN_M[1] + y_cm / 100, self.table_z + height_cm / 200)
         return p.createMultiBody(baseMass=0.08, baseCollisionShapeIndex=collision, baseVisualShapeIndex=visual, basePosition=pos, physicsClientId=self.client)
 
     def _reset_arm(self):
@@ -138,58 +159,135 @@ class TableSim:
         auxiliary = self.wrist_camera.capture()
         return replace(primary, auxiliary_frames=(auxiliary,))
 
+    def _predicted_min_tip_z_above_table_cm(self, joints) -> float:
+        """Lowest fingertip height (cm above table) at the IK candidate pose.
+
+        Temporarily places the arm joints at the candidate solution and reads the
+        finger-link AABBs (same links/metric as harness GT, PR #73) without
+        stepping; restores the exact prior joint positions AND velocities.
+        """
+        p = self.p
+        saved = [p.getJointState(self.robot, j, physicsClientId=self.client)[:2]
+                 for j in self.arm_joints]
+        try:
+            for j, q in zip(self.arm_joints, joints[:7]):
+                p.resetJointState(self.robot, j, float(q), physicsClientId=self.client)
+            return min((p.getAABB(self.robot, link, physicsClientId=self.client)[0][2]
+                        - self.table_z) * 100 for link in self.gripper_joints)
+        finally:
+            for j, (q, v) in zip(self.arm_joints, saved):
+                p.resetJointState(self.robot, j, q, targetVelocity=v,
+                                  physicsClientId=self.client)
+
     def execute(self, action: Action) -> ActionResult:
         p = self.p
         if action.kind == "move":
             if None in (action.x_cm, action.y_cm, action.z_cm):
                 return ActionResult(False, "move requires x, y, z in workspace cm")
             x, y, z = action.x_cm, action.y_cm, action.z_cm
-            if not (0 <= x <= self.width_cm and 0 <= y <= self.height_cm and 0 <= z <= 30):
-                return ActionResult(False, "target is outside the 60 x 60 x 30 cm workspace")
+            if not (0 <= x <= self.width_cm and 0 <= y <= self.height_cm and 0 <= z <= WORKSPACE_MAX_Z_CM):
+                return ActionResult(False, f"target is outside the {WORKSPACE_WIDTH_CM:g} x {WORKSPACE_HEIGHT_CM:g} x {WORKSPACE_MAX_Z_CM:g} cm workspace")
             # Workspace origin is the front-left table corner; the robot receives metres.
             # The API's z is object-bottom clearance; Panda grasp target sits
-            # near a short cube's vertical center (2 cm below the top).
-            target = (0.15 + x / 100, -0.3 + y / 100, self.table_z + z / 100 - 0.02)
+            # near a short cube's vertical center (2 cm below the top). EE sits
+            # z-2, tips about z-3.1; the per-round guard below rejects predicted
+            # tips <0.2 cm above the table (effective minimum z about 3.3).
+            target = (WORKSPACE_ORIGIN_M[0] + x / 100, WORKSPACE_ORIGIN_M[1] + y / 100, self.table_z + z / 100 - 0.02)
             orientation = p.getQuaternionFromEuler((math.pi, 0, 0))
-            joints = p.calculateInverseKinematics(self.robot, self.ee_link, target, orientation, maxNumIterations=100, residualThreshold=1e-4, physicsClientId=self.client)
-            for j, q in zip(self.arm_joints, joints[:7]):
-                p.setJointMotorControl2(self.robot, j, p.POSITION_CONTROL, targetPosition=q, force=120, maxVelocity=1.5, physicsClientId=self.client)
-            self._step(180)
-            actual = p.getLinkState(self.robot, self.ee_link, computeForwardKinematics=True,
-                                    physicsClientId=self.client)[4]
-            error = math.dist(actual, target)
+            prev_round_err_m = None
+            error = math.inf
+            orientation_error = math.inf
+            for _round in range(self.move_max_rounds):
+                joints = p.calculateInverseKinematics(self.robot, self.ee_link, target, orientation, maxNumIterations=100, residualThreshold=1e-4, physicsClientId=self.client)
+                if len(joints) >= len(self.arm_joints):
+                    try:
+                        min_tip_cm = self._predicted_min_tip_z_above_table_cm(joints)
+                    except Exception as exc:  # fail closed: guard is a safety invariant
+                        return ActionResult(False, f"move rejected: fingertip clearance check failed ({type(exc).__name__}: {exc})")
+                    if min_tip_cm < self.min_tip_clearance_cm:
+                        return ActionResult(False,
+                            f"move rejected before execution: predicted fingertip height {min_tip_cm:.2f} cm "
+                            f"above the table (minimum {self.min_tip_clearance_cm:.2f} cm); increase z_cm")
+                for j, q in zip(self.arm_joints, joints[:7]):
+                    p.setJointMotorControl2(self.robot, j, p.POSITION_CONTROL, targetPosition=q, force=120, maxVelocity=1.5, physicsClientId=self.client)
+                prev_block_err_m = None
+                for _block in range(self.move_settle_blocks):
+                    self._step(180)  # first block == the pre-rounds behaviour
+                    link_state = p.getLinkState(self.robot, self.ee_link, computeForwardKinematics=True,
+                                                physicsClientId=self.client)
+                    error = math.dist(link_state[4], target)
+                    orientation_error = _orientation_error_deg(link_state[5], orientation)
+                    # Both gates must pass; orientation is judged only when
+                    # position passes (position-first detail precedence below).
+                    if _move_accepted(error, orientation_error, self.move_tolerance_m,
+                                      self.move_orientation_tolerance_deg):
+                        return ActionResult(True, f"Panda arm reached target (position error {error * 100:.1f} cm, "
+                                                  f"orientation error {orientation_error:.1f} deg)")
+                    if error <= self.move_tolerance_m:
+                        break  # position passes, orientation fails -> next re-IK round
+                    if prev_block_err_m is not None and (prev_block_err_m - error) * 100 < self.move_stall_cm:
+                        break  # settling stalled -> fresh IK round
+                    prev_block_err_m = error
+                if error <= self.move_tolerance_m:
+                    continue  # orientation-only failure: all rounds before terminal reject
+                if prev_round_err_m is not None and (prev_round_err_m - error) * 100 < self.move_stall_cm:
+                    break  # re-IK stopped helping -> reject below
+                prev_round_err_m = error
             if error > self.move_tolerance_m:
                 return ActionResult(False, f"move failed: end-effector position error {error * 100:.1f} cm exceeds 2.0 cm")
-            return ActionResult(True, f"Panda arm reached target (position error {error * 100:.1f} cm)")
+            return ActionResult(False, f"move failed: end-effector orientation error {orientation_error:.1f} deg "
+                                       f"exceeds {self.move_orientation_tolerance_deg:.1f} deg "
+                                       f"(position error {error * 100:.1f} cm)")
         if action.kind == "gripper" and action.state in ("open", "closed"):
+            if action.state == "closed" and (self.held is not None or self._grasp_constraint is not None):
+                held_id = self.held.object_id if self.held is not None else "an object"
+                return ActionResult(False, f"grasp failed: gripper already holding {held_id}; open the gripper before closing again")
             width = 0.04 if action.state == "open" else 0.0
             for j in self.gripper_joints:
                 p.setJointMotorControl2(self.robot, j, p.POSITION_CONTROL, targetPosition=width, force=40, physicsClientId=self.client)
             self._step(120)
             if action.state == "closed":
                 contacts = p.getContactPoints(bodyA=self.robot, physicsClientId=self.client)
-                touching = {c[2] for c in contacts if c[2] in self.body_colors}
-                self.held = next((o for o in self.objects if o.body_id in touching), None)
-                if self.held is None:
-                    return ActionResult(False, "grasp failed: gripper closed without contacting a scene object")
-                else:
-                    # Contact is required first; then a fixed grasp constraint
-                    # stabilizes the rigid-body grasp against solver jitter.
-                    link = self.ee_link
-                    link_pose = p.getLinkState(self.robot, link, computeForwardKinematics=True, physicsClientId=self.client)
-                    body_pose = p.getBasePositionAndOrientation(self.held.body_id, physicsClientId=self.client)
-                    inv_pos, inv_orn = p.invertTransform(link_pose[4], link_pose[5])
-                    rel_pos, rel_orn = p.multiplyTransforms(inv_pos, inv_orn, body_pose[0], body_pose[1])
-                    self._grasp_constraint = p.createConstraint(self.robot, link, self.held.body_id, -1, p.JOINT_FIXED,
-                        (0, 0, 0), rel_pos, (0, 0, 0), parentFrameOrientation=rel_orn, physicsClientId=self.client)
-                    p.changeConstraint(self._grasp_constraint, maxForce=100, physicsClientId=self.client)
-            else:
+                # PyBullet link index equals joint index for this URDF:
+                # panda_finger_joint1/2 -> links 9/10, hand = 8 (c[3] is linkIndexA).
+                finger_links = set(self.gripper_joints)
+                finger_links_by_body: dict[int, set[int]] = {}
+                for c in contacts:
+                    if c[2] in self.body_colors and c[3] in finger_links:
+                        finger_links_by_body.setdefault(c[2], set()).add(c[3])
+                candidates = [o for o in self.objects if finger_links <= finger_links_by_body.get(o.body_id, set())]
+                if len(candidates) == 0:
+                    return ActionResult(False, "grasp failed: gripper closed without both fingers contacting a single scene object")
+                if len(candidates) > 1:
+                    return ActionResult(False, "grasp failed: gripper closed with both fingers contacting multiple scene objects (ambiguous grasp)")
+                self.held = candidates[0]
+                # Defensive remove-before-create: unreachable after the
+                # already-holding guard above, kept so at most one grasp
+                # constraint can ever exist.
                 if self._grasp_constraint is not None:
                     p.removeConstraint(self._grasp_constraint, physicsClientId=self.client)
                     self._grasp_constraint = None
-                self.held = None
+                # Contact is required first; then a fixed grasp constraint
+                # stabilizes the rigid-body grasp against solver jitter.
+                link = self.ee_link
+                link_pose = p.getLinkState(self.robot, link, computeForwardKinematics=True, physicsClientId=self.client)
+                body_pose = p.getBasePositionAndOrientation(self.held.body_id, physicsClientId=self.client)
+                inv_pos, inv_orn = p.invertTransform(link_pose[4], link_pose[5])
+                rel_pos, rel_orn = p.multiplyTransforms(inv_pos, inv_orn, body_pose[0], body_pose[1])
+                self._grasp_constraint = p.createConstraint(self.robot, link, self.held.body_id, -1, p.JOINT_FIXED,
+                    (0, 0, 0), rel_pos, (0, 0, 0), parentFrameOrientation=rel_orn, physicsClientId=self.client)
+                p.changeConstraint(self._grasp_constraint, maxForce=100, physicsClientId=self.client)
+            else:
+                self._release_grasp()
             return ActionResult(True, "parallel jaw gripper " + action.state)
         return ActionResult(False, "unknown or malformed action")
+
+    def _release_grasp(self) -> None:
+        """Remove the single tracked grasp constraint (if any) and clear held."""
+        if self._grasp_constraint is not None:
+            self.p.removeConstraint(self._grasp_constraint, physicsClientId=self.client)
+            self._grasp_constraint = None
+        self.held = None
 
     def _step(self, count):
         for _ in range(count):

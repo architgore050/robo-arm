@@ -13,7 +13,10 @@ non-empty directory prevents two runs silently mixing into one
 """
 from __future__ import annotations
 
+import copy
 import json
+import numbers
+import platform
 import re
 import subprocess
 import uuid
@@ -22,33 +25,26 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
-from .chat_history import build_chat_artifact
+from .chat_history import (
+    REASONING_KEYS,
+    build_chat_artifact,
+    enrich_image_parts,
+    reasoning_format,
+    reasoning_present as _message_reasoning_present,
+    reasoning_readable,
+    reasoning_ref,
+)
 from .diagnostics import label_diagnostic
 from .media import save_png, save_sensor_npz
 from .sanitize import json_default, sanitize
 
-try:  # settings are plain constants; guard so the infra stays importable alone
-    from ..settings import (
-        API_KEY_ENV,
-        BASE_URL,
-        MODEL,
-        MODEL_INPUT_MODALITIES,
-        MODEL_STRUCTURED_OUTPUT,
-        REQUIRE_IMAGE_INPUT,
-        model_request_policy,
-    )
-except Exception:  # pragma: no cover - settings always present in this repo
-    API_KEY_ENV, BASE_URL, MODEL = "OPENAI_API_KEY", "", "muse-ember-1.1"
-    MODEL_INPUT_MODALITIES, MODEL_STRUCTURED_OUTPUT, REQUIRE_IMAGE_INPUT = frozenset({"text", "image"}), True, True
-    model_request_policy = None
+from .. import settings
 
 
 def _model_request_policy_snapshot() -> dict[str, Any]:
     """Effective request policy for the manifest; never raises, never leaks env values."""
-    if model_request_policy is None:
-        return {"available": False}
     try:
-        policy = model_request_policy()
+        policy = settings.model_request_policy()
     except Exception as exc:  # message may embed the offending env value; record type only
         return {"available": False, "error_type": type(exc).__name__}
     return {
@@ -83,6 +79,12 @@ def task_slug(task: str) -> str:
     return slug or "task"
 
 
+def _safe_path_component(value: Any, *, fallback: str = "unnamed") -> str:
+    """One filename component: alnum/._- kept (else '_'); never '.'/'..'/empty."""
+    cleaned = "".join(c if c.isalnum() or c in "._-" else "_" for c in str(value))
+    return cleaned.strip(".")[:96] or fallback
+
+
 def default_run_dir(task: str, *, base: str | Path = Path("artifacts/runs"),
                     now: datetime | None = None) -> Path:
     """Timestamped default: ``artifacts/runs/<timestamp>-<slug>-<rand6>/``."""
@@ -95,6 +97,71 @@ def _safe_int(value: Any) -> int:
         return int(value or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def _package_version(name: str) -> str | None:
+    try:
+        from importlib import metadata
+        return metadata.version(name)
+    except Exception:
+        return None
+
+
+def _numeric(value: Any) -> float | int | None:
+    """Numeric value or ``None`` (redacted/missing/non-numeric sub-fields)."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    return value
+
+
+# Attempt outcomes the recorder knows how to roll up (unknown outcomes are
+# still counted under their own name when present in attempt_records).
+_KNOWN_ATTEMPT_OUTCOMES = ("ok", "http_error", "timeout", "transport_error", "invalid_response")
+# Precedence when several spellings appear on one record/trace: the
+# intent-trace PR's ``backoff_s_after`` wins over the generic ``backoff_s``.
+_BACKOFF_KEYS = ("backoff_s_after", "backoff_s", "backoff_after_s",
+                 "backoff_before_s", "backoff_seconds")
+_BACKOFF_TRACE_KEYS = ("backoff_s_after", "backoff_s", "total_backoff_s", "backoff_seconds")
+_BACKOFF_SOURCE_LABELS = {
+    "attempt_records": "attempt_records",
+    "trace": "trace",
+    "mixed": "attempt_records and trace",
+}
+_USAGE_REDACTION_NOTE = (
+    "Usage sub-fields recorded as [REDACTED] were redacted by the logger "
+    "sanitizer ([REDACTED] = logger-redacted, not provider-redacted); "
+    "token/allowance totals sum only the numeric values that survived.")
+
+
+def _frame_views(frame: Any) -> list[tuple[str, Any, Any]]:
+    """(view_name, rgb, frame_id) triples for object/mapping/bare-array frames."""
+    def rgb_of(obj: Any) -> Any:
+        if isinstance(obj, Mapping):
+            return obj.get("rgb")
+        rgb = getattr(obj, "rgb", None)
+        if rgb is not None:
+            return rgb
+        # Bare array-like passed directly as the frame.
+        return obj if hasattr(obj, "shape") else None
+
+    def frame_id_of(obj: Any) -> Any:
+        if isinstance(obj, Mapping):
+            return obj.get("frame_id")
+        return getattr(obj, "frame_id", None)
+
+    def aux_of(obj: Any) -> list:
+        if isinstance(obj, Mapping):
+            aux = obj.get("auxiliary_frames") or obj.get("auxiliary") or ()
+        else:
+            aux = getattr(obj, "auxiliary_frames", None) or ()
+        if isinstance(aux, (list, tuple)):
+            return list(aux)
+        return [aux] if aux is not None else []
+
+    views = [("primary_workspace", rgb_of(frame), frame_id_of(frame))]
+    for index, aux in enumerate(aux_of(frame)):
+        views.append((f"wrist_auxiliary_{index}", rgb_of(aux), frame_id_of(aux)))
+    return views
 
 
 class RunLogger:
@@ -114,7 +181,17 @@ class RunLogger:
         for sub in ("images", "sensors", "chat"):
             (self.directory / sub).mkdir(parents=True, exist_ok=True)
         self.events_path = self.directory / "events.jsonl"
-        self.manifest = sanitize(dict(manifest))
+        manifest = dict(manifest)
+        manifest.setdefault("python_version", platform.python_version())
+        manifest.setdefault("pybullet_version", _package_version("pybullet"))
+        # The manifest policy snapshot is resolved at episode start; each
+        # per-turn trace also repeats the resolved values
+        # (request_timeout_seconds/max_attempts/backoff_*), which is the
+        # mitigation for env-override provenance.
+        manifest.setdefault(
+            "timeout_policy_snapshot_source",
+            "resolved_at_start_per_turn_trace_repeats_values")
+        self.manifest = sanitize(manifest)
         _write_json(self.directory / "manifest.json", self.manifest)
         self._event_count = 0
         self._finished = False
@@ -131,6 +208,20 @@ class RunLogger:
         self.accepted_actions = 0
         self.rejected_decisions = 0
         self._model_latency_total_s = 0.0
+        self._post_action_image_count = 0
+        # Cost rollup accumulators (filled from recorded traces in
+        # log_model_call; see _record_cost).
+        self._cost_attempts_total = 0
+        self._cost_attempts_by_outcome: dict[str, int] = {}
+        self._cost_attempts_without_usage = 0
+        self._cost_prompt_tokens: float | int | None = None
+        self._cost_completion_tokens: float | int | None = None
+        self._cost_total_tokens: float | int | None = None
+        self._cost_allowance: float | None = None
+        self._cost_backoff_total_s = 0.0
+        self._cost_backoff_seen = False
+        self._cost_backoff_from_records = False
+        self._cost_backoff_from_trace = False
         self._events = self.events_path.open("w", encoding="utf-8")
         self._append("episode_start", None, {
             "task": self.manifest.get("task"),
@@ -174,7 +265,7 @@ class RunLogger:
         views = payload.pop("views", []) or []
         images: list[dict[str, Any]] = []
         sensor_arrays: dict[str, Any] = {}
-        safe_stage = "".join(c if c.isalnum() or c in "._-" else "_" for c in str(stage))
+        safe_stage = _safe_path_component(stage)
         for index, view in enumerate(views):
             if not isinstance(view, Mapping):
                 continue
@@ -189,8 +280,8 @@ class RunLogger:
             rgb = view.get("rgb")
             if rgb is not None:
                 try:
-                    stem = f"turn-{turn:03d}-{safe_stage}-frame{view_frame_id}-{view_name}" \
-                        if view_frame_id is not None else f"turn-{turn:03d}-{safe_stage}-{view_name}"
+                    stem = f"turn-{turn:03d}-{safe_stage}-frame{_safe_path_component(view_frame_id)}-{_safe_path_component(view_name)}" \
+                        if view_frame_id is not None else f"turn-{turn:03d}-{safe_stage}-{_safe_path_component(view_name)}"
                     rel = f"images/{stem}.png"
                     info = save_png(self.directory / rel, rgb)
                     entry.update({"path": rel, **info})
@@ -204,7 +295,7 @@ class RunLogger:
         sensor_error = None
         if sensor_arrays:
             try:
-                name = f"turn-{turn:03d}-frame{frame_id}-sensors.npz" if frame_id is not None \
+                name = f"turn-{turn:03d}-frame{_safe_path_component(frame_id)}-sensors.npz" if frame_id is not None \
                     else f"turn-{turn:03d}-sensors.npz"
                 save_sensor_npz(self.directory / "sensors" / name, sensor_arrays)
                 sensor_file = f"sensors/{name}"
@@ -254,12 +345,17 @@ class RunLogger:
         if not image_refs and isinstance(frame_id, int):
             image_refs = self._images_by_frame.get(frame_id, [])
 
+        try:
+            self._record_cost(trace)
+        except Exception:  # cost rollup is best-effort; never break logging
+            pass
+
         chat_file = None
         chat_error = None
         chat: dict[str, Any] = {}
         try:
             chat = build_chat_artifact(trace, turn=turn, call_id=call_id, image_refs=image_refs)
-            frame_part = f"-frame{frame_id}" if frame_id is not None else ""
+            frame_part = f"-frame{_safe_path_component(frame_id)}" if frame_id is not None else ""
             chat_rel = f"chat/{turn_label}-call{self._call_count}{frame_part}.json"
             _write_json(self.directory / chat_rel, chat)
             chat_file = chat_rel
@@ -267,15 +363,111 @@ class RunLogger:
             chat_error = f"{type(exc).__name__}: {exc}"
 
         event_payload: dict[str, Any] = dict(trace)
+        response_message = trace.get("response_message")
+        fmt = chat.get("reasoning_format") if chat else reasoning_format(response_message)
+        readable = chat.get("reasoning_readable") if chat else reasoning_readable(response_message)
+        # Reasoning dedupe: the full response_message lives verbatim once in
+        # the chat file; the event carries only hash refs to the reasoning
+        # payloads (all of them, readable or opaque). When the chat write
+        # failed there is no stored copy to reference, so keep verbatim.
+        if chat_file is not None and isinstance(response_message, Mapping):
+            event_message = dict(response_message)
+            for key in REASONING_KEYS:
+                if key in event_message and event_message[key] not in (None, "", [], {}):
+                    event_message[key] = reasoning_ref(
+                        key, event_message[key], stored_in=chat_file)
+            event_payload["response_message"] = event_message
+        # Join chat_request image parts to the saved PNGs (same registry the
+        # chat artifact used). Omit the fields when no image was saved --
+        # never fabricate a path. No chat_request in the trace -> none added.
+        chat_request = trace.get("chat_request")
+        if isinstance(chat_request, Mapping) and isinstance(
+                chat_request.get("messages"), (list, tuple)):
+            if chat and chat.get("request_messages"):
+                messages = copy.deepcopy(chat["request_messages"])
+            else:
+                messages = copy.deepcopy(list(chat_request["messages"]))
+                try:
+                    enrich_image_parts(messages, list(image_refs))
+                except Exception:
+                    messages = list(chat_request["messages"])
+            enriched_request = dict(chat_request)
+            enriched_request["messages"] = messages
+            event_payload["chat_request"] = enriched_request
+        # Chat-build failure must not claim reasoning absent when the event
+        # itself carries it verbatim: fall back to the message/trace flags.
+        present = (
+            bool(chat.get("reasoning_present")) if chat
+            else bool(trace.get("reasoning_present")) or _message_reasoning_present(response_message))
         event_payload.update({
             "call_id": call_id,
             "chat_file": chat_file,
             "chat_error": chat_error,
-            "reasoning_present": bool(chat.get("reasoning_present")) if chat else False,
+            "reasoning_present": present,
+            "reasoning_format": fmt,
+            "reasoning_readable": bool(readable),
             "finish_reason": trace.get("response_finish_reason", trace.get("finish_reason")),
         })
         self._append("model_request", turn, event_payload, diagnostic)
         return {"call_id": call_id, "chat_file": chat_file, "chat_error": chat_error}
+
+    def _record_cost(self, trace: Mapping[str, Any]) -> None:
+        """Roll one trace into the summary cost accumulators (defensive).
+
+        Outcome/backoff counts come from ``attempt_records`` when present;
+        redacted (``[REDACTED]``) or missing usage sub-fields are skipped,
+        never treated as zero-measured.
+        """
+        records = trace.get("attempt_records")
+        records = list(records) if isinstance(records, (list, tuple)) else []
+        n_attempts = len(records) if records else _safe_int(trace.get("attempts"))
+        self._cost_attempts_total += n_attempts
+        call_backoff: float | None = None
+        for record in records:
+            if not isinstance(record, Mapping):
+                continue
+            outcome = record.get("outcome")
+            if isinstance(outcome, str) and outcome:
+                self._cost_attempts_by_outcome[outcome] = (
+                    self._cost_attempts_by_outcome.get(outcome, 0) + 1)
+            for key in _BACKOFF_KEYS:
+                value = _numeric(record.get(key))
+                if value is not None:
+                    call_backoff = (call_backoff or 0.0) + float(value)
+                    break
+        # Track the actual source consumed (issue #91): records preferred
+        # per call, trace-level keys only as that call's fallback.
+        if call_backoff is not None:
+            self._cost_backoff_from_records = True
+        else:
+            for key in _BACKOFF_TRACE_KEYS:
+                value = _numeric(trace.get(key))
+                if value is not None:
+                    call_backoff = float(value)
+                    self._cost_backoff_from_trace = True
+                    break
+        if call_backoff is not None:
+            self._cost_backoff_total_s += call_backoff
+            self._cost_backoff_seen = True
+
+        usage = trace.get("usage") if isinstance(trace.get("usage"), Mapping) else None
+        if not usage:
+            self._cost_attempts_without_usage += n_attempts
+            return
+        for field, attr in (("prompt_tokens", "_cost_prompt_tokens"),
+                            ("completion_tokens", "_cost_completion_tokens"),
+                            ("total_tokens", "_cost_total_tokens")):
+            value = _numeric(usage.get(field))
+            if value is not None:
+                current = getattr(self, attr)
+                setattr(self, attr, value if current is None else current + value)
+        opencode = usage.get("opencode")
+        if isinstance(opencode, Mapping):
+            allowance = _numeric(opencode.get("allowance"))
+            if allowance is not None:
+                self._cost_allowance = (
+                    float(allowance) if self._cost_allowance is None
+                    else self._cost_allowance + float(allowance))
 
     # Backward-compatible callback adapters (frame_id -> turn routing).
     def on_request(self, event: Mapping[str, Any]) -> None:
@@ -302,6 +494,53 @@ class RunLogger:
 
     def on_action_result(self, turn: int, action: Any, result: Any) -> None:
         self.log_action_result(turn, action, result)
+
+    def record_action_image(self, turn: int, batch_index: int, frame: Any) -> dict[str, Any]:
+        """Persist post-action (post-gripper) images for one executed action.
+
+        Contract: ``record_action_image(turn, batch_index, frame) -> dict``
+        where ``frame`` is a ``sim.capture()``-style frame (``rgb`` primary
+        plus ``auxiliary_frames`` wrist views; mappings and bare RGB arrays
+        are also accepted). Writes
+        ``images/turn-NNN-batchK-post_action-{primary_workspace,wrist_auxiliary_i}.png``
+        via the media helpers and always appends an ``action_image`` event
+        carrying the returned refs. Never raises: per-view failures are
+        recorded as ``image_error`` entries and an event-append failure as
+        ``event_error``; returns ``{}`` when disabled/finished/closed.
+        Successfully saved PNGs are counted in ``counts.post_action_images``.
+        (Single reconciled implementation: PR #73 semantics + PR #76
+        view naming/count, per issue #81.)
+        """
+        if not self.is_enabled or self._finished or self._events.closed:
+            return {}
+        views = _frame_views(frame)
+        frame_id = views[0][2] if views else None
+        images: list[dict[str, Any]] = []
+        for view_name, rgb, view_frame_id in views:
+            entry: dict[str, Any] = {"view": view_name, "frame_id": view_frame_id}
+            if rgb is None:
+                entry["image_error"] = "no rgb array on frame"
+            else:
+                try:
+                    rel = (f"images/turn-{int(turn):03d}-batch{int(batch_index)}"
+                           f"-post_action-{_safe_path_component(view_name)}.png")
+                    entry.update({"path": rel, **save_png(self.directory / rel, rgb)})
+                    self._post_action_image_count += 1
+                except Exception as exc:
+                    entry["image_error"] = f"{type(exc).__name__}: {exc}"
+            images.append(entry)
+        refs: dict[str, Any] = {
+            "turn": turn,
+            "batch_index": batch_index,
+            "stage": "post_action",
+            "frame_id": frame_id,
+            "images": images,
+        }
+        try:
+            self._append("action_image", turn, refs)
+        except Exception as exc:
+            refs = {**refs, "event_error": f"{type(exc).__name__}: {exc}"}
+        return refs
 
     def log_rejection(self, turn: int, action: Any, reason: str, *,
                       feedback: str | None = None,
@@ -374,7 +613,9 @@ class RunLogger:
                 "actions_executed": self.actions_executed,
                 "accepted_actions": self.accepted_actions,
                 "rejected_decisions": self.rejected_decisions,
+                "post_action_images": self._post_action_image_count,
             },
+            "cost": self._cost_summary(),
             "timings": {
                 **dict(timings or {}),
                 "wall_seconds": wall_seconds,
@@ -402,10 +643,44 @@ class RunLogger:
             self.close()
         return self._summary
 
+    def _cost_summary(self) -> dict[str, Any]:
+        by_outcome = {
+            outcome: self._cost_attempts_by_outcome.get(outcome, 0)
+            for outcome in _KNOWN_ATTEMPT_OUTCOMES
+        }
+        for outcome in sorted(self._cost_attempts_by_outcome):
+            if outcome not in by_outcome:
+                by_outcome[outcome] = self._cost_attempts_by_outcome[outcome]
+        cost: dict[str, Any] = {
+            "model_requests": self.model_requests,
+            "attempts_total": self._cost_attempts_total,
+            "attempts_by_outcome": by_outcome,
+            "attempts_ok": by_outcome.get("ok", 0),
+            "attempts_http_error": by_outcome.get("http_error", 0),
+            "attempts_timeout": by_outcome.get("timeout", 0),
+            "attempts_transport_error": by_outcome.get("transport_error", 0),
+            "attempts_invalid_response": by_outcome.get("invalid_response", 0),
+            "attempts_without_usage": self._cost_attempts_without_usage,
+            "prompt_tokens": self._cost_prompt_tokens,
+            "completion_tokens": self._cost_completion_tokens,
+            "total_tokens": self._cost_total_tokens,
+            "allowance": (
+                round(self._cost_allowance, 10) if self._cost_allowance is not None else None),
+            "usage_redaction_note": _USAGE_REDACTION_NOTE,
+        }
+        if self._cost_backoff_seen:
+            cost["backoff_total_s"] = round(self._cost_backoff_total_s, 6)
+            cost["backoff_source"] = (
+                "mixed" if (self._cost_backoff_from_records and self._cost_backoff_from_trace)
+                else "attempt_records" if self._cost_backoff_from_records else "trace")
+        return cost
+
     def _render_summary_markdown(self, summary: Mapping[str, Any]) -> str:
         counts = summary.get("counts") or {}
         timings = summary.get("timings") or {}
         verification = summary.get("verification") or {}
+        cost = summary.get("cost") or {}
+        by_outcome = cost.get("attempts_by_outcome") or {}
         lines = [
             "# RoboArm run summary",
             "",
@@ -443,15 +718,42 @@ class RunLogger:
             f"Diagnostic s: {timings.get('diagnostic_s')}  "
             f"Model latency s: {timings.get('total_model_latency_s')}",
             "",
+            "## Cost and usage",
+            "",
+            f"- Model requests: {cost.get('model_requests')}  "
+            f"Attempts total: {cost.get('attempts_total')}  "
+            f"(ok={by_outcome.get('ok', 0)}, http_error={by_outcome.get('http_error', 0)}, "
+            f"timeout={by_outcome.get('timeout', 0)}, "
+            f"transport_error={by_outcome.get('transport_error', 0)}, "
+            f"invalid_response={by_outcome.get('invalid_response', 0)})",
+            f"- Attempts without usage: {cost.get('attempts_without_usage')} "
+            "(attempts on calls whose trace carried no usage -- e.g. timed-out "
+            "generations the provider did not bill/report usage for)",
+            f"- Tokens prompt/completion/total: {cost.get('prompt_tokens')} / "
+            f"{cost.get('completion_tokens')} / {cost.get('total_tokens')} "
+            "(summed over calls where each sub-field was present and numeric)",
+            f"- Allowance (sum of opencode.allowance where present): {cost.get('allowance')}",
+        ]
+        if cost.get("backoff_total_s") is not None:
+            label = _BACKOFF_SOURCE_LABELS.get(cost.get("backoff_source"), "attempt_records")
+            lines.append(f"- Backoff total s (from {label}): {cost['backoff_total_s']}")
+        lines += [
+            f"- Usage redaction: {cost.get('usage_redaction_note')}",
+            "",
             "## How to read this directory",
             "",
             "- `events.jsonl` -- append-only per-turn timeline: observation -> model_request -> "
             "action_result/rejection/verification -> episode_end.",
             "- `chat/` -- exact per-call chat history (system/user messages as sent, image "
             "parts as sha256 references to `images/`, full response message incl. any "
-            "reasoning fields, parsed actions); each `model_request` event links here via `chat_file`.",
-            "- `images/` -- per-turn RGB PNGs (`turn-NNN-<stage>-frameNNNN-<view>.png`); `sensors/` holds "
-            "matching RGB/depth/segmentation `.npz` arrays.",
+            "reasoning fields stored verbatim once here, parsed actions); each "
+            "`model_request` event links here via `chat_file` and carries only a "
+            "sha256/length `reasoning_ref` per reasoning payload in events "
+            "(`reasoning_format`/`reasoning_readable` say which key and whether a "
+            "human-text field exists).",
+            "- `images/` -- per-turn RGB PNGs (`turn-NNN-<stage>-frameNNNN-<view>.png`) plus "
+            "post-action PNGs (`turn-NNN-batchK-post_action-<view>.png`) when recorded; "
+            "`sensors/` holds matching RGB/depth/segmentation `.npz` arrays.",
             "- `manifest.json` -- settings snapshot taken at episode start; `summary.json` -- this "
             "file in machine-readable form.",
             "- Events may carry `diagnostic_ground_truth` (simulator truth, "
@@ -492,6 +794,9 @@ class NullRunLogger:
     def on_action_result(self, *args, **kwargs):
         return None
 
+    def record_action_image(self, turn, batch_index, frame):
+        return {}
+
     def close(self):
         return None
 
@@ -512,8 +817,8 @@ def create_run_logger(directory: str | Path, *, task: str, model_id: str,
     docstring); callers that treat logging as optional should catch and
     fall back to ``NULL_LOGGER``.
     """
-    if model_id == MODEL:
-        modal = sorted(MODEL_INPUT_MODALITIES)
+    if model_id == settings.MODEL:
+        modal = sorted(settings.MODEL_INPUT_MODALITIES)
     elif modalities:
         modal = sorted(str(m) for m in modalities)
     else:
@@ -536,14 +841,14 @@ def create_run_logger(directory: str | Path, *, task: str, model_id: str,
         "goal_xy_cm": list(goal_xy_cm) if goal_xy_cm is not None else None,
         "started_at_utc": datetime.now(timezone.utc).isoformat(),
         "git_revision": _git_revision(),
-        "endpoint_host": urlparse(BASE_URL).hostname,
+        "endpoint_host": urlparse(settings.BASE_URL).hostname,
         "settings": {
-            "default_model": MODEL,
-            "default_model_input_modalities": sorted(MODEL_INPUT_MODALITIES),
-            "default_model_structured_output": MODEL_STRUCTURED_OUTPUT,
-            "require_image_input": REQUIRE_IMAGE_INPUT,
-            "provider_key_env_name": API_KEY_ENV,  # name only; the value is never recorded
-            "endpoint_host": urlparse(BASE_URL).hostname,
+            "default_model": settings.MODEL,
+            "default_model_input_modalities": sorted(settings.MODEL_INPUT_MODALITIES),
+            "default_model_structured_output": settings.MODEL_STRUCTURED_OUTPUT,
+            "require_image_input": settings.REQUIRE_IMAGE_INPUT,
+            "provider_key_env_name": settings.API_KEY_ENV,  # name only; the value is never recorded
+            "endpoint_host": urlparse(settings.BASE_URL).hostname,
             "model_request_policy": _model_request_policy_snapshot(),
         },
     }

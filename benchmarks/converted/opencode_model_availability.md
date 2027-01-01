@@ -24,3 +24,10 @@ The low-token Iceman probe was inconclusive because the provider ended generatio
 - Total inference requests: 8. No full episode was included in this availability check; the separate converted LIBERO smoke is recorded in `libero_agentic_smoke_report.md`.
 
 The public catalog snapshot and model availability can change. Repeat the catalog and response checks before a campaign. Use catalog ID `beam-contributor` or `iceman-contributor-free`, not `beam-contributor-free`.
+
+> **Superseded:** the catalog advice above is a 2026-12-31 snapshot.
+> `beam-contributor` and `iceman-contributor-free` are text-only and are
+> excluded from capability/VLA runs — see
+> [MODEL_EVALUATION](../../docs/MODEL_EVALUATION.md) ("VLA evaluation
+> requires RGB image input"). Do not use either ID as a VLA candidate;
+> repeat the catalog check before any campaign.

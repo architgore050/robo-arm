@@ -3,6 +3,8 @@ import base64
 import hashlib
 import io
 import json
+import os
+import platform
 import struct
 import sys
 import tempfile
@@ -15,9 +17,16 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from roboarm import cli, harness, intent
+from roboarm import cli, harness, intent, settings
 from roboarm.harness import _observation_payload, capture_diagnostic_ground_truth
-from roboarm.run_logging import RunLogger, create_run_logger, default_run_dir, sanitize
+from roboarm.run_logging import (
+    NULL_LOGGER,
+    NullRunLogger,
+    RunLogger,
+    create_run_logger,
+    default_run_dir,
+    sanitize,
+)
 from roboarm.run_logging.media import encode_png
 from roboarm.types import Action, ActionResult, CameraInfo, ObjectEstimate, Observation
 from roboarm.verification import PlacementVerification
@@ -69,8 +78,32 @@ class FakeP:
         positions = {5: (0.35, -0.1, 0.65), 6: (0.55, 0.1, 0.66)}
         return positions[body_id], (0.0, 0.0, 0.0, 1.0)
 
+    def getAABB(self, body, link=-1, physicsClientId=None):
+        if body == 5:
+            return (0.325, -0.125, 0.625), (0.375, -0.075, 0.675)
+        if body == 6:
+            return (0.525, 0.075, 0.625), (0.575, 0.125, 0.695)
+        if link == 11:
+            return (0.34, -0.11, 0.695), (0.36, -0.09, 0.715)
+        # Finger links: true tip (AABB low) sits 5 cm below the joint
+        # origin at z=0.675, unlike the origin itself.
+        return (0.33, -0.12, 0.625), (0.37, -0.08, 0.73)
+
+    def getJointState(self, robot, joint, physicsClientId=None):
+        position = 0.0 if self._sim.held is not None else 0.04
+        return (position,) + (0.0,) * 7
+
+    def invertTransform(self, pos, orn):
+        return tuple(-float(v) for v in pos), orn
+
+    def multiplyTransforms(self, a_pos, a_orn, b_pos, b_orn):
+        return tuple(float(x) + float(y) for x, y in zip(a_pos, b_pos)), a_orn
+
     def getContactPoints(self, bodyA=None, physicsClientId=None):
-        return [(0, 0, 5, 0)] if self._sim.held is not None else []
+        if self._sim.held is None:
+            return []
+        return [(1, self._sim.robot, 5, 9, -1, (0.35, -0.1, 0.65), (0.35, -0.1, 0.66),
+                 (0.0, 0.0, 1.0), 0.0, 10.0) + (0.0,) * 16]
 
 
 class FakeSim:
@@ -92,7 +125,7 @@ class FakeSim:
         self.executed = []
 
     def capture(self):
-        return object()
+        return make_observation(1).frame
 
     def execute(self, action):
         self.executed.append(action)
@@ -118,7 +151,7 @@ def make_choose(plans, calls, trace_mutator=None):
         raw = json.dumps({"plan": str(plan)})
         trace = {
             "model": kwargs.get("model_id"),
-            "prompt_version": "bounded-rgbd-next-action-v2",
+            "prompt_version": "bounded-rgbd-next-action-v4",
             "frame_id": observation.frame.frame_id,
             "input_mode": "rgb_multi_view_plus_sensor_summary",
             "view_count": 2,
@@ -194,6 +227,20 @@ def _image_ref(name, frame):
 
 
 class RunArtifactsTests(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        # Shield every test from ambient ROBOARM_MODEL_* values (shell env or
+        # a CWD .env loaded via setdefault): empty means "use the default".
+        policy_vars = (
+            settings.MODEL_REQUEST_TIMEOUT_ENV,
+            settings.MODEL_REQUEST_MAX_ATTEMPTS_ENV,
+            settings.MODEL_REQUEST_BACKOFF_BASE_ENV,
+            settings.MODEL_REQUEST_BACKOFF_MAX_ENV,
+        )
+        patcher = patch.dict(os.environ, {name: "" for name in policy_vars})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_sanitize_redacts_substring_keys_url_params_and_env_secrets(self):
         with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}):
             cleaned = sanitize({
@@ -330,9 +377,16 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(gt["end_effector"]["workspace_cm"], [20.0, 20.0])
             self.assertEqual(gt["end_effector"]["z_above_table_cm"], 8.0)
             self.assertEqual(gt["end_effector"]["position_error_vs_commanded_cm"], 0.0)
-            self.assertEqual(gt["fingertips"][0]["z_above_table_cm"], 5.0)
+            self.assertEqual(gt["finger_joint_origins"][0]["z_above_table_cm"], 5.0)
+            self.assertEqual(gt["fingertips"][0]["tip_z_above_table_cm"], 0.0)
+            self.assertEqual(gt["fingertips"][0]["z_above_table_cm"], 0.0)
+            self.assertEqual(gt["fingertips"][0]["joint_origin_z_above_table_cm"], 5.0)
+            self.assertEqual(gt["fingertips"][0]["tip_clearance_cm"], -5.0)
+            self.assertEqual(gt["fingertips"][0]["nearest_object_id"], "blue-cube")
             true_blue = next(o for o in gt["objects"] if o["body_id"] == 5)
             self.assertEqual(true_blue["workspace_cm"], [20.0, 20.0])
+            self.assertEqual(true_blue["top_z_above_table_cm"], 5.0)
+            self.assertEqual(true_blue["size_cm"], [5.0, 5.0, 5.0])
 
             model_event = events[2]
             self.assertTrue(model_event["chat_file"])
@@ -416,6 +470,61 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(policy["timeout_seconds"], 5.0)
             self.assertEqual(policy["worst_case_seconds"], 18.0)
 
+    def test_manifest_settings_derive_from_settings_module_at_use_time(self):
+        with tempfile.TemporaryDirectory() as tempdir, \
+                patch.object(settings, "MODEL", "patched-model"), \
+                patch.object(settings, "API_KEY_ENV", "PATCHED_PROVIDER_KEY"), \
+                patch.object(settings, "BASE_URL", "https://patched.example/v1"):
+            directory = Path(tempdir) / "run"
+            create_run_logger(directory, task="pick blue", model_id="patched-model").finish(
+                success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            manifest = json.loads((directory / "manifest.json").read_text())
+            self.assertEqual(manifest["settings"]["default_model"], "patched-model")
+            self.assertEqual(manifest["settings"]["provider_key_env_name"], "PATCHED_PROVIDER_KEY")
+            self.assertEqual(manifest["settings"]["endpoint_host"], "patched.example")
+            self.assertEqual(manifest["endpoint_host"], "patched.example")
+            self.assertEqual(manifest["model_modalities"], sorted(settings.MODEL_INPUT_MODALITIES))
+
+    def test_observation_and_chat_filenames_sanitize_path_components(self):
+        from roboarm.run_logging.session import _safe_path_component
+
+        self.assertEqual(_safe_path_component(".."), "unnamed")
+        self.assertEqual(_safe_path_component("."), "unnamed")
+        self.assertEqual(_safe_path_component(""), "unnamed")
+        self.assertEqual(_safe_path_component("primary_workspace"), "primary_workspace")
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            payload = _observation_payload(make_observation(1))
+            payload["frame_id"] = "../../escape2"
+            payload["views"][0]["view"] = "../../escape1"
+            payload["views"][0]["frame_id"] = "../../escape2"
+            logger.log_observation(1, payload)
+            logger.log_model_call(1, {
+                "model": "muse-ember-1.1", "frame_id": "../../x", "attempts": 1,
+                "retry_count": 0, "raw_response": "{}", "parsed_actions": [], "error": None,
+                "system_prompt": "S", "user_text": "U", "sensor_summary": {"recent_turns": []}})
+            logger.finish(success=False, outcome_kind="terminal_error",
+                          error=RuntimeError("boom"), wall_seconds=0.1)
+
+            run_root = directory.resolve()
+            for written in directory.rglob("*"):
+                if written.is_file():
+                    self.assertTrue(written.resolve().is_relative_to(run_root), written)
+            # Nothing escaped into the temp parent beside the run directory.
+            self.assertEqual([p.name for p in Path(tempdir).iterdir()], ["run"])
+            images = list((directory / "images").glob("*.png"))
+            self.assertTrue(images)
+            for image in images:
+                self.assertTrue(image.resolve().is_relative_to((directory / "images").resolve()))
+            events = load_events(directory)
+            observation_event = next(e for e in events if e["kind"] == "observation")
+            # Filenames are sanitized; the audit trail keeps the raw values.
+            self.assertEqual(observation_event["images"][0]["view"], "../../escape1")
+            self.assertEqual(observation_event["frame_id"], "../../escape2")
+            model_event = next(e for e in events if e["kind"] == "model_request")
+            self.assertTrue((directory / model_event["chat_file"]).resolve().is_relative_to(run_root))
+
     def test_malformed_json_body_records_invalid_response_attempt_in_chat(self):
         response_obj = Mock()
         response_obj.__enter__ = Mock(return_value=response_obj)
@@ -485,11 +594,28 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(
                 [e["kind"] for e in events],
                 ["episode_start", "observation", "model_request", "action_result", "action_result",
-                 "observation", "model_request", "verification", "episode_end"])
+                 "action_image", "observation", "model_request", "verification", "episode_end"])
             self.assertEqual([e["batch_index"] for e in events if e["kind"] == "action_result"], [1, 2])
+            action_image = next(e for e in events if e["kind"] == "action_image")
+            self.assertEqual(action_image["batch_index"], 2)
+            self.assertEqual(action_image["stage"], "post_action")
+            self.assertEqual([i["view"] for i in action_image["images"]],
+                             ["primary_workspace", "wrist_auxiliary_0"])
+            for entry in action_image["images"]:
+                self.assertTrue((directory / entry["path"]).is_file())
+                self.assertIn("batch2-post_action", entry["path"])
             close_event = [e for e in events if e["kind"] == "action_result"][1]
-            self.assertEqual(close_event["diagnostic_ground_truth"]["held_object_id"], "blue-cube")
-            self.assertEqual(close_event["diagnostic_ground_truth"]["contacting_object_ids"], [5])
+            close_gt = close_event["diagnostic_ground_truth"]
+            self.assertEqual(close_gt["held_object_id"], "blue-cube")
+            self.assertEqual(close_gt["contacting_object_ids"], [5])
+            self.assertEqual([j["link"] for j in close_gt["gripper"]["joint_positions"]], [9, 10])
+            self.assertEqual(close_gt["gripper"]["joint_positions"][0]["position_rad"], 0.0)
+            self.assertEqual(close_gt["held_offset"]["object_id"], "blue-cube")
+            self.assertEqual(close_gt["contact_points"][0]["object_body_id"], 5)
+            self.assertEqual(close_gt["contact_points"][0]["contact_position_world_m"],
+                             [0.35, -0.1, 0.66])
+            self.assertEqual(close_gt["finger_joint_origins"][0]["z_above_table_cm"], 5.0)
+            self.assertEqual(close_gt["fingertips"][0]["tip_z_above_table_cm"], 0.0)
             self.assertTrue(all(
                 e["diagnostic_ground_truth"]["not_model_visible"]
                 for e in events if "diagnostic_ground_truth" in e))
@@ -511,8 +637,12 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(summary["task_prompt"], "pick up the blue block and place it at x=54 cm, y=8 cm")
             self.assertEqual(summary["counts"]["turns"], 2)
             self.assertEqual(summary["counts"]["accepted_actions"], 2)
-            self.assertEqual(len(list((directory / "images").glob("turn-001-*.png"))), 2)
+            self.assertEqual(len(list((directory / "images").glob("turn-001-*.png"))), 4)
             self.assertEqual(len(list((directory / "images").glob("turn-002-*.png"))), 2)
+            self.assertEqual(
+                sorted(p.name for p in (directory / "images").glob("*post_action*")),
+                ["turn-001-batch2-post_action-primary_workspace.png",
+                 "turn-001-batch2-post_action-wrist_auxiliary_0.png"])
             self.assertEqual(len(list((directory / "chat").glob("*.json"))), 2)
 
     def test_real_intent_path_chat_artifact_matches_sent_payload_and_saved_pngs(self):
@@ -711,8 +841,10 @@ class RunArtifactsTests(unittest.TestCase):
             directory = Path(tempdir) / "run"
             with fake_episode(plans, trace_mutator=break_trace):
                 with redirect_stdout(io.StringIO()), \
-                        self.assertRaisesRegex(RuntimeError, "after 3 attempts"):
+                        self.assertRaisesRegex(RuntimeError, "after 3 attempts") as raised:
                     harness.run_episode("pick blue", max_turns=3, artifact_dir=directory)
+            self.assertIs(raised.exception, plans[0])
+            self.assertEqual(raised.exception.outcome_kind, "terminal_error")
             summary = json.loads((directory / "summary.json").read_text())
             self.assertEqual(summary["outcome"], "terminal_error")
             self.assertEqual(summary["error_type"], "RuntimeError")
@@ -737,14 +869,32 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertNotIn("finish boom", str(raised.exception))
             self.assertIn("warning: run artifact logging failed", out.getvalue())
 
+    def test_harness_preserves_intent_outcome_kind_annotation(self):
+        annotated = RuntimeError(
+            "OpenCode Go vision request failed (HTTP 503) after 3 attempts "
+            "(per-attempt timeout 60s, nominal worst-case turn budget 183s; "
+            "per-attempt socket timeouts, not a total deadline)")
+        annotated.outcome_kind = "http_error"
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode([annotated]):
+                with redirect_stdout(io.StringIO()), \
+                        self.assertRaises(RuntimeError) as raised:
+                    harness.run_episode("pick blue", max_turns=3, artifact_dir=directory)
+            self.assertIs(raised.exception, annotated)
+            self.assertEqual(raised.exception.outcome_kind, "http_error")
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "terminal_error")
+
     def test_max_turns_exhaustion_is_recorded(self):
         plans = [(Action("gripper", state="closed"),)] * 2
         with tempfile.TemporaryDirectory() as tempdir:
             directory = Path(tempdir) / "run"
             with fake_episode(plans):
                 with redirect_stdout(io.StringIO()), \
-                        self.assertRaisesRegex(RuntimeError, "did not complete within 2"):
+                        self.assertRaisesRegex(RuntimeError, "did not complete within 2") as raised:
                     harness.run_episode("pick blue", max_turns=2, artifact_dir=directory)
+            self.assertEqual(raised.exception.outcome_kind, "max_turns_exhausted")
             summary = json.loads((directory / "summary.json").read_text())
             self.assertEqual(summary["outcome"], "max_turns_exhausted")
             self.assertEqual(summary["counts"]["turns"], 2)
@@ -835,6 +985,604 @@ class RunArtifactsTests(unittest.TestCase):
                     harness.run_episode("pick blue", max_turns=1, artifact_dir=directory,
                                         on_observation=on_observation)
             self.assertEqual(snapshots[0], ["episode_start", "observation"])
+
+    def test_real_sim_diagnostic_reports_true_tip_below_cube_top_at_close(self):
+        from roboarm.sim import TableSim
+
+        sim = TableSim([("blue-cube", "blue", 28, 18, 5), ("red-cube", "red", 42, 42, 8)])
+        try:
+            moved = sim.execute(Action("move", 28, 18, 5))
+            self.assertTrue(moved.accepted, moved.detail)
+            closed = sim.execute(Action("gripper", state="closed"))
+            self.assertTrue(closed.accepted, closed.detail)
+            gt = capture_diagnostic_ground_truth(sim, Action("gripper", state="closed"))
+        finally:
+            sim.close()
+        self.assertTrue(gt["not_model_visible"])
+        self.assertTrue(gt["available"], gt.get("errors"))
+        blue_body = next(o["body_id"] for o in gt["objects"] if o["object_id"] == "blue-cube")
+        blue = next(o for o in gt["objects"] if o["body_id"] == blue_body)
+        self.assertAlmostEqual(blue["top_z_above_table_cm"], 5.0, delta=0.1)
+        self.assertAlmostEqual(blue["size_cm"][2], 5.0, delta=0.1)
+        self.assertAlmostEqual(blue["aabb"]["min_z_above_table_cm"], 0.0, delta=0.1)
+        self.assertEqual(len(gt["fingertips"]), 2)
+        for tip, origin in zip(gt["fingertips"], gt["finger_joint_origins"]):
+            # True tip (AABB low) at z=5 command sits ~1.9 cm above the
+            # table, well below the 5 cm cube top; the joint origin sits
+            # ~7.7 cm above the table and must not be read as the tip.
+            self.assertAlmostEqual(tip["tip_z_above_table_cm"], 1.9, delta=0.6)
+            self.assertAlmostEqual(tip["z_above_table_cm"], tip["tip_z_above_table_cm"], delta=0.001)
+            self.assertAlmostEqual(origin["z_above_table_cm"], 7.7, delta=0.6)
+            self.assertAlmostEqual(tip["joint_origin_z_above_table_cm"], 7.7, delta=0.6)
+            self.assertLess(tip["tip_clearance_vs_objects_cm"]["blue-cube"], -2.5)
+            self.assertAlmostEqual(tip["tip_clearance_cm"],
+                                   tip["tip_clearance_vs_objects_cm"]["blue-cube"], delta=0.001)
+            self.assertEqual(tip["nearest_object_id"], "blue-cube")
+        self.assertEqual(gt["held_object_id"], "blue-cube")
+        self.assertEqual([j["link"] for j in gt["gripper"]["joint_positions"]], [9, 10])
+        for joint in gt["gripper"]["joint_positions"]:
+            self.assertGreaterEqual(joint["position_rad"], 0.0)
+            self.assertLessEqual(joint["position_rad"], 0.04)
+        self.assertEqual(gt["held_offset"]["object_id"], "blue-cube")
+        self.assertEqual(gt["held_offset"]["body_id"], blue_body)
+        self.assertIn("centre_delta_vs_end_effector_cm", gt["held_offset"])
+        self.assertIn(blue_body, [c["object_body_id"] for c in gt["contact_points"]])
+
+    def test_diagnostic_capture_degrades_per_section_without_aabb_or_joint_state(self):
+        sim = FakeSim()
+        missing = {"getAABB": AttributeError("no aabb"), "getJointState": AttributeError("no joint state")}
+        with patch.object(FakeP, "getAABB", side_effect=missing["getAABB"]), \
+                patch.object(FakeP, "getJointState", side_effect=missing["getJointState"]):
+            gt = capture_diagnostic_ground_truth(sim)
+            self.assertTrue(gt["available"], gt.get("errors"))
+            self.assertEqual(gt["finger_joint_origins"][0]["z_above_table_cm"], 5.0)
+            self.assertIn("no aabb", gt["fingertips"][0]["aabb_error"])
+            self.assertIn("no aabb", gt["objects"][0]["aabb_error"])
+            self.assertEqual(gt["objects"][0]["workspace_cm"], [20.0, 20.0])
+            self.assertIn("no joint state", gt["gripper"]["joint_positions"][0]["error"])
+            with tempfile.TemporaryDirectory() as tempdir:
+                directory = Path(tempdir) / "run"
+                with fake_episode([DONE]):
+                    with redirect_stdout(io.StringIO()):
+                        result = harness.run_episode(
+                            "pick blue", max_turns=1, artifact_dir=directory)
+                self.assertTrue(result.success)
+
+    def test_record_action_image_records_failures_and_null_logger_is_noop(self):
+        self.assertEqual(NULL_LOGGER.record_action_image(1, 2, object()), {})
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="post action", model_id="muse-ember-1.1")
+            failed = logger.record_action_image(1, 2, object())
+            self.assertIn("image_error", failed["images"][0])
+            refs = logger.record_action_image(1, 2, make_observation(3).frame)
+            self.assertEqual([i["view"] for i in refs["images"]],
+                             ["primary_workspace", "wrist_auxiliary_0"])
+            for entry in refs["images"]:
+                self.assertTrue((directory / entry["path"]).is_file())
+                self.assertIn("turn-001-batch2-post_action", entry["path"])
+            logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            kinds = [e["kind"] for e in load_events(directory)]
+            self.assertEqual(kinds.count("action_image"), 2)
+
+    def test_post_action_image_not_captured_without_logger(self):
+        plans = [(Action("gripper", state="closed"),), DONE]
+        captures = []
+        original_capture = FakeSim.capture
+
+        def counting(self):
+            captures.append(1)
+            return original_capture(self)
+
+        with fake_episode(plans):
+            with patch.object(FakeSim, "capture", counting), redirect_stdout(io.StringIO()):
+                result = harness.run_episode("pick blue", max_turns=2)  # no artifact_dir
+        self.assertTrue(result.success)
+        # One pre-action capture per turn; no post-action capture logged.
+        self.assertEqual(len(captures), 2)
+    def test_reasoning_blob_deduped_in_events_with_hash_ref_matching_chat(self):
+        blob = "x" * 60000 + f" {SECRET}"
+        with tempfile.TemporaryDirectory() as tempdir, patch.dict(
+                "os.environ", {"OPENAI_API_KEY": SECRET}):
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            logger.log_observation(1, _observation_payload(make_observation(1)))
+            logger.log_model_call(1, {
+                "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1, "retry_count": 0,
+                "raw_response": "{}", "parsed_actions": [], "error": None,
+                "response_message": {"role": "assistant", "content": "{}",
+                                     "reasoning_details": [
+                                         {"type": "reasoning.encrypted", "data": blob}]},
+                "sensor_summary": {"recent_turns": []}})
+            logger.log_model_call(2, {
+                "model": "muse-ember-1.1", "frame_id": 2, "attempts": 1, "retry_count": 0,
+                "raw_response": "{}", "parsed_actions": [], "error": None,
+                "response_message": {"role": "assistant", "content": "{}",
+                                     "reasoning_content": "I see the blue cube"},
+                "sensor_summary": {"recent_turns": []}})
+            logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+
+            events_text = (directory / "events.jsonl").read_text()
+            self.assertNotIn("x" * 1000, events_text)
+            self.assertLess(len(events_text), 30000)
+            self.assertNotIn(SECRET, events_text)
+            events = load_events(directory)
+            model_events = [e for e in events if e["kind"] == "model_request"]
+            self.assertEqual(len(model_events), 2)
+
+            first = model_events[0]
+            self.assertEqual(first["reasoning_format"], "reasoning_details")
+            self.assertFalse(first["reasoning_readable"])
+            ref = first["response_message"]["reasoning_details"]
+            self.assertEqual(ref["format"], "reasoning_details")
+            self.assertFalse(ref["readable"])
+            self.assertEqual(ref["stored_in"], first["chat_file"])
+            chat_text = (directory / first["chat_file"]).read_text()
+            self.assertNotIn(SECRET, chat_text)
+            chat = json.loads(chat_text)
+            self.assertEqual(chat["reasoning_format"], "reasoning_details")
+            self.assertFalse(chat["reasoning_readable"])
+            stored_blob = chat["response_message"]["reasoning_details"]
+            self.assertIn("x" * 1000, json.dumps(stored_blob))  # verbatim in chat file
+            self.assertIn("[REDACTED]", json.dumps(stored_blob))
+            serialized = json.dumps(stored_blob, sort_keys=True).encode("utf-8")
+            self.assertEqual(ref["sha256"], hashlib.sha256(serialized).hexdigest())
+            self.assertEqual(ref["length"], len(serialized))
+
+            second = model_events[1]
+            self.assertEqual(second["reasoning_format"], "reasoning_content")
+            self.assertTrue(second["reasoning_readable"])
+            self.assertTrue(second["response_message"]["reasoning_content"]["readable"])
+            self.assertNotIn("I see the blue cube", events_text)
+            second_chat = json.loads((directory / second["chat_file"]).read_text())
+            self.assertTrue(second_chat["reasoning_readable"])
+            self.assertEqual(second_chat["response_message"]["reasoning_content"],
+                             "I see the blue cube")
+
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertNotIn("backoff_total_s", summary["cost"])  # absent, not zero
+
+    def test_cost_aggregation_in_summary_with_redacted_and_missing_usage(self):
+        def record(attempt, outcome, **extra):
+            return {"attempt": attempt, "latency_s": 0.1, "outcome": outcome,
+                    "status_code": 200 if outcome == "ok" else None,
+                    "error": None, **extra}
+
+        traces = [
+            {"attempts": 2, "retry_count": 1,
+             "attempt_records": [record(1, "timeout"), record(2, "ok")],
+             "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150,
+                       "prompt_tokens_details": "[REDACTED]",
+                       "completion_tokens_details": "[REDACTED]",
+                       "opencode": {"allowance": 0.25, "tokens": "[REDACTED]"}}},
+            {"attempts": 3, "retry_count": 2,
+             "attempt_records": [record(1, "timeout"), record(2, "transport_error"),
+                                 record(3, "http_error")],
+             "usage": None},
+            {"attempts": 1, "retry_count": 0,
+             "attempt_records": [record(1, "ok", backoff_s=1.5)],
+             "usage": {"total_tokens": 7, "prompt_tokens": "[REDACTED]"}},
+        ]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            for index, extra in enumerate(traces, start=1):
+                logger.log_observation(index, _observation_payload(make_observation(index)))
+                trace = {"model": "muse-ember-1.1", "frame_id": index,
+                         "raw_response": "{}", "parsed_actions": [], "error": None,
+                         "response_message": {"role": "assistant", "content": "{}"},
+                         "sensor_summary": {"recent_turns": []}, **extra}
+                logger.log_model_call(index, trace)
+            logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+
+            summary = json.loads((directory / "summary.json").read_text())
+            cost = summary["cost"]
+            self.assertEqual(cost["model_requests"], 3)
+            self.assertEqual(cost["attempts_total"], 6)
+            self.assertEqual(cost["attempts_by_outcome"], {
+                "ok": 2, "http_error": 1, "timeout": 2,
+                "transport_error": 1, "invalid_response": 0})
+            self.assertEqual(cost["attempts_ok"], 2)
+            self.assertEqual(cost["attempts_http_error"], 1)
+            self.assertEqual(cost["attempts_timeout"], 2)
+            self.assertEqual(cost["attempts_transport_error"], 1)
+            self.assertEqual(cost["attempts_invalid_response"], 0)
+            self.assertEqual(cost["attempts_without_usage"], 3)
+            self.assertEqual(cost["prompt_tokens"], 100)
+            self.assertEqual(cost["completion_tokens"], 50)
+            self.assertEqual(cost["total_tokens"], 157)
+            self.assertEqual(cost["allowance"], 0.25)
+            self.assertEqual(cost["backoff_total_s"], 1.5)  # consumed when present
+            self.assertIn("logger-redacted, not provider", cost["usage_redaction_note"])
+
+            markdown = (directory / "summary.md").read_text()
+            self.assertIn("## Cost and usage", markdown)
+            self.assertIn("Attempts without usage: 3", markdown)
+            self.assertIn("Allowance", markdown)
+            self.assertIn("[REDACTED] = logger-redacted, not provider-redacted", markdown)
+            self.assertIn("Backoff total s (from attempt_records): 1.5", markdown)
+
+    def test_manifest_records_python_pybullet_versions_and_timeout_source(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1").finish(
+                success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            manifest = json.loads((directory / "manifest.json").read_text())
+            self.assertEqual(manifest["python_version"], platform.python_version())
+            try:
+                from importlib import metadata
+                expected_pybullet = metadata.version("pybullet")
+            except Exception:
+                expected_pybullet = None
+            self.assertEqual(manifest["pybullet_version"], expected_pybullet)
+            self.assertIn("resolved_at_start", manifest["timeout_policy_snapshot_source"])
+            self.assertIn("per_turn_trace", manifest["timeout_policy_snapshot_source"])
+
+    def test_model_request_event_chat_request_parts_join_saved_images(self):
+        observation = make_observation(1)
+        trace = {
+            "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1, "retry_count": 0,
+            "raw_response": "{}", "parsed_actions": [], "error": None,
+            "response_message": {"role": "assistant", "content": "{}"},
+            "sensor_summary": {"recent_turns": []},
+            "chat_request": {
+                "model": "muse-ember-1.1",
+                "image_order": ["workspace_camera", "auxiliary_camera_0"],
+                "messages": [
+                    {"role": "system", "content": "S"},
+                    {"role": "user", "content": [
+                        {"type": "text", "text": "U"},
+                        _image_ref("workspace_camera", observation.frame),
+                        _image_ref("auxiliary_camera_0", observation.frame.auxiliary_frames[0]),
+                    ]},
+                ],
+            },
+        }
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            logger.log_observation(1, _observation_payload(observation))
+            logger.log_model_call(1, trace)
+            logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            event = next(e for e in load_events(directory) if e["kind"] == "model_request")
+            parts = [p for p in event["chat_request"]["messages"][1]["content"]
+                     if p["type"] == "image_url"]
+            self.assertEqual(len(parts), 2)
+            self.assertEqual({p["view"] for p in parts},
+                             {"primary_workspace", "wrist_auxiliary_0"})
+            for part in parts:
+                saved = directory / part["saved_path"]
+                self.assertTrue(saved.is_file(), part["saved_path"])
+                self.assertEqual(part["png_sha256"],
+                                 hashlib.sha256(saved.read_bytes()).hexdigest())
+
+            # No saved observation -> join fields omitted, never fabricated.
+            bare_dir = Path(tempdir) / "bare"
+            bare = create_run_logger(bare_dir, task="pick blue", model_id="muse-ember-1.1")
+            bare.log_model_call(1, trace)
+            bare.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            bare_event = next(e for e in load_events(bare_dir) if e["kind"] == "model_request")
+            bare_parts = [p for p in bare_event["chat_request"]["messages"][1]["content"]
+                          if p["type"] == "image_url"]
+            self.assertEqual(len(bare_parts), 2)
+            for part in bare_parts:
+                self.assertNotIn("saved_path", part)
+                self.assertNotIn("view", part)
+
+    def test_record_action_image_writes_post_action_pngs_and_null_logger_noop(self):
+        # Reconciled contract (issue #81): PR #73 semantics (always-appended
+        # action_image event, refs payload, per-view image_error, finished
+        # guard) with PR #76 naming (primary_workspace/wrist_auxiliary_i)
+        # and the post_action_images count.
+        frame = SimpleNamespace(
+            frame_id=7,
+            rgb=np.full((2, 3, 3), 128, dtype=np.uint8),
+            auxiliary_frames=(SimpleNamespace(
+                frame_id=8, rgb=np.full((2, 3, 3), 64, dtype=np.uint8)),),
+        )
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            refs = logger.record_action_image(1, 2, frame)
+            self.assertEqual(refs["turn"], 1)
+            self.assertEqual(refs["batch_index"], 2)
+            self.assertEqual(refs["stage"], "post_action")
+            self.assertEqual(refs["frame_id"], 7)
+            images = refs["images"]
+            self.assertEqual([i["view"] for i in images],
+                             ["primary_workspace", "wrist_auxiliary_0"])
+            self.assertEqual([i["frame_id"] for i in images], [7, 8])
+            self.assertEqual(images[0]["path"],
+                             "images/turn-001-batch2-post_action-primary_workspace.png")
+            self.assertEqual(images[1]["path"],
+                             "images/turn-001-batch2-post_action-wrist_auxiliary_0.png")
+            for entry in images:
+                saved = directory / entry["path"]
+                self.assertEqual(png_size(saved), (3, 2))
+                self.assertEqual(entry["sha256"],
+                                 hashlib.sha256(saved.read_bytes()).hexdigest())
+
+            # Bare RGB array: primary view only.
+            bare_refs = logger.record_action_image(
+                2, 1, np.full((2, 3, 3), 7, dtype=np.uint8))
+            self.assertEqual([i["view"] for i in bare_refs["images"]], ["primary_workspace"])
+
+            # Failure: per-view image_error entries, never raises; the
+            # action_image event is still appended (PR #73 semantics).
+            failed = logger.record_action_image(
+                1, 3, SimpleNamespace(rgb=None, auxiliary_frames=()))
+            self.assertIn("image_error", failed["images"][0])
+            self.assertNotIn("path", failed["images"][0])
+            self.assertNotIn("sensor_error", failed)
+            logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            events = load_events(directory)
+            action_events = [e for e in events if e["kind"] == "action_image"]
+            self.assertEqual(len(action_events), 3)
+            self.assertEqual(action_events[-1]["batch_index"], 3)
+            self.assertIn("image_error", action_events[-1]["images"][0])
+
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["counts"]["post_action_images"], 3)
+
+            # Finished guard (PR #73): no files, no events, {} returned.
+            files_before = sorted(p.name for p in (directory / "images").glob("*"))
+            self.assertEqual(logger.record_action_image(1, 9, frame), {})
+            self.assertEqual(sorted(p.name for p in (directory / "images").glob("*")),
+                             files_before)
+
+        self.assertEqual(NullRunLogger().record_action_image(1, 1, frame), {})
+        self.assertEqual(NULL_LOGGER.record_action_image(1, 1, frame), {})
+
+    def test_per_object_visibility_fields_surface_in_events_and_sensor_summary(self):
+        object_payload = {
+            "object_id": "body-5", "color": "blue", "visible_px": 208,
+            "source_frame": 1, "bbox_px": [0, 0, 3, 2], "occluded_fraction": 0.25,
+        }
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            logger.log_observation(1, {
+                "frame_id": 1, "captured_at": 1.0, "objects": [object_payload],
+                "camera": {}, "auxiliary_cameras": [], "views": []})
+            logger.log_model_call(1, {
+                "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1, "retry_count": 0,
+                "raw_response": "{}", "parsed_actions": [], "error": None,
+                "response_message": {"role": "assistant", "content": "{}"},
+                "sensor_summary": {
+                    "recent_turns": [],
+                    "objects_from_rgbd_segmentation": [
+                        {"id": "body-5", "visible_px": 208, "source_frame": 1}]}})
+            logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+
+            events = load_events(directory)
+            observation_event = next(e for e in events if e["kind"] == "observation")
+            self.assertEqual(observation_event["objects"][0]["visible_px"], 208)
+            self.assertEqual(observation_event["objects"][0]["source_frame"], 1)
+            model_event = next(e for e in events if e["kind"] == "model_request")
+            summary_object = model_event["sensor_summary"][
+                "objects_from_rgbd_segmentation"][0]
+            self.assertEqual(summary_object["visible_px"], 208)
+            self.assertEqual(summary_object["source_frame"], 1)
+            chat = json.loads((directory / model_event["chat_file"]).read_text())
+            self.assertEqual(
+                chat["sensor_summary"]["objects_from_rgbd_segmentation"][0]["visible_px"], 208)
+
+    def test_cost_never_seen_token_totals_are_null_not_redacted(self):
+        # Issue #89: sanitizer must keep None for never-seen *_tokens totals
+        # instead of rendering them "[REDACTED]" in summary.json/md.
+        self.assertIsNone(sanitize({"prompt_tokens": None})["prompt_tokens"])
+        self.assertIsNone(sanitize({"usage": {"total_tokens": None}})["usage"]["total_tokens"])
+        with tempfile.TemporaryDirectory() as tempdir:
+            # No model calls at all: every total null, honest in markdown.
+            directory = Path(tempdir) / "empty"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            summary = json.loads((directory / "summary.json").read_text())
+            cost = summary["cost"]
+            self.assertIsNone(cost["prompt_tokens"])
+            self.assertIsNone(cost["completion_tokens"])
+            self.assertIsNone(cost["total_tokens"])
+            self.assertIsNone(cost["allowance"])
+            self.assertEqual(cost["attempts_without_usage"], 0)
+            self.assertEqual(cost["attempts_total"], 0)
+            markdown = (directory / "summary.md").read_text()
+            self.assertIn("Tokens prompt/completion/total: None / None / None", markdown)
+            self.assertIn("Allowance (sum of opencode.allowance where present): None",
+                          markdown)
+
+            # Partial usage: seen total numeric, unseen totals still null.
+            partial_dir = Path(tempdir) / "partial"
+            partial = create_run_logger(
+                partial_dir, task="pick blue", model_id="muse-ember-1.1")
+            partial.log_model_call(1, {
+                "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1, "retry_count": 0,
+                "attempt_records": [{"attempt": 1, "latency_s": 0.1, "outcome": "ok",
+                                     "status_code": 200, "error": None}],
+                "usage": {"prompt_tokens": 10},
+                "raw_response": "{}", "parsed_actions": [], "error": None,
+                "response_message": {"role": "assistant", "content": "{}"},
+                "sensor_summary": {"recent_turns": []}})
+            partial.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            pcost = json.loads((partial_dir / "summary.json").read_text())["cost"]
+            self.assertEqual(pcost["prompt_tokens"], 10)
+            self.assertIsNone(pcost["completion_tokens"])
+            self.assertIsNone(pcost["total_tokens"])
+            self.assertIsNone(pcost["allowance"])
+            self.assertEqual(pcost["attempts_without_usage"], 0)
+            self.assertIn("Tokens prompt/completion/total: 10 / None / None",
+                          (partial_dir / "summary.md").read_text())
+
+    def test_reasoning_metadata_edges_chat_failure_and_any_key_readable(self):
+        # Issue #90 (2): top-level readable is over ALL present keys, while
+        # reasoning_format names the first and per-key refs stay per-key.
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            logger.log_model_call(1, {
+                "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1, "retry_count": 0,
+                "raw_response": "{}", "parsed_actions": [], "error": None,
+                "response_message": {
+                    "role": "assistant", "content": "{}",
+                    "reasoning_content": {"data": "opaque-blob"},
+                    "reasoning_details": [{"type": "reasoning.text", "text": "readable details"}]},
+                "sensor_summary": {"recent_turns": []}})
+            logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            event = next(e for e in load_events(directory) if e["kind"] == "model_request")
+            self.assertEqual(event["reasoning_format"], "reasoning_content")
+            self.assertTrue(event["reasoning_readable"])
+            self.assertFalse(event["response_message"]["reasoning_content"]["readable"])
+            self.assertTrue(event["response_message"]["reasoning_details"]["readable"])
+            chat = json.loads((directory / event["chat_file"]).read_text())
+            self.assertTrue(chat["reasoning_readable"])
+            self.assertEqual(chat["reasoning_format"], "reasoning_content")
+
+        # Issue #90 (1): chat-build failure -> event keeps payload verbatim
+        # and reasoning_present must still be true.
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            blob = "y" * 5000
+            trace = {
+                "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1, "retry_count": 0,
+                "raw_response": "{}", "parsed_actions": [], "error": None,
+                "response_message": {"role": "assistant", "content": "{}",
+                                     "reasoning_details": [
+                                         {"type": "reasoning.encrypted", "data": blob}]},
+                "sensor_summary": {"recent_turns": []}}
+            with patch("roboarm.run_logging.session.build_chat_artifact",
+                       side_effect=RuntimeError("chat boom")):
+                logger.log_model_call(1, trace)
+            logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            event = next(e for e in load_events(directory) if e["kind"] == "model_request")
+            self.assertIsNone(event["chat_file"])
+            self.assertTrue(event["reasoning_present"])
+            self.assertEqual(event["reasoning_format"], "reasoning_details")
+            self.assertFalse(event["reasoning_readable"])
+            stored = event["response_message"]["reasoning_details"]
+            self.assertIsInstance(stored, list)  # verbatim, not a ref
+            self.assertIn("y" * 1000, json.dumps(stored))
+
+    def test_backoff_source_labels_and_backoff_s_after_precedence(self):
+        # Issue #91: source labels follow the data actually consumed;
+        # backoff_s_after (intent-trace PR #71 spelling) beats backoff_s.
+        def record(attempt, outcome, **extra):
+            return {"attempt": attempt, "latency_s": 0.1, "outcome": outcome,
+                    "status_code": 200 if outcome == "ok" else None, "error": None, **extra}
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            # Call 1: both spellings on the record -> backoff_s_after wins.
+            logger.log_model_call(1, {
+                "model": "muse-ember-1.1", "frame_id": 1, "attempts": 2, "retry_count": 1,
+                "attempt_records": [record(1, "timeout", backoff_s_after=2.0, backoff_s=9.0),
+                                    record(2, "ok")],
+                "usage": {"total_tokens": 3},
+                "raw_response": "{}", "parsed_actions": [], "error": None,
+                "response_message": {"role": "assistant", "content": "{}"},
+                "sensor_summary": {"recent_turns": []}})
+            # Call 2: records carry no backoff -> trace-level fallback.
+            logger.log_model_call(2, {
+                "model": "muse-ember-1.1", "frame_id": 2, "attempts": 2, "retry_count": 1,
+                "attempt_records": [record(1, "timeout"), record(2, "ok")],
+                "backoff_s": 3.25,
+                "usage": {"total_tokens": 3},
+                "raw_response": "{}", "parsed_actions": [], "error": None,
+                "response_message": {"role": "assistant", "content": "{}"},
+                "sensor_summary": {"recent_turns": []}})
+            logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["cost"]["backoff_total_s"], 5.25)
+            self.assertEqual(summary["cost"]["backoff_source"], "mixed")
+            markdown = (directory / "summary.md").read_text()
+            self.assertIn("Backoff total s (from attempt_records and trace): 5.25", markdown)
+            self.assertNotIn("(from attempt_records):", markdown)
+
+            # Trace-only run labels "trace" (reviewer probe from #91).
+            trace_dir = Path(tempdir) / "trace-only"
+            trace_logger = create_run_logger(
+                trace_dir, task="pick blue", model_id="muse-ember-1.1")
+            trace_logger.log_model_call(1, {
+                "model": "muse-ember-1.1", "frame_id": 1, "attempts": 2, "retry_count": 1,
+                "attempt_records": [record(1, "timeout"), record(2, "ok")],
+                "backoff_s": 3.25, "usage": {"total_tokens": 3},
+                "raw_response": "{}", "parsed_actions": [], "error": None,
+                "response_message": {"role": "assistant", "content": "{}"},
+                "sensor_summary": {"recent_turns": []}})
+            trace_logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            tcost = json.loads((trace_dir / "summary.json").read_text())["cost"]
+            self.assertEqual(tcost["backoff_total_s"], 3.25)
+            self.assertEqual(tcost["backoff_source"], "trace")
+            self.assertIn("Backoff total s (from trace): 3.25",
+                          (trace_dir / "summary.md").read_text())
+
+    def test_chat_request_join_sha_miss_multicall_and_failed_view(self):
+        # Issue #92: sha present but unmatched -> no positional guess;
+        # failed-save refs never write null join fields; multi-call same
+        # turn joins by sha (reversed part order still attributes right).
+        observation = make_observation(1)
+        primary_ref = _image_ref("workspace_camera", observation.frame)
+        wrist_ref = _image_ref("auxiliary_camera_0", observation.frame.auxiliary_frames[0])
+
+        def trace_with(parts, frame_id=1):
+            return {
+                "model": "muse-ember-1.1", "frame_id": frame_id, "attempts": 1,
+                "retry_count": 0, "raw_response": "{}", "parsed_actions": [], "error": None,
+                "response_message": {"role": "assistant", "content": "{}"},
+                "sensor_summary": {"recent_turns": []},
+                "chat_request": {"model": "muse-ember-1.1", "messages": [
+                    {"role": "system", "content": "S"},
+                    {"role": "user", "content": [{"type": "text", "text": "U"}, *parts]},
+                ]},
+            }
+
+        def image_parts(event):
+            return [p for p in event["chat_request"]["messages"][1]["content"]
+                    if p["type"] == "image_url"]
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            logger.log_observation(1, _observation_payload(observation))
+            # Call 1 (turn 1): parts reversed, correct shas -> sha join wins.
+            logger.log_model_call(1, trace_with([dict(wrist_ref), dict(primary_ref)]))
+            # Call 2 (same turn/frame): synthetic unmatched shas -> omitted.
+            miss_a = dict(primary_ref, png_sha256="0" * 64)
+            miss_b = dict(wrist_ref, png_sha256="1" * 64)
+            logger.log_model_call(1, trace_with([miss_a, miss_b]))
+            logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            events = [e for e in load_events(directory) if e["kind"] == "model_request"]
+            self.assertEqual(len(events), 2)
+            first_parts = image_parts(events[0])
+            self.assertEqual([p["view"] for p in first_parts],
+                             ["wrist_auxiliary_0", "primary_workspace"])
+            for part in first_parts:
+                self.assertTrue((directory / part["saved_path"]).is_file())
+            for part in image_parts(events[1]):
+                self.assertNotIn("saved_path", part)
+                self.assertNotIn("view", part)
+
+            # Failed wrist save + legacy sha-less parts: positional only for
+            # sha-less parts; failed view writes no null saved_path.
+            failed_dir = Path(tempdir) / "failed"
+            failed_logger = create_run_logger(
+                failed_dir, task="pick blue", model_id="muse-ember-1.1")
+            payload = _observation_payload(make_observation(1))
+            payload["views"][1]["rgb"] = None
+            failed_logger.log_observation(1, payload)
+            legacy = [{"type": "image_url", "image_order": "workspace_camera"},
+                      {"type": "image_url", "image_order": "auxiliary_camera_0"}]
+            failed_logger.log_model_call(1, trace_with(legacy))
+            failed_logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            event = next(e for e in load_events(failed_dir) if e["kind"] == "model_request")
+            parts = image_parts(event)
+            self.assertIn("primary_workspace", parts[0].get("saved_path", ""))
+            self.assertNotIn("saved_path", parts[1])
+            for part in parts:
+                for field in ("saved_path", "view", "width_px", "height_px",
+                              "png_byte_length"):
+                    if field in part:
+                        self.assertIsNotNone(part[field], (field, part))
 
     def test_real_sim_wrist_and_primary_pngs_are_320x240(self):
         from roboarm.sim import TableSim
