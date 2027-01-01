@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import unittest
 from unittest.mock import patch
@@ -114,6 +115,178 @@ class SimulationTests(unittest.TestCase):
         moved = next(obj for obj in perceive(self.sim.capture()).objects if obj.color == "blue")
         self.assertAlmostEqual(moved.x_cm, 42, delta=3)
         self.assertAlmostEqual(moved.y_cm, 42, delta=3)
+
+    def _contact_links_by_object(self, sim):
+        contacts = sim.p.getContactPoints(bodyA=sim.robot, physicsClientId=sim.client)
+        id_by_body = {obj.body_id: obj.object_id for obj in sim.objects}
+        links: dict[str, set[int]] = {}
+        for contact in contacts:
+            if contact[2] in id_by_body:
+                links.setdefault(id_by_body[contact[2]], set()).add(contact[3])
+        return links
+
+    def _workspace_xy(self, sim, obj):
+        pos, _ = sim.p.getBasePositionAndOrientation(obj.body_id, physicsClientId=sim.client)
+        return ((pos[0] - 0.15) * 100, (pos[1] + 0.3) * 100)
+
+    def test_double_close_is_rejected_and_grasp_survives(self):
+        for pose in ((35, 16, 15), (35, 16, 5)):
+            result = self.sim.execute(Action("move", *pose))
+            self.assertTrue(result.accepted, result.detail)
+        result = self.sim.execute(Action("gripper", state="closed"))
+        self.assertTrue(result.accepted, result.detail)
+        constraint = self.sim._grasp_constraint
+        self.assertIsNotNone(constraint)
+        self.assertEqual(self.sim.held.object_id, "blue-cube")
+        result = self.sim.execute(Action("move", 35, 16, 15))
+        self.assertTrue(result.accepted, result.detail)
+        for _ in range(2):
+            rejected = self.sim.execute(Action("gripper", state="closed"))
+            self.assertFalse(rejected.accepted)
+            self.assertIn("already holding", rejected.detail)
+            self.assertEqual(self.sim.held.object_id, "blue-cube")
+            self.assertEqual(self.sim._grasp_constraint, constraint)
+
+    def test_open_after_rejected_double_close_releases_object(self):
+        for pose in ((35, 16, 15), (35, 16, 5)):
+            result = self.sim.execute(Action("move", *pose))
+            self.assertTrue(result.accepted, result.detail)
+        result = self.sim.execute(Action("gripper", state="closed"))
+        self.assertTrue(result.accepted, result.detail)
+        result = self.sim.execute(Action("move", 35, 16, 15))
+        self.assertTrue(result.accepted, result.detail)
+        rejected = self.sim.execute(Action("gripper", state="closed"))
+        self.assertFalse(rejected.accepted)
+        opened = self.sim.execute(Action("gripper", state="open"))
+        self.assertTrue(opened.accepted, opened.detail)
+        self.assertIsNone(self.sim.held)
+        self.assertIsNone(self.sim._grasp_constraint)
+        blue = self.sim.objects[0]
+        at_open = self._workspace_xy(self.sim, blue)
+        # Retreat straight up first so the open fingers clear the falling cube.
+        for pose in ((35, 16, 25), (5, 55, 25)):
+            result = self.sim.execute(Action("move", *pose))
+            self.assertTrue(result.accepted, result.detail)
+        after = self._workspace_xy(self.sim, blue)
+        self.assertLess(math.hypot(after[0] - at_open[0], after[1] - at_open[1]), 2)
+
+    def test_open_without_holding_and_regrasp_after_open(self):
+        opened = self.sim.execute(Action("gripper", state="open"))
+        self.assertTrue(opened.accepted, opened.detail)
+        self.assertIsNone(self.sim.held)
+        self.assertIsNone(self.sim._grasp_constraint)
+        for _ in range(2):
+            for pose in ((35, 16, 15), (35, 16, 5)):
+                result = self.sim.execute(Action("move", *pose))
+                self.assertTrue(result.accepted, result.detail)
+            result = self.sim.execute(Action("gripper", state="closed"))
+            self.assertTrue(result.accepted, result.detail)
+            self.assertEqual(self.sim.held.object_id, "blue-cube")
+            self.assertIsNotNone(self.sim._grasp_constraint)
+            opened = self.sim.execute(Action("gripper", state="open"))
+            self.assertTrue(opened.accepted, opened.detail)
+            self.assertIsNone(self.sim.held)
+            self.assertIsNone(self.sim._grasp_constraint)
+
+    def test_grasp_rejects_hand_link_only_contact(self):
+        sim = TableSim([("blue-cube", "blue", 30, 30, 10)])
+        try:
+            for pose in ((26, 30, 20), (26, 30, 6)):
+                result = sim.execute(Action("move", *pose))
+                self.assertTrue(result.accepted, result.detail)
+            self.assertEqual(self._contact_links_by_object(sim), {"blue-cube": {8}})
+            result = sim.execute(Action("gripper", state="closed"))
+            self.assertFalse(result.accepted)
+            self.assertIn("grasp failed", result.detail)
+            self.assertIsNone(sim.held)
+            self.assertIsNone(sim._grasp_constraint)
+        finally:
+            sim.close()
+
+    def test_grasp_selects_both_finger_object_over_hand_contact(self):
+        sim = TableSim([("red-cube", "red", 30, 38, 10), ("blue-cube", "blue", 30, 30, 6)])
+        try:
+            for pose in ((30, 30, 20), (30, 30, 6)):
+                result = sim.execute(Action("move", *pose))
+                self.assertTrue(result.accepted, result.detail)
+            result = sim.execute(Action("gripper", state="closed"))
+            self.assertTrue(result.accepted, result.detail)
+            self.assertEqual(sim.held.object_id, "blue-cube")
+            self.assertIsNotNone(sim._grasp_constraint)
+        finally:
+            sim.close()
+
+    def test_grasp_rejects_ambiguous_both_finger_objects(self):
+        sim = TableSim([("red-cube", "red", 33, 30, 6), ("blue-cube", "blue", 27, 30, 6)])
+        try:
+            for pose in ((30, 30, 20), (30, 30, 6)):
+                result = sim.execute(Action("move", *pose))
+                self.assertTrue(result.accepted, result.detail)
+            result = sim.execute(Action("gripper", state="closed"))
+            self.assertFalse(result.accepted)
+            self.assertIn("ambiguous", result.detail)
+            self.assertIsNone(sim.held)
+            self.assertIsNone(sim._grasp_constraint)
+            self.assertEqual(self._contact_links_by_object(sim),
+                             {"red-cube": {9, 10}, "blue-cube": {9, 10}})
+        finally:
+            sim.close()
+
+    def test_grasp_ignores_single_finger_neighbour(self):
+        scene = make_scenario("dense_cluster", seed=17, variation_cm=3)
+        sim = TableSim.from_scenario(scene)
+        try:
+            target = next(obj for obj in sim.objects if obj.object_id == scene.target_id)
+            estimate = next(item for item in perceive(sim.capture()).objects
+                            if item.segmentation_id == target.body_id)
+            for pose in ((estimate.x_cm, estimate.y_cm, estimate.height_cm + 10),
+                         (estimate.x_cm, estimate.y_cm, estimate.height_cm)):
+                result = sim.execute(Action("move", *pose))
+                self.assertTrue(result.accepted, result.detail)
+            result = sim.execute(Action("gripper", state="closed"))
+            self.assertTrue(result.accepted, result.detail)
+            self.assertEqual(sim.held.object_id, scene.target_id)
+            links = self._contact_links_by_object(sim)
+            self.assertEqual(links.get("red-cube"), {9, 10})
+            self.assertEqual(links.get("blue-cube"), {10})
+        finally:
+            sim.close()
+
+    def test_grasp_rejects_split_single_finger_contacts(self):
+        sim = TableSim([("blue-cube", "blue", 30, 27, 6), ("red-cube", "red", 30, 33, 6)])
+        try:
+            result = sim.execute(Action("move", 30, 30, 20))
+            self.assertTrue(result.accepted, result.detail)
+            # Not asserted: this descent is IK-rejected in this build.
+            sim.execute(Action("move", 30, 30, 6))
+            result = sim.execute(Action("gripper", state="closed"))
+            self.assertFalse(result.accepted)
+            self.assertIn("grasp failed", result.detail)
+            self.assertIsNone(sim.held)
+            self.assertIsNone(sim._grasp_constraint)
+            self.assertEqual(self._contact_links_by_object(sim),
+                             {"blue-cube": {9}, "red-cube": {10}})
+        finally:
+            sim.close()
+
+    def test_normal_grasp_both_fingers_across_heights(self):
+        for height in range(3, 11):
+            with self.subTest(height_cm=height):
+                sim = TableSim([("blue-cube", "blue", 30, 30, height)])
+                try:
+                    for pose in ((30, 30, 20), (30, 30, height)):
+                        result = sim.execute(Action("move", *pose))
+                        self.assertTrue(result.accepted, result.detail)
+                    result = sim.execute(Action("gripper", state="closed"))
+                    self.assertTrue(result.accepted, result.detail)
+                    self.assertEqual(sim.held.object_id, "blue-cube")
+                    self.assertIsNotNone(sim._grasp_constraint)
+                    result = sim.execute(Action("gripper", state="open"))
+                    self.assertTrue(result.accepted, result.detail)
+                    self.assertIsNone(sim.held)
+                    self.assertIsNone(sim._grasp_constraint)
+                finally:
+                    sim.close()
 
     def test_catalog_scenarios_are_deterministic_and_camera_localizable(self):
         self.assertTrue({
