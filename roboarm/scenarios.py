@@ -2,9 +2,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import random
 
-from .constants import WORKSPACE_ORIGIN_M
+from .constants import WORKSPACE_HEIGHT_CM, WORKSPACE_ORIGIN_M, WORKSPACE_WIDTH_CM
+
+
+# Jitter-validity constants (spawn rules only; placement-success tolerances
+# such as evaluate_placement's 5 cm are different quantities).
+_TABLE_CENTRE_MARGIN_CM = 7.0
+_CUBE_SIDE_CM = 5.0
+_PAIR_CLEARANCE_CM = 0.5
+_GOAL_CLEARANCE_CM = 1.0
+_GOAL_XY_CM = (54.0, 8.0)
+_MAX_ATTEMPTS_PER_SCALE = 32
 
 
 @dataclass(frozen=True)
@@ -51,6 +62,25 @@ _BASE = {
 }
 
 
+def _aabb_sep_cm(ax: float, ay: float, bx: float, by: float) -> float:
+    """Edge-to-edge gap of two axis-aligned 5x5 cm footprints (negative = penetration)."""
+    dx = abs(ax - bx)
+    dy = abs(ay - by)
+    gx = max(dx - _CUBE_SIDE_CM, 0.0)
+    gy = max(dy - _CUBE_SIDE_CM, 0.0)
+    if gx > 0 or gy > 0:
+        return math.hypot(gx, gy)
+    return -min(_CUBE_SIDE_CM - dx, _CUBE_SIDE_CM - dy)
+
+
+def _base_scenario(name: str) -> Scenario:
+    objs = tuple(
+        (obj_id, color, round(x, 3), round(y, 3), height)
+        for obj_id, color, x, y, height in _BASE[name]
+    )
+    return Scenario(name, objs, objs[0][0], _GOAL_XY_CM)
+
+
 def scenario_names() -> tuple[str, ...]:
     return tuple(_BASE)
 
@@ -58,24 +88,62 @@ def scenario_names() -> tuple[str, ...]:
 def make_scenario(name: str = "two_object_sort", seed: int = 0, variation_cm: float = 0.0) -> Scenario:
     """Create a reproducible scene, optionally applying bounded position jitter.
 
-    Jitter stays inside the workspace with a 7 cm edge margin. Object identity,
-    color, dimensions, and goal are stable across calls with the same arguments.
+    Centres are clamped to a 7 cm centre margin from every table edge (so a
+    cube edge is at least 4.5 cm from the table edge). Whole scenes are
+    resampled until no footprint pair penetrates beyond
+    ``min(0.5 cm, authored separation)`` and every footprint keeps at least
+    1.0 cm edge-to-edge separation from the goal footprint; a deterministic
+    shrink ladder ends at the base layout, which always satisfies these
+    rules. ``variation_cm=0`` returns the base layout exactly. Object
+    identity, color, dimensions, and goal are stable across calls with the
+    same arguments.
     """
     if name not in _BASE:
         raise ValueError(f"unknown scenario {name!r}; choose from {', '.join(_BASE)}")
-    if variation_cm < 0 or variation_cm > 6:
+    if not math.isfinite(variation_cm) or variation_cm < 0 or variation_cm > 6:
         raise ValueError("variation_cm must be between 0 and 6")
+    base = _base_scenario(name)
+    if variation_cm == 0:
+        return base
+    required_sep = tuple(
+        (
+            i,
+            j,
+            min(
+                _PAIR_CLEARANCE_CM,
+                _aabb_sep_cm(
+                    _BASE[name][i][2], _BASE[name][i][3],
+                    _BASE[name][j][2], _BASE[name][j][3],
+                ),
+            ),
+        )
+        for i in range(len(base.objects))
+        for j in range(i + 1, len(base.objects))
+    )
+    lo_x = _TABLE_CENTRE_MARGIN_CM
+    hi_x = WORKSPACE_WIDTH_CM - _TABLE_CENTRE_MARGIN_CM
+    lo_y = _TABLE_CENTRE_MARGIN_CM
+    hi_y = WORKSPACE_HEIGHT_CM - _TABLE_CENTRE_MARGIN_CM
     rng = random.Random((seed, name).__repr__())
-    objs = []
-    for obj_id, color, x, y, height in _BASE[name]:
-        if variation_cm:
-            x += rng.uniform(-variation_cm, variation_cm)
-            y += rng.uniform(-variation_cm, variation_cm)
-        objs.append((obj_id, color, round(x, 3), round(y, 3), height))
-    target_id = objs[0][0]
-    # Deliberately use an unoccupied drop zone in the far half of the table.
-    goal = (54.0, 8.0)
-    return Scenario(name, tuple(objs), target_id, goal)
+    for eff_variation in [variation_cm * 0.5**k for k in range(6)] + [0.0]:
+        for _attempt in range(_MAX_ATTEMPTS_PER_SCALE):
+            objs = []
+            for obj_id, color, x, y, height in _BASE[name]:
+                nx = round(min(max(x + rng.uniform(-eff_variation, eff_variation), lo_x), hi_x), 3)
+                ny = round(min(max(y + rng.uniform(-eff_variation, eff_variation), lo_y), hi_y), 3)
+                objs.append((obj_id, color, nx, ny, height))
+            if all(
+                _aabb_sep_cm(objs[i][2], objs[i][3], objs[j][2], objs[j][3]) >= required
+                for i, j, required in required_sep
+            ) and all(
+                _aabb_sep_cm(obj[2], obj[3], _GOAL_XY_CM[0], _GOAL_XY_CM[1])
+                >= _GOAL_CLEARANCE_CM
+                for obj in objs
+            ):
+                return Scenario(name, tuple(objs), objs[0][0], _GOAL_XY_CM)
+    # Unreachable at the default attempt budget (the 0.0 scale accepts the
+    # base layout); reached only if _MAX_ATTEMPTS_PER_SCALE is patched to 0.
+    return base
 
 
 @dataclass(frozen=True)
