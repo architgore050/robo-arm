@@ -909,6 +909,26 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(policy, {"available": False, "error_type": "ValueError"})
             self.assertNotIn("soon-not-a-number", manifest_text)
 
+    def test_manifest_policy_snapshot_non_dict_sources_never_raises(self):
+        # #149: a non-mapping model_request_policy_sources() return must
+        # normalize to all-default sources, not raise AttributeError
+        # out of create_run_logger.
+        for bogus in (None, "bogus", 42):
+            with self.subTest(sources=bogus), tempfile.TemporaryDirectory() as tempdir:
+                directory = Path(tempdir) / "run"
+                with patch.object(settings, "model_request_policy_sources",
+                                  return_value=bogus):
+                    logger = create_run_logger(
+                        directory, task="pick blue", model_id="muse-ember-1.1")
+                logger.finish(success=True, outcome_kind="verified_success",
+                              wall_seconds=0.1)
+                manifest = json.loads((directory / "manifest.json").read_text())
+                policy = manifest["settings"]["model_request_policy"]
+                self.assertTrue(policy["available"])
+                for field in ("timeout_seconds", "max_attempts",
+                              "backoff_base_seconds", "backoff_max_seconds"):
+                    self.assertEqual(policy[f"{field}_source"], "default", field)
+
     def test_manifest_settings_derive_from_settings_module_at_use_time(self):
         with tempfile.TemporaryDirectory() as tempdir, \
                 patch.object(settings, "MODEL", "patched-model"), \

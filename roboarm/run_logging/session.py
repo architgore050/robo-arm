@@ -50,24 +50,30 @@ def _model_request_policy_snapshot() -> dict[str, Any]:
     (shell or ``.env``-loaded) / ``"default"`` literals from
     ``settings.model_request_policy_sources()``; computed inside the
     same ``try`` so any failure yields the exact error shape below.
+    A non-mapping helper return (#149) is normalized to ``{}`` (all
+    sources ``"default"``) rather than raising on ``.get`` -- the
+    never-raises contract holds for shape failures too, not just
+    raising helpers.
     """
     try:
         policy = settings.model_request_policy()
         sources = settings.model_request_policy_sources()
+        if not isinstance(sources, Mapping):
+            sources = {}
+        return {
+            "available": True,
+            "timeout_seconds": policy.timeout_seconds,
+            "timeout_seconds_source": sources.get("timeout_seconds", "default"),
+            "max_attempts": policy.max_attempts,
+            "max_attempts_source": sources.get("max_attempts", "default"),
+            "backoff_base_seconds": policy.backoff_base_seconds,
+            "backoff_base_seconds_source": sources.get("backoff_base_seconds", "default"),
+            "backoff_max_seconds": policy.backoff_max_seconds,
+            "backoff_max_seconds_source": sources.get("backoff_max_seconds", "default"),
+            "worst_case_seconds": policy.worst_case_seconds,
+        }
     except Exception as exc:  # message may embed the offending env value; record type only
         return {"available": False, "error_type": type(exc).__name__}
-    return {
-        "available": True,
-        "timeout_seconds": policy.timeout_seconds,
-        "timeout_seconds_source": sources.get("timeout_seconds", "default"),
-        "max_attempts": policy.max_attempts,
-        "max_attempts_source": sources.get("max_attempts", "default"),
-        "backoff_base_seconds": policy.backoff_base_seconds,
-        "backoff_base_seconds_source": sources.get("backoff_base_seconds", "default"),
-        "backoff_max_seconds": policy.backoff_max_seconds,
-        "backoff_max_seconds_source": sources.get("backoff_max_seconds", "default"),
-        "worst_case_seconds": policy.worst_case_seconds,
-    }
 
 
 def _write_json(path: Path, value: Any) -> None:
