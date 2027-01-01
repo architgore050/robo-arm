@@ -41,6 +41,13 @@ def _backoff_delay(policy, attempt: int, rng) -> float:
     return policy.backoff_ceiling(attempt) * (0.5 + 0.5 * rng.random())
 
 
+def _rounded_latency(started) -> float | None:
+    try:
+        return round(float(time.perf_counter() - started), 3)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _is_timeout_error(exc) -> bool:
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     if isinstance(reason, TimeoutError):
@@ -184,6 +191,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "status_code": None,
         "attempts": 0,
         "attempt_errors": [],
+        "attempt_records": [],
         "retry_count": 0,
         "request_timeout_seconds": policy.timeout_seconds,
         "max_attempts": policy.max_attempts,
@@ -203,22 +211,44 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         last_error = None
         for attempt in range(policy.max_attempts):
             request_trace["attempts"] += 1
+            attempt_started = time.perf_counter()
             try:
                 with urllib.request.urlopen(request, timeout=policy.timeout_seconds) as response:
                     status = getattr(response, "status", 200)
                     request_trace["status_code"] = status if isinstance(status, int) else 200
                     body = json.loads(response.read())
+                request_trace["attempt_records"].append({
+                    "attempt": attempt + 1,
+                    "latency_s": _rounded_latency(attempt_started),
+                    "outcome": "ok",
+                    "error": None,
+                })
                 break
             except urllib.error.HTTPError as exc:
                 request_trace["status_code"] = exc.code
                 last_error = exc
-                request_trace["attempt_errors"].append(f"HTTP {exc.code}: {exc.reason}")
+                error_text = f"HTTP {exc.code}: {exc.reason}"
+                request_trace["attempt_errors"].append(error_text)
+                request_trace["attempt_records"].append({
+                    "attempt": attempt + 1,
+                    "latency_s": _rounded_latency(attempt_started),
+                    "outcome": "http_error",
+                    "status_code": exc.code,
+                    "error": error_text,
+                })
                 if exc.code not in (429, 500, 502, 503, 504) or attempt + 1 == policy.max_attempts:
                     break
             except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
                 last_error = exc
                 reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-                request_trace["attempt_errors"].append(f"{type(reason).__name__}: {reason}")
+                error_text = f"{type(reason).__name__}: {reason}"
+                request_trace["attempt_errors"].append(error_text)
+                request_trace["attempt_records"].append({
+                    "attempt": attempt + 1,
+                    "latency_s": _rounded_latency(attempt_started),
+                    "outcome": "timeout" if _is_timeout_error(exc) else "transport_error",
+                    "error": error_text,
+                })
                 if attempt + 1 == policy.max_attempts:
                     break
             request_trace["retry_count"] += 1
@@ -229,7 +259,8 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
             budget = (
                 f"after {request_trace['attempts']} attempts "
                 f"(per-attempt timeout {policy.timeout_seconds:g}s, "
-                f"worst-case turn budget {policy.worst_case_seconds:g}s)"
+                f"nominal worst-case turn budget {policy.worst_case_seconds:g}s; "
+                f"per-attempt socket timeouts, not a total deadline)"
             )
             if isinstance(last_error, urllib.error.HTTPError):
                 raise RuntimeError(f"OpenCode Go vision request failed (HTTP {last_error.code}) {budget}") from last_error
