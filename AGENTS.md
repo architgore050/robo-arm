@@ -30,6 +30,8 @@ Recent commits use short, imperative summaries (for example, “Harden action lo
 
 Every change lands through a pull request; do not push directly to `master`. Each PR gets at least one round of independent review by a reviewer who did not write the change (a different subagent/agent). The author addresses the findings and re-review repeats until the review is clean — only minor nits or documented residuals remain — and only then is the PR merged (squash). Keep local and upstream synced throughout: fetch/pull before starting work and after every merge, and push branches and PR updates promptly.
 
+The reviewer posts the full detailed review as a comment on the PR itself and files each BLOCKING/MINOR finding as its own GitHub issue (searching for duplicates first) for human TODO triage per `.opencode/skills/code-review` — the reviewer proposes, a human disposes in `docs/TODO.md` (accepted entries linked from the issue; rejected items marked won't-do with a one-line rationale). The reviewer returns only a concise summary (verdict, finding counts, links to the PR comment and filed issues) to the orchestrator, never the full finding list.
+
 ## Configuration and Scope
 
 RoboArm is a software-only PyBullet simulation; changes should not imply real-robot control or sensor-grade camera behavior. Keep `.env`, generated artifacts, and local upstream checkouts out of commits.
