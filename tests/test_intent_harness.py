@@ -783,11 +783,18 @@ class IntentHarnessTests(unittest.TestCase):
         )
         events = []
         intent.choose_action("pick up the blue cube", observation(objects), on_request=events.append)
-        # v4 (#24) distinguishes traces carrying the bounded-internal-retries
-        # sentence from v3 grasp-contract traces.
-        self.assertEqual(intent.PROMPT_VERSION, "bounded-rgbd-next-action-v4")
-        self.assertEqual(events[0]["prompt_version"], "bounded-rgbd-next-action-v4")
+        # v5 (#19/#78) distinguishes traces carrying the visible-top/diagnostics
+        # summary and grasp-batching clause from v4 (#24) traces.
+        self.assertEqual(intent.PROMPT_VERSION, "bounded-rgbd-next-action-v5")
+        self.assertEqual(events[0]["prompt_version"], "bounded-rgbd-next-action-v5")
         prompt = events[0]["system_prompt"]
+        self.assertIn("height_cm is the estimated object top", prompt)
+        self.assertIn("median_surface_cm well below height_cm", prompt)
+        self.assertIn('source_frame "wrist"', prompt)
+        self.assertIn("width_cm is the largest visible horizontal extent", prompt)
+        self.assertIn("depth_valid=false or visible_px<5", prompt)
+        self.assertIn("do not descend to or close on them", prompt)
+        self.assertIn("retain the last reliable pose/grasp_z_cm", prompt)
         self.assertIn("fingertip tips sit about 3.1 cm below commanded z_cm", prompt)
         self.assertIn("grasp_z_cm: descend to about this z_cm before closing", prompt)
         self.assertIn("height_cm/2+3.1", prompt)
@@ -804,12 +811,44 @@ class IntentHarnessTests(unittest.TestCase):
         self.assertEqual(by_id["body-5"]["grasp_z_cm"], 5.6)
         self.assertEqual(by_id["body-6"]["grasp_z_cm"], 8.0)
         self.assertEqual(by_id["body-7"]["grasp_z_cm"], 4.6)
+        # Legacy-constructed estimates (dataclass defaults) surface sane
+        # diagnostic defaults; bbox_px is never exposed to the model.
+        for item in by_id.values():
+            self.assertEqual(item["source_frame"], "primary")
+            self.assertEqual(item["visible_px"], 0)
+            self.assertEqual(item["depth_valid_fraction"], 1.0)
+            self.assertIsNone(item["median_surface_cm"])
+            self.assertNotIn("bbox_px", item)
         payload = json.loads(urlopen.call_args.args[0].data)
         self.assertIn("grasp_z_cm: descend to about this z_cm before closing", payload["messages"][0]["content"])
         sent_summary = json.loads(payload["messages"][1]["content"][0]["text"])
         sent_by_id = {item["id"]: item for item in sent_summary["objects_from_rgbd_segmentation"]}
         self.assertEqual(sent_by_id["body-5"]["grasp_z_cm"], 5.6)
         self.assertEqual(payload["response_format"], {"type": "json_object"})
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_summary_exposes_diagnostics_and_tolerates_legacy_fakes(self, urlopen):
+        urlopen.return_value = response({"kind": "gripper", "state": "open"})
+        diagnostic = ObjectEstimate(
+            "body-5", "blue", 35, 16, 5, 5, .5, False, 5,
+            visible_px=7, source_frame="wrist", bbox_px=(0, 0, 1, 9),
+            depth_valid_fraction=0.666, median_surface_height_cm=2.84)
+        legacy_fake = SimpleNamespace(
+            object_id="body-6", color="red", x_cm=42, y_cm=42, height_cm=8,
+            width_cm=5, confidence=.9, depth_valid=True, segmentation_id=6)
+        events = []
+        intent.choose_action("pick", observation((diagnostic, legacy_fake)), on_request=events.append)
+        by_id = {item["id"]: item for item in events[0]["sensor_summary"]["objects_from_rgbd_segmentation"]}
+        self.assertEqual(by_id["body-5"]["source_frame"], "wrist")
+        self.assertEqual(by_id["body-5"]["visible_px"], 7)
+        self.assertEqual(by_id["body-5"]["depth_valid_fraction"], 0.67)
+        self.assertEqual(by_id["body-5"]["median_surface_cm"], 2.8)
+        self.assertNotIn("bbox_px", by_id["body-5"])
+        self.assertEqual(by_id["body-6"]["source_frame"], "primary")
+        self.assertEqual(by_id["body-6"]["visible_px"], 0)
+        self.assertEqual(by_id["body-6"]["depth_valid_fraction"], 1.0)
+        self.assertIsNone(by_id["body-6"]["median_surface_cm"])
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent.urllib.request, "urlopen")
