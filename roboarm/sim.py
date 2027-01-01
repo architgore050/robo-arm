@@ -162,34 +162,55 @@ class TableSim:
                 return ActionResult(False, f"move failed: end-effector position error {error * 100:.1f} cm exceeds 2.0 cm")
             return ActionResult(True, f"Panda arm reached target (position error {error * 100:.1f} cm)")
         if action.kind == "gripper" and action.state in ("open", "closed"):
+            if action.state == "closed" and (self.held is not None or self._grasp_constraint is not None):
+                held_id = self.held.object_id if self.held is not None else "an object"
+                return ActionResult(False, f"grasp failed: gripper already holding {held_id}; open the gripper before closing again")
             width = 0.04 if action.state == "open" else 0.0
             for j in self.gripper_joints:
                 p.setJointMotorControl2(self.robot, j, p.POSITION_CONTROL, targetPosition=width, force=40, physicsClientId=self.client)
             self._step(120)
             if action.state == "closed":
                 contacts = p.getContactPoints(bodyA=self.robot, physicsClientId=self.client)
-                touching = {c[2] for c in contacts if c[2] in self.body_colors}
-                self.held = next((o for o in self.objects if o.body_id in touching), None)
-                if self.held is None:
-                    return ActionResult(False, "grasp failed: gripper closed without contacting a scene object")
-                else:
-                    # Contact is required first; then a fixed grasp constraint
-                    # stabilizes the rigid-body grasp against solver jitter.
-                    link = self.ee_link
-                    link_pose = p.getLinkState(self.robot, link, computeForwardKinematics=True, physicsClientId=self.client)
-                    body_pose = p.getBasePositionAndOrientation(self.held.body_id, physicsClientId=self.client)
-                    inv_pos, inv_orn = p.invertTransform(link_pose[4], link_pose[5])
-                    rel_pos, rel_orn = p.multiplyTransforms(inv_pos, inv_orn, body_pose[0], body_pose[1])
-                    self._grasp_constraint = p.createConstraint(self.robot, link, self.held.body_id, -1, p.JOINT_FIXED,
-                        (0, 0, 0), rel_pos, (0, 0, 0), parentFrameOrientation=rel_orn, physicsClientId=self.client)
-                    p.changeConstraint(self._grasp_constraint, maxForce=100, physicsClientId=self.client)
-            else:
+                # PyBullet link index equals joint index for this URDF:
+                # panda_finger_joint1/2 -> links 9/10, hand = 8 (c[3] is linkIndexA).
+                finger_links = set(self.gripper_joints)
+                finger_links_by_body: dict[int, set[int]] = {}
+                for c in contacts:
+                    if c[2] in self.body_colors and c[3] in finger_links:
+                        finger_links_by_body.setdefault(c[2], set()).add(c[3])
+                candidates = [o for o in self.objects if finger_links <= finger_links_by_body.get(o.body_id, set())]
+                if len(candidates) == 0:
+                    return ActionResult(False, "grasp failed: gripper closed without both fingers contacting a single scene object")
+                if len(candidates) > 1:
+                    return ActionResult(False, "grasp failed: gripper closed with both fingers contacting multiple scene objects (ambiguous grasp)")
+                self.held = candidates[0]
+                # Defensive remove-before-create: unreachable after the
+                # already-holding guard above, kept so at most one grasp
+                # constraint can ever exist.
                 if self._grasp_constraint is not None:
                     p.removeConstraint(self._grasp_constraint, physicsClientId=self.client)
                     self._grasp_constraint = None
-                self.held = None
+                # Contact is required first; then a fixed grasp constraint
+                # stabilizes the rigid-body grasp against solver jitter.
+                link = self.ee_link
+                link_pose = p.getLinkState(self.robot, link, computeForwardKinematics=True, physicsClientId=self.client)
+                body_pose = p.getBasePositionAndOrientation(self.held.body_id, physicsClientId=self.client)
+                inv_pos, inv_orn = p.invertTransform(link_pose[4], link_pose[5])
+                rel_pos, rel_orn = p.multiplyTransforms(inv_pos, inv_orn, body_pose[0], body_pose[1])
+                self._grasp_constraint = p.createConstraint(self.robot, link, self.held.body_id, -1, p.JOINT_FIXED,
+                    (0, 0, 0), rel_pos, (0, 0, 0), parentFrameOrientation=rel_orn, physicsClientId=self.client)
+                p.changeConstraint(self._grasp_constraint, maxForce=100, physicsClientId=self.client)
+            else:
+                self._release_grasp()
             return ActionResult(True, "parallel jaw gripper " + action.state)
         return ActionResult(False, "unknown or malformed action")
+
+    def _release_grasp(self) -> None:
+        """Remove the single tracked grasp constraint (if any) and clear held."""
+        if self._grasp_constraint is not None:
+            self.p.removeConstraint(self._grasp_constraint, physicsClientId=self.client)
+            self._grasp_constraint = None
+        self.held = None
 
     def _step(self, count):
         for _ in range(count):
