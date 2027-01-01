@@ -98,13 +98,25 @@ episode record per model/task/seed. Store:
 - run configuration, UTC start, Git commit, Python/dependency versions,
   endpoint hostname, model ID, task, seed, scenario, variation, prompt version,
   call/action budget, and input modality;
-- each RGB frame as PNG and matching metric depth and segmentation arrays;
+- each observation as a compressed `.npz` bundle (`turn-NNN-<stage>.npz`:
+  `rgb` uint8, `depth_m` float32, `segmentation_ids` int32, plus
+  `auxiliary_<i>_*` equivalents for wrist views) with a sibling
+  `<stem>.json` sensor summary (open the array with
+  `numpy.load(path)["rgb"]`);
 - sensor summary and exact system/user text sent, excluding credentials,
-  authorization/session headers, and image base64 (the PNG is stored separately);
+  authorization/session headers, and image base64 (the RGB/depth/segmentation
+  arrays are stored in the `.npz` bundle, not as base64 or PNG);
 - raw model text, parsed action, request status, attempts, latency, and provider
   usage if returned;
 - simulator action result and IK error, plus final independent oracle checks;
 - error/termination reason and episode wall time.
+
+This is the live-benchmark layout written by `EpisodeArtifacts`
+(`benchmarks/live_evaluation.py`). It is distinct from single CLI `--model`
+runs, whose run logger (`roboarm/run_logging/`) additionally writes per-view
+PNGs under `images/` alongside `sensors/*.npz` (see `README.md` §Run logs and
+artifacts); the live matrix's default runner passes no `artifact_dir` to
+`run_episode`, so campaigns get the `.npz`+JSON layout above only.
 
 Input/output artifacts can contain prompts and provider responses. Keep them
 local and do not commit them. These trials use synthetic scenes and should not
