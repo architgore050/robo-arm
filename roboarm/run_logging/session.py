@@ -160,7 +160,9 @@ def _diagnostic_timing_fields(timings: Mapping[str, Any] | None) -> dict[str, An
     (measured-none, distinct from a measured 0.0 capture). A numeric
     ``diagnostic_s`` supplied by the caller is kept (the harness
     supplies ``round(sum(list), 6)``); otherwise it is filled from the
-    normalized list sum.
+    normalized list sum. A present-but-non-list value also returns
+    ``{}`` here; ``finish()`` drops that raw key (#150) so it is
+    omitted from the summary instead of passing through verbatim.
     """
     raw = (timings or {}).get("diagnostic_captures_s")
     if not isinstance(raw, (list, tuple)):
@@ -727,6 +729,13 @@ class RunLogger:
             error_type = error_message = None
 
         verification_data = sanitize(verification) if verification is not None else None
+        # #150: a present-but-non-list diagnostic_captures_s is dropped
+        # (omitted, never fabricated/passed through verbatim); a list is
+        # normalized by _diagnostic_timing_fields below, absent stays absent.
+        raw_timings = dict(timings or {})
+        if "diagnostic_captures_s" in raw_timings and not isinstance(
+                raw_timings["diagnostic_captures_s"], (list, tuple)):
+            raw_timings.pop("diagnostic_captures_s")
         summary: dict[str, Any] = {
             "task": self.manifest.get("task"),
             "task_prompt": self.manifest.get("task_prompt", self.manifest.get("task")),
@@ -770,7 +779,7 @@ class RunLogger:
             },
             "cost": self._cost_summary(),
             "timings": {
-                **dict(timings or {}),
+                **raw_timings,
                 **_diagnostic_timing_fields(timings),
                 "wall_seconds": wall_seconds,
                 "total_model_latency_s": round(self._model_latency_total_s, 6),

@@ -1530,6 +1530,26 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertNotIn("console_file", summary)
             self.assertNotIn("Diagnostic captures", (directory / "summary.md").read_text())
 
+    def test_non_list_diagnostic_captures_s_is_dropped(self):
+        # #150: a malformed (non-list) value is omitted, not passed
+        # verbatim into summary timings; sibling timings are kept.
+        for bogus in ("bogus-string", 3.5, {"count": 1}):
+            with self.subTest(captures=bogus), tempfile.TemporaryDirectory() as tempdir:
+                directory = Path(tempdir) / "run"
+                logger = create_run_logger(
+                    directory, task="pick blue", model_id="muse-ember-1.1")
+                logger.finish(success=True, outcome_kind="verified_success",
+                              wall_seconds=0.1,
+                              timings={"diagnostic_captures_s": bogus,
+                                       "perception_s": 0.1})
+                summary = json.loads((directory / "summary.json").read_text())
+                for key in ("diagnostic_captures_s", "diagnostic_captures_count",
+                            "diagnostic_captures_max_s"):
+                    self.assertNotIn(key, summary["timings"])
+                self.assertEqual(summary["timings"]["perception_s"], 0.1)
+                self.assertNotIn("Diagnostic captures",
+                                 (directory / "summary.md").read_text())
+
     def test_console_open_failure_warns_and_episode_continues(self):
         class StubLogger(NullRunLogger):
             is_enabled = True
