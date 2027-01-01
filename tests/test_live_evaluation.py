@@ -476,14 +476,22 @@ class LiveEvaluationTests(unittest.TestCase):
                 raise RuntimeError("factory boom")
             return "task"
 
-        with tempfile.TemporaryDirectory() as tempdir, self.assertRaisesRegex(RuntimeError, "factory boom"):
-            run_live_matrix(
-                models=("vision-a", "vision-b"), scenarios=("two_object_sort", "four_object_clutter"),
-                seeds=(4, 5), artifact_root=tempdir, episode_runner=runner,
-                task_factory=task_factory,
-                modality_by_model={"vision-a": "rgb+sensor_summary",
-                                   "vision-b": "rgb+sensor_summary"},
-            )
+        with tempfile.TemporaryDirectory() as tempdir:
+            with self.assertRaisesRegex(RuntimeError, "factory boom"):
+                run_live_matrix(
+                    models=("vision-a", "vision-b"), scenarios=("two_object_sort", "four_object_clutter"),
+                    seeds=(4, 5), artifact_root=tempdir, episode_runner=runner,
+                    task_factory=task_factory,
+                    modality_by_model={"vision-a": "rgb+sensor_summary",
+                                       "vision-b": "rgb+sensor_summary"},
+                )
+            # #168: the memoised-tasks failure still leaves the terminal
+            # 0-episode summary from the outer finally block.
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["episode_count"], 0)
+            self.assertEqual(summary["episodes"], [])
+            self.assertFalse(summary["complete"])
+            self.assertEqual(summary["interrupted_by"], "RuntimeError")
         self.assertEqual(runner.call_count, 0)
 
     def test_keyboard_interrupt_finishes_in_flight_episode_and_writes_partial_summary(self):
@@ -596,6 +604,39 @@ class LiveEvaluationTests(unittest.TestCase):
             self.assertEqual(episode.termination, "episode_error")
             result = json.loads((Path(episode.artifact_dir) / "result.json").read_text())
             self.assertEqual(result["outcome"], {})
+
+    def test_periodic_summary_is_written_after_each_episode(self):
+        # #168: inspect summary.json *during* episode 2 -- the finally
+        # rewrite cannot mask a missing periodic write here, and this
+        # periodic file is the only summary that survives a hard kill.
+        captured = []
+
+        def episode_runner(**kwargs):
+            if kwargs["seed"] == 1:
+                summary_path = next(Path(tempdir).glob("*/summary.json"))
+                captured.append(json.loads(summary_path.read_text()))
+            return {"success": True}
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            report = run_live_matrix(
+                models=("vision",), scenarios=("two_object_sort",), seeds=(0, 1, 2),
+                artifact_root=tempdir, episode_runner=episode_runner,
+                task_factory=lambda s, seed: "task",
+                modality_by_model={"vision": "rgb+sensor_summary"},
+            )
+            self.assertEqual(len(report.episodes), 3)
+            self.assertEqual(len(captured), 1)
+            periodic = captured[0]
+            self.assertEqual(periodic["episode_count"], 1)
+            self.assertFalse(periodic["complete"])
+            self.assertIsNone(periodic["interrupted_by"])
+            self.assertEqual(len(periodic["episodes"]), 1)
+            self.assertEqual(periodic["episodes"][0]["seed"], 0)
+            self.assertTrue(periodic["episodes"][0]["success"])
+            final = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(final["episode_count"], 3)
+            self.assertTrue(final["complete"])
+            self.assertIsNone(final["interrupted_by"])
 
     def test_continue_after_error_false_records_episode_before_raising(self):
         def episode_runner(**kwargs):
