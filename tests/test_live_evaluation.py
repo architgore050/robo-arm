@@ -414,6 +414,62 @@ class LiveEvaluationTests(unittest.TestCase):
             self.assertEqual(manifest["input_modality"], "rgb+sensor_summary")
             self.assertNotIn("session_id", manifest)
 
+    def test_matrix_reuses_one_task_per_scenario_seed_across_models(self):
+        factory_calls, seen = [], []
+
+        def task_factory(scenario, seed):  # stateful: every call returns a distinct string
+            factory_calls.append((scenario, seed))
+            return f"task-{len(factory_calls)} for {scenario} seed {seed}"
+
+        def episode_runner(**kwargs):
+            seen.append(kwargs)
+            return {"success": True}
+
+        scenarios, seeds = ("two_object_sort", "four_object_clutter"), (4, 5)
+        with tempfile.TemporaryDirectory() as tempdir:
+            report = run_live_matrix(
+                models=("vision-a", "vision-b"), scenarios=scenarios, seeds=seeds,
+                artifact_root=tempdir, episode_runner=episode_runner,
+                task_factory=task_factory,
+                modality_by_model={"vision-a": "rgb+sensor_summary",
+                                   "vision-b": "rgb+sensor_summary"},
+            )
+            # Manifests carry the same reused task the runner received.
+            for episode in report.episodes:
+                manifest = json.loads((Path(episode.artifact_dir) / "manifest.json").read_text())
+                call_number = factory_calls.index((episode.scenario, episode.seed)) + 1
+                expected = f"task-{call_number} for {episode.scenario} seed {episode.seed}"
+                self.assertEqual(manifest["task"], expected)
+        # One call per (scenario, seed), scenario-major — not per model.
+        self.assertEqual(factory_calls, [(s, seed) for s in scenarios for seed in seeds])
+        self.assertEqual(len(factory_calls), len(scenarios) * len(seeds))
+        self.assertEqual(len(report.episodes), 8)
+        by_pair = {}
+        for call in seen:
+            by_pair.setdefault((call["scenario"], call["seed"]), set()).add(call["task"])
+        # Identical task for the same pair across models...
+        self.assertTrue(all(len(tasks) == 1 for tasks in by_pair.values()))
+        # ...and distinct per pair (stateful counter makes a wrong key visible).
+        self.assertEqual(len({task for tasks in by_pair.values() for task in tasks}), 4)
+
+    def test_task_factory_failure_fails_before_first_episode(self):
+        runner = Mock(return_value={"success": True})
+
+        def task_factory(scenario, seed):
+            if (scenario, seed) == ("four_object_clutter", 5):
+                raise RuntimeError("factory boom")
+            return "task"
+
+        with tempfile.TemporaryDirectory() as tempdir, self.assertRaisesRegex(RuntimeError, "factory boom"):
+            run_live_matrix(
+                models=("vision-a", "vision-b"), scenarios=("two_object_sort", "four_object_clutter"),
+                seeds=(4, 5), artifact_root=tempdir, episode_runner=runner,
+                task_factory=task_factory,
+                modality_by_model={"vision-a": "rgb+sensor_summary",
+                                   "vision-b": "rgb+sensor_summary"},
+            )
+        self.assertEqual(runner.call_count, 0)
+
     def test_termination_category_exact_string_fallback_table(self):
         budget = ("(per-attempt timeout 60s, nominal worst-case turn budget 183s; "
                   "per-attempt socket timeouts, not a total deadline)")

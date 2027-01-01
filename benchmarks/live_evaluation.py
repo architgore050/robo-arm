@@ -358,6 +358,8 @@ def run_live_matrix(
 
     It returns a mapping/dataclass with ``success`` and optional outcome data.
     The same scenario, seed, variation, and task are passed to every model.
+    ``task_factory`` is called exactly once per (scenario, seed) pair, before the first
+    episode, and the resulting string is reused for every model.
     Each pair receives a fresh session ID. Exceptions are recorded as failed
     episodes and, by default, do not prevent the remaining matrix from running.
     ``modality_by_model`` values must be exact known labels: the canonical
@@ -427,6 +429,11 @@ def run_live_matrix(
         python_packages["pybullet"] = getattr(pybullet, "__version__", "installed")
     except ImportError:
         python_packages["pybullet"] = "not-importable"
+    tasks = {
+        (scenario, seed): task_factory(scenario, seed)
+        for scenario in scenario_list
+        for seed in seed_list
+    }
     for model in model_list:
         for scenario in scenario_list:
             for seed in seed_list:
@@ -439,7 +446,7 @@ def run_live_matrix(
                     "model": model,
                     "model_id": model_ids.get(model, model),
                     "input_modality": modality,
-                    "task": task_factory(scenario, seed),
+                    "task": tasks[(scenario, seed)],
                     "scenario": scenario,
                     "seed": seed,
                     "variation_cm": variation_cm,
