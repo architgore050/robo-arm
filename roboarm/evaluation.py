@@ -95,14 +95,13 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
                                    action_count, None, result.detail, tuple(trace))
             if index == 2:
                 grasped = sim.held is target
-            if index == 5:
-                released = sim.held is None
         terminated = action_count == len(actions)
         if not terminated:
             return TaskOutcome(name, seed, scene.target_id, False, grasped, released, False, False,
                                action_count, None, f"action budget exhausted ({max_actions})", tuple(trace))
         score = evaluate_placement(sim, scene.target_id, scene.goal_xy_cm)
-        placed = released and score.success
+        released = score.released
+        placed = score.success
         success = grasped and placed and terminated
         detail = ("grasped, released, and placed within tolerance" if success
                   else "episode terminated; one or more manipulation stages failed")

@@ -4,7 +4,7 @@ This review compares RoboArm with public harness documentation/source for LIBERO
 
 ## RoboArm baseline
 
-RoboArm has a compact native contract: one rendered RGB-D/segmentation camera, estimates derived by perception, and bounded absolute Cartesian moves or discrete gripper commands. Its offline catalog evaluator runs a scripted pick/place sequence and scores final object position with a 5 cm tolerance. It reports grasp state separately. It does not yet record a rollout trace or require a successful grasp as part of the placement predicate.
+RoboArm has a compact native contract: one rendered RGB-D/segmentation camera, estimates derived by perception, and bounded absolute Cartesian moves or discrete gripper commands. Its offline catalog evaluator runs a scripted pick/place sequence and scores final placement with the catalog level of the shared placement oracle (5 cm XY tolerance plus released, on-table, and stationary after a settle). It reports grasp state separately, and episode success requires that grasp as well as placement.
 
 The benchmark bridges currently expose familiar-looking image wrappers and map a few Cartesian/gripper commands. They are schema shims, not benchmark compatibility: they omit benchmark-native robot state, controllers, reset/task initialization, action semantics, and task success predicates. Their smoke test checks shape and mapping consistency only; it cannot establish benchmark policy compatibility or reproduce an official score.
 
