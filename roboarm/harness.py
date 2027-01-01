@@ -31,7 +31,7 @@ from .settings import (
 )
 from .sim import TableSim
 from .types import ActionResult
-from .verification import verify_placement
+from .verification import STRICT_PLACEMENT_TOLERANCE_CM, verify_placement
 
 # Cap recorded diagnostic contact points so a dense contact patch cannot
 # bloat run artifacts; ``contact_points_truncated`` flags any capping.
@@ -682,7 +682,8 @@ def run_episode(
             for index, action in enumerate(actions, start=1):
                 if action.kind == "done":
                     expected_goal = (
-                        f"expected goal ({scene.goal_xy_cm[0]:g}, {scene.goal_xy_cm[1]:g}) cm within 3 cm"
+                        f"expected goal ({scene.goal_xy_cm[0]:g}, {scene.goal_xy_cm[1]:g}) cm "
+                        f"within {STRICT_PLACEMENT_TOLERANCE_CM:g} cm"
                     )
                     if action.object_id is None or action.goal_xy_cm is None:
                         reject_turn(
@@ -704,15 +705,17 @@ def run_episode(
                         break
                     distance = ((action.goal_xy_cm[0] - scene.goal_xy_cm[0]) ** 2 +
                                 (action.goal_xy_cm[1] - scene.goal_xy_cm[1]) ** 2) ** 0.5
-                    if distance > 3:
+                    if distance > STRICT_PLACEMENT_TOLERANCE_CM:
                         reject_turn(
                             turn, action,
-                            f"completion claim named a goal outside the task's 3 cm tolerance; {expected_goal}",
+                            f"completion claim named a goal outside the task's {STRICT_PLACEMENT_TOLERANCE_CM:g} cm tolerance; {expected_goal}",
                         )
                         force_single_next = True
                         replan = True
                         break
-                    verification = verify_placement(sim, scene.target_id, scene.goal_xy_cm)
+                    verification = verify_placement(
+                        sim, scene.target_id, scene.goal_xy_cm,
+                        tolerance_cm=STRICT_PLACEMENT_TOLERANCE_CM)
                     _emit(
                         "log_verification", turn, action, verification,
                         diagnostic=_diagnostic(action),

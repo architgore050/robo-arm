@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from roboarm import cli, harness
 from roboarm.types import Action, ActionResult
-from roboarm.verification import PlacementVerification
+from roboarm.verification import STRICT_PLACEMENT_TOLERANCE_CM, PlacementVerification
 from roboarm.settings import MODEL
 
 
@@ -35,7 +35,8 @@ class LiveCliTests(unittest.TestCase):
         result = cli.run("place blue at drop zone", model=True)
 
         self.assertTrue(result.success)
-        verify_placement.assert_called_once_with(self.sim, "blue-cube", (54., 8.))
+        verify_placement.assert_called_once_with(
+            self.sim, "blue-cube", (54., 8.), tolerance_cm=STRICT_PLACEMENT_TOLERANCE_CM)
         choose_action.assert_called_once()
         self.assertEqual(choose_action.call_args.kwargs["model_id"], MODEL)
         self.assertTrue(choose_action.call_args.kwargs["include_image"])
@@ -58,6 +59,33 @@ class LiveCliTests(unittest.TestCase):
         verify_placement.assert_not_called()
         self.assertEqual(choose_action.call_count, 2)
         self.sim.close.assert_called_once()
+
+    @patch.object(harness, "verify_placement")
+    @patch.object(harness, "choose_actions")
+    @patch.object(harness, "perceive")
+    @patch.object(harness.TableSim, "from_scenario")
+    def test_custom_tolerance_governs_gate_call_and_feedback(
+        self, from_scenario, perceive, choose_action, verify_placement
+    ):
+        from_scenario.return_value = self.sim
+        perceive.return_value = self.observation
+        choose_action.side_effect = [
+            (Action("done", object_id="body-5", goal_xy_cm=(60, 8)),),
+            (Action("done", object_id="body-5", goal_xy_cm=(58, 8)),),
+        ]
+        verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
+
+        with patch.object(harness, "STRICT_PLACEMENT_TOLERANCE_CM", 5.0):
+            result = harness.run_episode("place the blue cube", max_turns=2)
+
+        self.assertTrue(result.success)
+        feedback = choose_action.call_args_list[1].args[2][-1]
+        self.assertIn(
+            "outside the task's 5 cm tolerance; expected goal (54, 8) cm within 5 cm",
+            feedback)
+        verify_placement.assert_called_once_with(
+            self.sim, "blue-cube", (54., 8.), tolerance_cm=5.0)
+        self.assertEqual(harness.STRICT_PLACEMENT_TOLERANCE_CM, STRICT_PLACEMENT_TOLERANCE_CM)
 
     @patch.object(harness, "verify_placement")
     @patch.object(harness, "choose_actions")

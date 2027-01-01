@@ -1,8 +1,9 @@
+import inspect
 import unittest
 
 from roboarm.sim import TableSim
 from roboarm.types import Action
-from roboarm.verification import verify_placement
+from roboarm.verification import STRICT_PLACEMENT_TOLERANCE_CM, verify_placement
 
 
 class SafetyVerificationTests(unittest.TestCase):
@@ -11,6 +12,10 @@ class SafetyVerificationTests(unittest.TestCase):
 
     def tearDown(self):
         self.sim.close()
+
+    def test_verify_placement_default_tolerance_is_strict_constant(self):
+        default = inspect.signature(verify_placement).parameters["tolerance_cm"].default
+        self.assertEqual(default, STRICT_PLACEMENT_TOLERANCE_CM)
 
     def test_move_result_reports_measured_end_effector_error(self):
         result = self.sim.execute(Action("move", 35, 16, 15))
