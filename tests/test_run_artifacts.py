@@ -151,7 +151,7 @@ def make_choose(plans, calls, trace_mutator=None):
         raw = json.dumps({"plan": str(plan)})
         trace = {
             "model": kwargs.get("model_id"),
-            "prompt_version": "bounded-rgbd-next-action-v3",
+            "prompt_version": "bounded-rgbd-next-action-v4",
             "frame_id": observation.frame.frame_id,
             "input_mode": "rgb_multi_view_plus_sensor_summary",
             "view_count": 2,

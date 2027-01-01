@@ -677,10 +677,10 @@ class IntentHarnessTests(unittest.TestCase):
         )
         events = []
         intent.choose_action("pick up the blue cube", observation(objects), on_request=events.append)
-        # #77: v3 distinguishes traces carrying this grasp prompt/summary
-        # (and the sibling trace fields) from pre-grasp-contract v2 traces.
-        self.assertEqual(intent.PROMPT_VERSION, "bounded-rgbd-next-action-v3")
-        self.assertEqual(events[0]["prompt_version"], "bounded-rgbd-next-action-v3")
+        # v4 (#24) distinguishes traces carrying the bounded-internal-retries
+        # sentence from v3 grasp-contract traces.
+        self.assertEqual(intent.PROMPT_VERSION, "bounded-rgbd-next-action-v4")
+        self.assertEqual(events[0]["prompt_version"], "bounded-rgbd-next-action-v4")
         prompt = events[0]["system_prompt"]
         self.assertIn("fingertip tips sit about 3.1 cm below commanded z_cm", prompt)
         self.assertIn("grasp_z_cm: descend to about this z_cm before closing", prompt)
@@ -691,6 +691,8 @@ class IntentHarnessTests(unittest.TestCase):
         self.assertIn("centre with the wrist image", prompt)
         self.assertIn("do not chase sliver x_cm/y_cm/height_cm", prompt)
         self.assertIn("back off and re-observe if it is lost", prompt)
+        self.assertIn("settled and retried internally a bounded number of times by the simulator", prompt)
+        self.assertIn("instead of repeating the same target unchanged", prompt)
         # grasp_z_cm = round(max(height_cm, height_cm/2 + 3.1), 1): 5 -> 5.6, 8 -> 8.0, 3 -> 4.6.
         by_id = {item["id"]: item for item in events[0]["sensor_summary"]["objects_from_rgbd_segmentation"]}
         self.assertEqual(by_id["body-5"]["grasp_z_cm"], 5.6)

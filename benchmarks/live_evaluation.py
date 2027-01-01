@@ -416,7 +416,7 @@ def run_live_matrix(
                     "variation_cm": variation_cm,
                     "max_turns": max_turns,
                     "structured_output": structured.get(model, True),
-                    "prompt_version": "bounded-rgbd-next-action-v3",
+                    "prompt_version": "bounded-rgbd-next-action-v4",
                     "endpoint_host": urlparse(endpoint).hostname,
                     "git_revision": _git_revision(),
                     "versions": python_packages,

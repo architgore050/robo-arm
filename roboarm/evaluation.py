@@ -68,12 +68,18 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
         if estimate is None:
             return TaskOutcome(name, seed, scene.target_id, False, False, False, False, True, 0, None,
                                "target not visible to camera/perception", ())
+        # Grasp descent mirrors intent.py's grasp_z (h=3 -> 4.6): descending to
+        # z=height for a 3 cm cube would put the tips below the table and the
+        # sim's fingertip guard correctly rejects it.
+        grasp_z_cm = max(estimate.height_cm, estimate.height_cm / 2 + 3.1)
         actions = (
             Action("move", estimate.x_cm, estimate.y_cm, estimate.height_cm + 10),
-            Action("move", estimate.x_cm, estimate.y_cm, estimate.height_cm),
+            Action("move", estimate.x_cm, estimate.y_cm, grasp_z_cm),
             Action("gripper", state="closed"),
             Action("move", scene.goal_xy_cm[0], scene.goal_xy_cm[1], 15),
-            Action("move", scene.goal_xy_cm[0], scene.goal_xy_cm[1], 5),
+            # Held cube bottom sits ~(h-2) cm below the EE target plane, so the place
+            # descent cannot go below z_cm = h without the cube striking the table.
+            Action("move", scene.goal_xy_cm[0], scene.goal_xy_cm[1], max(5.0, estimate.height_cm)),
             Action("gripper", state="open"),
         )
         grasped = False

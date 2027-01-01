@@ -35,7 +35,7 @@ _SESSION_ID = os.getenv("OPENCODE_SESSION_ID", "").strip() or str(uuid.uuid4())
 # (60 s per attempt, 3 attempts, jittered exponential backoff; ~183 s/turn worst).
 REQUEST_TIMEOUT_SECONDS = MODEL_REQUEST_TIMEOUT_SECONDS
 MAX_REQUEST_ATTEMPTS = MODEL_REQUEST_MAX_ATTEMPTS
-PROMPT_VERSION = "bounded-rgbd-next-action-v3"
+PROMPT_VERSION = "bounded-rgbd-next-action-v4"
 MAX_BATCH_ACTIONS = 5
 
 
@@ -298,6 +298,10 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "If recent history contains a rejected action or completion claim, use its feedback to replan and do not ",
         "repeat that rejected action or claim unchanged. After a rejected action, return exactly one action, then wait ",
         "for the next observation before batching again. ",
+        "Each move is settled and retried internally a bounded number of times by the simulator before ",
+        "it can be rejected, so a move rejection means the target was not reached within 2 cm even ",
+        "after retries: approach from a different staging pose (for example a higher hover, then ",
+        "descend) instead of repeating the same target unchanged. ",
         "Recovery mode: return exactly one action for this response. " if force_single else "",
         "Only when the requested object is visibly released at the requested destination, return ",
         "{\"kind\":\"done\",\"object_id\":\"body-N\",\"goal_xy_cm\":[x,y]}. ",
