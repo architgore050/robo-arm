@@ -303,6 +303,51 @@ class RunLogger:
     def on_action_result(self, turn: int, action: Any, result: Any) -> None:
         self.log_action_result(turn, action, result)
 
+    def record_action_image(self, turn: int, batch_index: int, frame: Any) -> dict[str, Any]:
+        """Persist post-action (post-gripper) images for one executed action.
+
+        Contract: ``record_action_image(turn, batch_index, frame) -> dict``
+        where ``frame`` is a ``sim.capture()``-style frame (``rgb`` primary
+        plus ``auxiliary_frames`` wrist views). Writes
+        ``images/turn-NNN-batchK-post_action-{primary,wrist}.png`` via the
+        media helpers and appends an ``action_image`` event carrying the
+        returned refs. Never raises: per-view failures are recorded as
+        ``image_error`` entries and an event-append failure as
+        ``event_error``; returns ``{}`` when disabled/finished.
+        """
+        if not self.is_enabled or self._finished or self._events.closed:
+            return {}
+        frame_id = getattr(frame, "frame_id", None)
+        views: list[tuple[str, Any]] = [("primary", getattr(frame, "rgb", None))]
+        for aux_index, aux_frame in enumerate(getattr(frame, "auxiliary_frames", ()) or ()):
+            view_name = "wrist" if aux_index == 0 else f"wrist_{aux_index}"
+            views.append((view_name, getattr(aux_frame, "rgb", None)))
+        images: list[dict[str, Any]] = []
+        for view_name, rgb in views:
+            entry: dict[str, Any] = {"view": view_name, "frame_id": frame_id}
+            if rgb is None:
+                entry["image_error"] = "no rgb array on frame"
+            else:
+                try:
+                    rel = (f"images/turn-{int(turn):03d}-batch{int(batch_index)}"
+                           f"-post_action-{view_name}.png")
+                    entry.update({"path": rel, **save_png(self.directory / rel, rgb)})
+                except Exception as exc:
+                    entry["image_error"] = f"{type(exc).__name__}: {exc}"
+            images.append(entry)
+        refs: dict[str, Any] = {
+            "turn": turn,
+            "batch_index": batch_index,
+            "stage": "post_action",
+            "frame_id": frame_id,
+            "images": images,
+        }
+        try:
+            self._append("action_image", turn, refs)
+        except Exception as exc:
+            refs = {**refs, "event_error": f"{type(exc).__name__}: {exc}"}
+        return refs
+
     def log_rejection(self, turn: int, action: Any, reason: str, *,
                       feedback: str | None = None,
                       diagnostic: Mapping[str, Any] | None = None) -> None:
@@ -491,6 +536,9 @@ class NullRunLogger:
 
     def on_action_result(self, *args, **kwargs):
         return None
+
+    def record_action_image(self, turn, batch_index, frame):
+        return {}
 
     def close(self):
         return None

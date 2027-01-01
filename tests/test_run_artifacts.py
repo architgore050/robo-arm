@@ -17,7 +17,7 @@ import numpy as np
 
 from roboarm import cli, harness, intent
 from roboarm.harness import _observation_payload, capture_diagnostic_ground_truth
-from roboarm.run_logging import RunLogger, create_run_logger, default_run_dir, sanitize
+from roboarm.run_logging import NULL_LOGGER, RunLogger, create_run_logger, default_run_dir, sanitize
 from roboarm.run_logging.media import encode_png
 from roboarm.types import Action, ActionResult, CameraInfo, ObjectEstimate, Observation
 from roboarm.verification import PlacementVerification
@@ -69,8 +69,32 @@ class FakeP:
         positions = {5: (0.35, -0.1, 0.65), 6: (0.55, 0.1, 0.66)}
         return positions[body_id], (0.0, 0.0, 0.0, 1.0)
 
+    def getAABB(self, body, link=-1, physicsClientId=None):
+        if body == 5:
+            return (0.325, -0.125, 0.625), (0.375, -0.075, 0.675)
+        if body == 6:
+            return (0.525, 0.075, 0.625), (0.575, 0.125, 0.695)
+        if link == 11:
+            return (0.34, -0.11, 0.695), (0.36, -0.09, 0.715)
+        # Finger links: true tip (AABB low) sits 5 cm below the joint
+        # origin at z=0.675, unlike the origin itself.
+        return (0.33, -0.12, 0.625), (0.37, -0.08, 0.73)
+
+    def getJointState(self, robot, joint, physicsClientId=None):
+        position = 0.0 if self._sim.held is not None else 0.04
+        return (position,) + (0.0,) * 7
+
+    def invertTransform(self, pos, orn):
+        return tuple(-float(v) for v in pos), orn
+
+    def multiplyTransforms(self, a_pos, a_orn, b_pos, b_orn):
+        return tuple(float(x) + float(y) for x, y in zip(a_pos, b_pos)), a_orn
+
     def getContactPoints(self, bodyA=None, physicsClientId=None):
-        return [(0, 0, 5, 0)] if self._sim.held is not None else []
+        if self._sim.held is None:
+            return []
+        return [(1, self._sim.robot, 5, 9, -1, (0.35, -0.1, 0.65), (0.35, -0.1, 0.66),
+                 (0.0, 0.0, 1.0), 0.0, 10.0) + (0.0,) * 16]
 
 
 class FakeSim:
@@ -92,7 +116,7 @@ class FakeSim:
         self.executed = []
 
     def capture(self):
-        return object()
+        return make_observation(1).frame
 
     def execute(self, action):
         self.executed.append(action)
@@ -330,9 +354,16 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(gt["end_effector"]["workspace_cm"], [20.0, 20.0])
             self.assertEqual(gt["end_effector"]["z_above_table_cm"], 8.0)
             self.assertEqual(gt["end_effector"]["position_error_vs_commanded_cm"], 0.0)
-            self.assertEqual(gt["fingertips"][0]["z_above_table_cm"], 5.0)
+            self.assertEqual(gt["finger_joint_origins"][0]["z_above_table_cm"], 5.0)
+            self.assertEqual(gt["fingertips"][0]["tip_z_above_table_cm"], 0.0)
+            self.assertEqual(gt["fingertips"][0]["z_above_table_cm"], 0.0)
+            self.assertEqual(gt["fingertips"][0]["joint_origin_z_above_table_cm"], 5.0)
+            self.assertEqual(gt["fingertips"][0]["tip_clearance_cm"], -5.0)
+            self.assertEqual(gt["fingertips"][0]["nearest_object_id"], "blue-cube")
             true_blue = next(o for o in gt["objects"] if o["body_id"] == 5)
             self.assertEqual(true_blue["workspace_cm"], [20.0, 20.0])
+            self.assertEqual(true_blue["top_z_above_table_cm"], 5.0)
+            self.assertEqual(true_blue["size_cm"], [5.0, 5.0, 5.0])
 
             model_event = events[2]
             self.assertTrue(model_event["chat_file"])
@@ -485,11 +516,27 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(
                 [e["kind"] for e in events],
                 ["episode_start", "observation", "model_request", "action_result", "action_result",
-                 "observation", "model_request", "verification", "episode_end"])
+                 "action_image", "observation", "model_request", "verification", "episode_end"])
             self.assertEqual([e["batch_index"] for e in events if e["kind"] == "action_result"], [1, 2])
+            action_image = next(e for e in events if e["kind"] == "action_image")
+            self.assertEqual(action_image["batch_index"], 2)
+            self.assertEqual(action_image["stage"], "post_action")
+            self.assertEqual([i["view"] for i in action_image["images"]], ["primary", "wrist"])
+            for entry in action_image["images"]:
+                self.assertTrue((directory / entry["path"]).is_file())
+                self.assertIn("batch2-post_action", entry["path"])
             close_event = [e for e in events if e["kind"] == "action_result"][1]
-            self.assertEqual(close_event["diagnostic_ground_truth"]["held_object_id"], "blue-cube")
-            self.assertEqual(close_event["diagnostic_ground_truth"]["contacting_object_ids"], [5])
+            close_gt = close_event["diagnostic_ground_truth"]
+            self.assertEqual(close_gt["held_object_id"], "blue-cube")
+            self.assertEqual(close_gt["contacting_object_ids"], [5])
+            self.assertEqual([j["link"] for j in close_gt["gripper"]["joint_positions"]], [9, 10])
+            self.assertEqual(close_gt["gripper"]["joint_positions"][0]["position_rad"], 0.0)
+            self.assertEqual(close_gt["held_offset"]["object_id"], "blue-cube")
+            self.assertEqual(close_gt["contact_points"][0]["object_body_id"], 5)
+            self.assertEqual(close_gt["contact_points"][0]["contact_position_world_m"],
+                             [0.35, -0.1, 0.66])
+            self.assertEqual(close_gt["finger_joint_origins"][0]["z_above_table_cm"], 5.0)
+            self.assertEqual(close_gt["fingertips"][0]["tip_z_above_table_cm"], 0.0)
             self.assertTrue(all(
                 e["diagnostic_ground_truth"]["not_model_visible"]
                 for e in events if "diagnostic_ground_truth" in e))
@@ -511,8 +558,12 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(summary["task_prompt"], "pick up the blue block and place it at x=54 cm, y=8 cm")
             self.assertEqual(summary["counts"]["turns"], 2)
             self.assertEqual(summary["counts"]["accepted_actions"], 2)
-            self.assertEqual(len(list((directory / "images").glob("turn-001-*.png"))), 2)
+            self.assertEqual(len(list((directory / "images").glob("turn-001-*.png"))), 4)
             self.assertEqual(len(list((directory / "images").glob("turn-002-*.png"))), 2)
+            self.assertEqual(
+                sorted(p.name for p in (directory / "images").glob("*post_action*")),
+                ["turn-001-batch2-post_action-primary.png",
+                 "turn-001-batch2-post_action-wrist.png"])
             self.assertEqual(len(list((directory / "chat").glob("*.json"))), 2)
 
     def test_real_intent_path_chat_artifact_matches_sent_payload_and_saved_pngs(self):
@@ -835,6 +886,100 @@ class RunArtifactsTests(unittest.TestCase):
                     harness.run_episode("pick blue", max_turns=1, artifact_dir=directory,
                                         on_observation=on_observation)
             self.assertEqual(snapshots[0], ["episode_start", "observation"])
+
+    def test_real_sim_diagnostic_reports_true_tip_below_cube_top_at_close(self):
+        from roboarm.sim import TableSim
+
+        sim = TableSim([("blue-cube", "blue", 28, 18, 5), ("red-cube", "red", 42, 42, 8)])
+        try:
+            moved = sim.execute(Action("move", 28, 18, 5))
+            self.assertTrue(moved.accepted, moved.detail)
+            closed = sim.execute(Action("gripper", state="closed"))
+            self.assertTrue(closed.accepted, closed.detail)
+            gt = capture_diagnostic_ground_truth(sim, Action("gripper", state="closed"))
+        finally:
+            sim.close()
+        self.assertTrue(gt["not_model_visible"])
+        self.assertTrue(gt["available"], gt.get("errors"))
+        blue_body = next(o["body_id"] for o in gt["objects"] if o["object_id"] == "blue-cube")
+        blue = next(o for o in gt["objects"] if o["body_id"] == blue_body)
+        self.assertAlmostEqual(blue["top_z_above_table_cm"], 5.0, delta=0.1)
+        self.assertAlmostEqual(blue["size_cm"][2], 5.0, delta=0.1)
+        self.assertAlmostEqual(blue["aabb"]["min_z_above_table_cm"], 0.0, delta=0.1)
+        self.assertEqual(len(gt["fingertips"]), 2)
+        for tip, origin in zip(gt["fingertips"], gt["finger_joint_origins"]):
+            # True tip (AABB low) at z=5 command sits ~1.9 cm above the
+            # table, well below the 5 cm cube top; the joint origin sits
+            # ~7.7 cm above the table and must not be read as the tip.
+            self.assertAlmostEqual(tip["tip_z_above_table_cm"], 1.9, delta=0.6)
+            self.assertAlmostEqual(tip["z_above_table_cm"], tip["tip_z_above_table_cm"], delta=0.001)
+            self.assertAlmostEqual(origin["z_above_table_cm"], 7.7, delta=0.6)
+            self.assertAlmostEqual(tip["joint_origin_z_above_table_cm"], 7.7, delta=0.6)
+            self.assertLess(tip["tip_clearance_vs_objects_cm"]["blue-cube"], -2.5)
+            self.assertAlmostEqual(tip["tip_clearance_cm"],
+                                   tip["tip_clearance_vs_objects_cm"]["blue-cube"], delta=0.001)
+            self.assertEqual(tip["nearest_object_id"], "blue-cube")
+        self.assertEqual(gt["held_object_id"], "blue-cube")
+        self.assertEqual([j["link"] for j in gt["gripper"]["joint_positions"]], [9, 10])
+        for joint in gt["gripper"]["joint_positions"]:
+            self.assertGreaterEqual(joint["position_rad"], 0.0)
+            self.assertLessEqual(joint["position_rad"], 0.04)
+        self.assertEqual(gt["held_offset"]["object_id"], "blue-cube")
+        self.assertEqual(gt["held_offset"]["body_id"], blue_body)
+        self.assertIn("centre_delta_vs_end_effector_cm", gt["held_offset"])
+        self.assertIn(blue_body, [c["object_body_id"] for c in gt["contact_points"]])
+
+    def test_diagnostic_capture_degrades_per_section_without_aabb_or_joint_state(self):
+        sim = FakeSim()
+        missing = {"getAABB": AttributeError("no aabb"), "getJointState": AttributeError("no joint state")}
+        with patch.object(FakeP, "getAABB", side_effect=missing["getAABB"]), \
+                patch.object(FakeP, "getJointState", side_effect=missing["getJointState"]):
+            gt = capture_diagnostic_ground_truth(sim)
+            self.assertTrue(gt["available"], gt.get("errors"))
+            self.assertEqual(gt["finger_joint_origins"][0]["z_above_table_cm"], 5.0)
+            self.assertIn("no aabb", gt["fingertips"][0]["aabb_error"])
+            self.assertIn("no aabb", gt["objects"][0]["aabb_error"])
+            self.assertEqual(gt["objects"][0]["workspace_cm"], [20.0, 20.0])
+            self.assertIn("no joint state", gt["gripper"]["joint_positions"][0]["error"])
+            with tempfile.TemporaryDirectory() as tempdir:
+                directory = Path(tempdir) / "run"
+                with fake_episode([DONE]):
+                    with redirect_stdout(io.StringIO()):
+                        result = harness.run_episode(
+                            "pick blue", max_turns=1, artifact_dir=directory)
+                self.assertTrue(result.success)
+
+    def test_record_action_image_records_failures_and_null_logger_is_noop(self):
+        self.assertEqual(NULL_LOGGER.record_action_image(1, 2, object()), {})
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="post action", model_id="muse-ember-1.1")
+            failed = logger.record_action_image(1, 2, object())
+            self.assertIn("image_error", failed["images"][0])
+            refs = logger.record_action_image(1, 2, make_observation(3).frame)
+            self.assertEqual([i["view"] for i in refs["images"]], ["primary", "wrist"])
+            for entry in refs["images"]:
+                self.assertTrue((directory / entry["path"]).is_file())
+                self.assertIn("turn-001-batch2-post_action", entry["path"])
+            logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            kinds = [e["kind"] for e in load_events(directory)]
+            self.assertEqual(kinds.count("action_image"), 2)
+
+    def test_post_action_image_not_captured_without_logger(self):
+        plans = [(Action("gripper", state="closed"),), DONE]
+        captures = []
+        original_capture = FakeSim.capture
+
+        def counting(self):
+            captures.append(1)
+            return original_capture(self)
+
+        with fake_episode(plans):
+            with patch.object(FakeSim, "capture", counting), redirect_stdout(io.StringIO()):
+                result = harness.run_episode("pick blue", max_turns=2)  # no artifact_dir
+        self.assertTrue(result.success)
+        # One pre-action capture per turn; no post-action capture logged.
+        self.assertEqual(len(captures), 2)
 
     def test_real_sim_wrist_and_primary_pngs_are_320x240(self):
         from roboarm.sim import TableSim
