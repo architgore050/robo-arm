@@ -599,6 +599,15 @@ def run_live_matrix(
                         exception_outcome_kind = _safe_outcome_kind(exc)
                         success = False
                         error = redact_text(f"{type(exc).__name__}: {exc}")
+                        # #170.3: append before finish -- the Exception
+                        # guard below cannot catch a second interrupt
+                        # landing inside finish, and it must not drop
+                        # the in-flight episode from the summary.
+                        results.append(_episode_result(
+                            model=model, scenario=scenario, seed=seed, modality=modality,
+                            episode_dir=episode_dir, success=success, error=error,
+                            episode_started=episode_started, artifacts=artifacts, outcome=outcome,
+                            exception_outcome_kind=exception_outcome_kind))
                         if not finished:
                             aborted_outcome: dict[str, Any] = {"aborted": True}
                             if exception_outcome_kind:
@@ -608,11 +617,6 @@ def run_live_matrix(
                                                  wall_seconds=time.perf_counter() - episode_started)
                             except Exception:
                                 pass  # never mask the interrupt with a recording failure
-                        results.append(_episode_result(
-                            model=model, scenario=scenario, seed=seed, modality=modality,
-                            episode_dir=episode_dir, success=success, error=error,
-                            episode_started=episode_started, artifacts=artifacts, outcome=outcome,
-                            exception_outcome_kind=exception_outcome_kind))
                         raise
                     results.append(_episode_result(
                         model=model, scenario=scenario, seed=seed, modality=modality,

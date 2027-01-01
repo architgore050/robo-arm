@@ -605,6 +605,32 @@ class LiveEvaluationTests(unittest.TestCase):
             result = json.loads((Path(episode.artifact_dir) / "result.json").read_text())
             self.assertEqual(result["outcome"], {})
 
+    def test_second_interrupt_during_aborted_finish_still_records_episode(self):
+        # #170.3: a second KeyboardInterrupt inside artifacts.finish
+        # (unguarded by the handler's except Exception) propagates, but
+        # the in-flight episode was already appended, so the finally
+        # summary still counts it.
+        def episode_runner(**kwargs):
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with patch.object(EpisodeArtifacts, "finish",
+                              side_effect=KeyboardInterrupt), \
+                    self.assertRaises(KeyboardInterrupt):
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0, 1),
+                    artifact_root=tempdir, episode_runner=episode_runner,
+                    task_factory=lambda s, seed: "task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                )
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["episode_count"], 1)
+            self.assertFalse(summary["complete"])
+            self.assertEqual(summary["interrupted_by"], "KeyboardInterrupt")
+            self.assertFalse(summary["episodes"][0]["success"])
+            self.assertTrue(summary["episodes"][0]["error"].startswith("KeyboardInterrupt"))
+            self.assertEqual(summary["episodes"][0]["termination"], "episode_error")
+
     def test_periodic_summary_is_written_after_each_episode(self):
         # #168: inspect summary.json *during* episode 2 -- the finally
         # rewrite cannot mask a missing periodic write here, and this
