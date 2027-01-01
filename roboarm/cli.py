@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from pathlib import Path
 
 from .evaluation import evaluate_scenario, run_catalog
 from .harness import run_episode
+from .run_logging import default_run_dir
 from .scenarios import scenario_names
 from .settings import MODEL
 
@@ -26,15 +28,31 @@ def run(
     on_request: Callable | None = None,
     on_observation: Callable | None = None,
     on_action_result: Callable | None = None,
+    artifact_dir: str | Path | None = None,
+    disable_run_artifacts: bool = False,
 ):
-    """Compatibility facade: offline baseline or the shared agentic harness."""
+    """Compatibility facade: offline baseline or the shared agentic harness.
+
+    ``--model`` runs write per-run artifacts by default (see
+    ``roboarm.run_logging``); pass ``artifact_dir`` to override the
+    directory or ``disable_run_artifacts=True`` to turn logging off.
+    Scripted (non-model) runs are not logged: they have no model loop and
+    already report through the evaluation path.
+    """
     if not model:
+        if artifact_dir is not None and not disable_run_artifacts:
+            print("warning: run artifacts are only written for --model runs; ignoring artifact_dir")
         outcome = evaluate_scenario(scenario, seed=seed, variation_cm=variation_cm, gui=gui)
         print(
             f"offline scenario={outcome.scenario} seed={outcome.seed} success={outcome.success} "
             f"grasped={outcome.grasped} distance_cm={outcome.distance_cm} detail={outcome.detail}"
         )
         return outcome
+    selected_artifact_dir = None
+    if not disable_run_artifacts:
+        selected_artifact_dir = (
+            Path(artifact_dir) if artifact_dir is not None else default_run_dir(task)
+        )
     return run_episode(
         task,
         gui=gui,
@@ -49,6 +67,7 @@ def run(
         on_request=on_request,
         on_observation=on_observation,
         on_action_result=on_action_result,
+        artifact_dir=selected_artifact_dir,
     )
 
 
@@ -61,6 +80,12 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--variation-cm", type=float, default=0.0)
     parser.add_argument("--model", action="store_true", help=f"run image-capable OpenCode model {MODEL}")
+    parser.add_argument("--artifact-dir", "--run-artifact-dir", dest="artifact_dir", type=Path, default=None,
+                        help="directory for per-run model artifacts (default: artifacts/runs/<timestamp>-<task-slug>-<rand6>/; "
+                             "must be new or empty when overridden; ignored for scripted/catalog runs)")
+    parser.add_argument("--no-run-logging", "--disable-run-logging", "--no-artifacts",
+                        dest="disable_run_artifacts", action="store_true",
+                        help="disable automatic per-run artifact logging for --model runs")
     parser.add_argument("--evaluate-catalog", action="store_true", help="run offline scripted episodes across all scenarios")
     parser.add_argument("--max-tasks", type=int, default=None, help="bound catalog evaluation to the first N scenarios")
     args = parser.parse_args()
@@ -73,6 +98,8 @@ def main() -> None:
     if args.evaluate_catalog:
         if args.model:
             parser.error("--evaluate-catalog is offline; omit --model")
+        if args.artifact_dir is not None and not args.disable_run_artifacts:
+            print("warning: --artifact-dir is ignored for --evaluate-catalog (scripted runs are not logged)")
         outcomes = run_catalog(seed=args.seed, variation_cm=args.variation_cm, max_tasks=args.max_tasks)
         for outcome in outcomes:
             print(
@@ -90,6 +117,8 @@ def main() -> None:
         seed=args.seed,
         variation_cm=args.variation_cm,
         model=args.model,
+        artifact_dir=args.artifact_dir,
+        disable_run_artifacts=args.disable_run_artifacts,
     )
 
 

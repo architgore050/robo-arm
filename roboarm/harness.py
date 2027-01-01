@@ -2,15 +2,24 @@
 
 The CLI and benchmark adapters call :func:`run_episode`; only this module
 coordinates perception, model requests, simulation actions, and verification.
+Per-run logging is delegated to the standalone ``roboarm.run_logging``
+package: this module issues coarse ``log_*`` commands on a logger facade
+(or the no-op ``NULL_LOGGER``) and owns the simulator-side diagnostic
+ground-truth capture, which runs only while a logger is enabled.
 """
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import time
 from collections.abc import Callable
+from dataclasses import asdict, is_dataclass
+from pathlib import Path
 
-from .intent import choose_actions
+from .intent import PROMPT_VERSION, choose_actions
 from .perception import perceive
+from .run_logging import NULL_LOGGER, create_run_logger, default_run_dir
 from .scenarios import make_scenario, scenario_names
 from .settings import (
     MODEL,
@@ -22,6 +31,220 @@ from .settings import (
 from .sim import TableSim
 from .types import ActionResult
 from .verification import verify_placement
+
+_WORKSPACE_ORIGIN_M = (0.15, -0.3)
+_DEFAULT_TABLE_Z_M = 0.625
+
+
+def _workspace_pose(pos_m, table_z_m: float) -> dict:
+    x, y, z = float(pos_m[0]), float(pos_m[1]), float(pos_m[2])
+    return {
+        "world_m": [x, y, z],
+        "workspace_cm": [round((x - _WORKSPACE_ORIGIN_M[0]) * 100, 3),
+                         round((y - _WORKSPACE_ORIGIN_M[1]) * 100, 3)],
+        "z_above_table_cm": round((z - table_z_m) * 100, 3),
+    }
+
+
+def capture_diagnostic_ground_truth(sim, commanded_action=None) -> dict:
+    """Snapshot simulator truth for offline diagnosis (never model-visible).
+
+    Owned by the harness because only it may query the sim. Best-effort:
+    every failure degrades to an ``errors`` entry, and any unexpected
+    exception returns an ``available: false`` payload -- capture errors
+    must never crash an episode. Callers must invoke this only while a
+    run logger is enabled (see ``_diagnostic`` in ``run_episode``).
+    """
+    try:
+        return _capture_diagnostic_ground_truth(sim, commanded_action)
+    except Exception as exc:
+        return {
+            "not_model_visible": True,
+            "available": False,
+            "errors": [f"capture failed: {type(exc).__name__}: {exc}"],
+        }
+
+
+def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
+    gt: dict = {"not_model_visible": True, "available": False}
+    errors: list[str] = []
+    try:
+        table_z = float(getattr(sim, "table_z", _DEFAULT_TABLE_Z_M))
+    except (TypeError, ValueError):
+        table_z = _DEFAULT_TABLE_Z_M
+    gt["table_z_m"] = table_z
+
+    def plain_action(action):
+        if action is None:
+            return {}
+        if is_dataclass(action) and not isinstance(action, type):
+            return asdict(action)
+        return {"action": str(action)}
+
+    commanded: dict = {"action": plain_action(commanded_action)}
+    commanded_move = None
+    if commanded_action is not None and getattr(commanded_action, "kind", None) == "move":
+        try:
+            x, y, z = (float(commanded_action.x_cm), float(commanded_action.y_cm),
+                       float(commanded_action.z_cm))
+            target_m = [0.15 + x / 100, -0.3 + y / 100, table_z + z / 100 - 0.02]
+            commanded_move = {"workspace_cm": [x, y], "z_cm": z, "ee_target_world_m": target_m}
+            commanded["move_target"] = commanded_move
+            commanded["commanded_orientation_euler_rad"] = [math.pi, 0.0, 0.0]
+        except (TypeError, ValueError, AttributeError) as exc:
+            errors.append(f"commanded move: {exc}")
+    if commanded_action is not None:
+        gt["commanded"] = commanded
+
+    p = getattr(sim, "p", None)
+    robot = getattr(sim, "robot", None)
+    if p is None or robot is None:
+        gt["errors"] = errors + ["simulator unavailable for diagnostic capture"]
+        return gt
+    client = getattr(sim, "client", None)
+
+    def link_pose(link: int) -> dict:
+        state = p.getLinkState(robot, link, computeForwardKinematics=True, physicsClientId=client)
+        pose = _workspace_pose(state[4], table_z)
+        pose["link"] = int(link)
+        return pose
+
+    try:
+        ee_link = int(getattr(sim, "ee_link", 11))
+        ee = link_pose(ee_link)
+        try:
+            state = p.getLinkState(robot, ee_link, computeForwardKinematics=True, physicsClientId=client)
+            orn = state[5]
+            try:
+                euler = p.getEulerFromQuaternion(orn)
+            except TypeError:
+                euler = p.getEulerFromQuaternion(orn, physicsClientId=client)
+            ee["orientation_euler_rad"] = [float(v) for v in euler]
+            ee["orientation_quat_xyzw"] = [float(v) for v in orn]
+            if commanded_move is not None:
+                ee["commanded_orientation_euler_rad"] = [math.pi, 0.0, 0.0]
+        except Exception as exc:
+            ee["orientation_error"] = f"{type(exc).__name__}: {exc}"
+        if commanded_move is not None:
+            target = commanded_move["ee_target_world_m"]
+            ee["position_error_vs_commanded_cm"] = round(math.dist(ee["world_m"], target) * 100, 3)
+            ee["delta_vs_commanded_ee_target_cm"] = [
+                round((ee["world_m"][i] - target[i]) * 100, 3) for i in range(3)]
+        gt["end_effector"] = ee
+        gt["available"] = True
+    except Exception as exc:
+        errors.append(f"end_effector: {type(exc).__name__}: {exc}")
+
+    try:
+        fingers = []
+        for link in (getattr(sim, "gripper_joints", None) or [9, 10]):
+            try:
+                fingers.append(link_pose(int(link)))
+            except Exception as exc:
+                fingers.append({"link": int(link), "error": f"{type(exc).__name__}: {exc}"})
+        gt["fingertips"] = fingers
+    except Exception as exc:
+        errors.append(f"fingertips: {type(exc).__name__}: {exc}")
+
+    objects: list[dict] = []
+    try:
+        for obj in getattr(sim, "objects", ()) or ():
+            try:
+                body_id = int(obj.body_id)
+                pos, orn = p.getBasePositionAndOrientation(body_id, physicsClientId=client)
+                objects.append({
+                    "object_id": getattr(obj, "object_id", None),
+                    "color": getattr(obj, "color", None),
+                    "body_id": body_id,
+                    "height_cm": getattr(obj, "height_cm", None),
+                    **_workspace_pose(pos, table_z),
+                    "orientation_quat_xyzw": [float(v) for v in orn] if orn is not None else None,
+                })
+            except Exception as exc:
+                objects.append({
+                    "object_id": getattr(obj, "object_id", None),
+                    "body_id": getattr(obj, "body_id", None),
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
+        gt["objects"] = objects
+    except Exception as exc:
+        errors.append(f"objects: {type(exc).__name__}: {exc}")
+
+    held = getattr(sim, "held", None)
+    gt["held_object_id"] = getattr(held, "object_id", None) if held is not None else None
+    gt["grasp_constraint_active"] = getattr(sim, "_grasp_constraint", None) is not None
+    try:
+        contacts = p.getContactPoints(bodyA=robot, physicsClientId=client) or ()
+        touching = sorted({int(c[2]) for c in contacts})
+        scene_ids = {int(o.body_id) for o in (getattr(sim, "objects", ()) or ()) if hasattr(o, "body_id")}
+        gt["contacting_body_ids"] = touching
+        gt["contacting_object_ids"] = [bid for bid in touching if bid in scene_ids]
+    except Exception as exc:
+        errors.append(f"contacts: {type(exc).__name__}: {exc}")
+
+    if errors:
+        gt["errors"] = errors
+    return gt
+
+
+def _camera_payload(info) -> dict:
+    if info is None:
+        return {}
+    return {
+        "width": getattr(info, "width", None),
+        "height": getattr(info, "height", None),
+        "near_m": getattr(info, "near_m", None),
+        "far_m": getattr(info, "far_m", None),
+        "fov_deg": getattr(info, "fov_deg", None),
+        "eye_m": getattr(info, "eye_m", None),
+        "target_m": getattr(info, "target_m", None),
+        "view_matrix": getattr(info, "view_matrix", None),
+        "projection_matrix": getattr(info, "projection_matrix", None),
+        "table_z_m": getattr(info, "table_z_m", None),
+        "workspace_origin_m": getattr(info, "workspace_origin_m", None),
+    }
+
+
+def _object_payload(obj) -> dict:
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return asdict(obj)
+    if hasattr(obj, "__dict__"):
+        return {k: v for k, v in vars(obj).items() if not k.startswith("_")}
+    fields = ("object_id", "color", "x_cm", "y_cm", "height_cm", "width_cm",
+              "confidence", "depth_valid", "segmentation_id")
+    return {name: getattr(obj, name, None) for name in fields}
+
+
+def _observation_payload(observation) -> dict:
+    """Translate a perception observation into the logger's plain payload."""
+    frame = getattr(observation, "frame", None)
+
+    def view_entry(name, view_frame):
+        return {
+            "view": name,
+            "frame_id": getattr(view_frame, "frame_id", None),
+            "rgb": getattr(view_frame, "rgb", None),
+            "depth_m": getattr(view_frame, "depth_m", None),
+            "segmentation_ids": getattr(view_frame, "segmentation_ids", None),
+        }
+
+    views = [view_entry("primary_workspace", frame)]
+    auxiliary_cameras = []
+    for index, aux in enumerate(getattr(frame, "auxiliary_frames", ()) or ()):
+        views.append(view_entry(f"wrist_auxiliary_{index}", aux))
+        auxiliary_cameras.append({
+            "frame_id": getattr(aux, "frame_id", None),
+            "captured_at": getattr(aux, "captured_at", None),
+            "camera": _camera_payload(getattr(aux, "camera", None)),
+        })
+    return {
+        "frame_id": getattr(frame, "frame_id", None),
+        "captured_at": getattr(frame, "captured_at", None),
+        "objects": [_object_payload(o) for o in (getattr(observation, "objects", ()) or ())],
+        "camera": _camera_payload(getattr(frame, "camera", None)),
+        "auxiliary_cameras": auxiliary_cameras,
+        "views": views,
+    }
 
 
 def run_episode(
@@ -40,12 +263,22 @@ def run_episode(
     on_request: Callable | None = None,
     on_observation: Callable | None = None,
     on_action_result: Callable | None = None,
+    artifact_dir: str | Path | None = None,
+    run_logger=None,
+    run_recorder=None,
 ):
     """Run one LLM-controlled episode and return the independent placement result.
 
     Model IDs can be overridden for a paired evaluation, while the default ID,
     modality policy, and provider settings come from ``roboarm.settings``.
     Catalog-driven callers pass that candidate's modality metadata explicitly.
+
+    ``artifact_dir`` enables per-run logging via ``roboarm.run_logging``
+    (the directory must be new/empty); ``run_logger`` (legacy alias
+    ``run_recorder``) may supply a prepared logger. Without either, the
+    no-op ``NULL_LOGGER`` facade is used and no diagnostic ground truth is
+    captured. Logging never alters the model-visible prompt or history,
+    and a logging failure warns once and falls back to the null logger.
     """
     selected_model = model_id or MODEL
     image_enabled = (
@@ -63,34 +296,180 @@ def run_episode(
     if not 0 <= variation_cm <= 6:
         raise ValueError("variation_cm must be between 0 and 6")
 
+    episode_started = time.perf_counter()
     scene = make_scenario(scenario, seed, variation_cm)
-    sim = TableSim.from_scenario(scene, gui=gui)
+
+    logger = run_logger if run_logger is not None else run_recorder
+    if logger is None and artifact_dir is not None:
+        try:
+            logger = create_run_logger(
+                Path(artifact_dir),
+                task=task,
+                model_id=selected_model,
+                modalities=model_modalities,
+                image_enabled=image_enabled,
+                structured_output=selected_structured_output,
+                scenario=scenario,
+                seed=seed,
+                variation_cm=variation_cm,
+                max_turns=max_turns,
+                gui=gui,
+                prompt_version=PROMPT_VERSION,
+                target_id=scene.target_id,
+                goal_xy_cm=scene.goal_xy_cm,
+            )
+        except Exception as exc:
+            print(f"warning: run artifact logging disabled for {artifact_dir}: {exc}")
+            logger = None
+    if logger is None:
+        logger = NULL_LOGGER
+    logger_directory = getattr(logger, "directory", None)
+    if logger_directory is not None:
+        print(f"run_artifacts={logger_directory}")
+
+    logger_failed = False
+    recording_total_s = 0.0
+    diagnostic_total_s = 0.0
+
+    def _logger_active() -> bool:
+        return not logger_failed and bool(getattr(logger, "is_enabled", True))
+
+    def _emit(method: str, *args, **kwargs):
+        nonlocal logger, logger_failed, recording_total_s
+        if not _logger_active():
+            return None
+        started = time.perf_counter()
+        try:
+            return getattr(logger, method)(*args, **kwargs)
+        except Exception as exc:
+            logger_failed = True
+            try:
+                logger.close()
+            except Exception:
+                pass
+            logger = NULL_LOGGER
+            print(f"warning: run artifact logging failed: {exc}")
+            return None
+        finally:
+            recording_total_s += time.perf_counter() - started
+
+    def _diagnostic(action=None):
+        # The invariant: no active logger => zero simulator GT queries, and
+        # a capture failure degrades to an errors payload, never a crash.
+        # Capture time is attributed to diagnostic_s (not perception/recording).
+        nonlocal diagnostic_total_s
+        if not _logger_active():
+            return None
+        started = time.perf_counter()
+        try:
+            return capture_diagnostic_ground_truth(sim, action)
+        except Exception as exc:
+            return {"not_model_visible": True, "available": False,
+                    "errors": [f"capture failed: {type(exc).__name__}: {exc}"]}
+        finally:
+            diagnostic_total_s += time.perf_counter() - started
+
+    def _timings(perception_s: float, inference_s: float, simulation_s: float) -> dict:
+        return {
+            "perception_s": round(perception_s, 6),
+            "inference_s": round(inference_s, 6),
+            "simulation_s": round(simulation_s, 6),
+            "recording_s": round(recording_total_s, 6),
+            "diagnostic_s": round(diagnostic_total_s, 6),
+        }
+
+    sim = None
+    perception_total_s = 0.0
+    inference_total_s = 0.0
+    simulation_total_s = 0.0
     try:
+        sim = TableSim.from_scenario(scene, gui=gui)
         print("Simulation: PyBullet DIRECT" if not gui else "Simulation: PyBullet GUI")
         history: list[str] = []
         last_recovery_feedback: str | None = None
         force_single_next = False
+        recorded_model_turns: set[int] = set()
+
+        def _recorder_on_request(turn: int):
+            def _callback(trace) -> None:
+                recorded_model_turns.add(turn)
+                _emit("log_model_call", turn, trace)
+                if on_request is not None:
+                    on_request(trace)
+            return _callback
+
+        def _synthesized_model_event(turn: int, observation, actions=(), error=None) -> None:
+            if not _logger_active():
+                return
+            summary = {
+                "task": task,
+                "recent_turns": list(history),
+                "objects_from_rgbd_segmentation": [
+                    {"id": o.get("object_id") or o.get("id")}
+                    for o in _observation_payload(observation)["objects"]],
+            }
+            _emit(
+                "log_model_call", turn,
+                {
+                    "model": selected_model,
+                    "frame_id": getattr(getattr(observation, "frame", None), "frame_id", None),
+                    "prompt_version": PROMPT_VERSION,
+                    "input_mode": "rgb_plus_sensor_summary" if image_enabled else "sensor_summary_only",
+                    "view_count": 0,
+                    "structured_output": selected_structured_output,
+                    "attempts": 0,
+                    "attempt_errors": [],
+                    "attempt_records": [],
+                    "retry_count": 0,
+                    "latency_seconds": None,
+                    "raw_response": None,
+                    "response_message": None,
+                    "reasoning_present": False,
+                    "parsed_actions": [asdict(a) for a in actions],
+                    "status_code": None,
+                    "usage": None,
+                    "error": error,
+                    "recent_turns": list(history),
+                    "sensor_summary": summary,
+                    "user_text": json.dumps(summary),
+                    "system_prompt": None,
+                    "synthesized_by_harness": True,
+                },
+            )
 
         def reject_turn(turn: int, action, reason: str) -> None:
             """Record rejected decisions and give the agent feedback next turn."""
             nonlocal history, last_recovery_feedback
             last_recovery_feedback = reason
-            if on_action_result is not None:
-                on_action_result(turn, action, ActionResult(False, reason))
-            history.append(
+            feedback = (
                 f"turn {turn}: action={action}; rejected={reason}; "
                 f"visible_objects={objects or 'none'}"
             )
+            if on_action_result is not None:
+                on_action_result(turn, action, ActionResult(False, reason))
+            history.append(feedback)
             history = history[-6:]
             print(f"turn={turn} decision_rejected={reason}; asking model to replan")
+            _emit(
+                "log_rejection", turn, action, reason,
+                feedback=feedback,
+                diagnostic=_diagnostic(action),
+            )
 
         for turn in range(1, max_turns + 1):
             started = time.perf_counter()
             phase = time.perf_counter()
             observation = perceive(sim.capture())
+            perception_s = time.perf_counter() - phase
+            perception_total_s += perception_s
+            if _logger_active():
+                _emit(
+                    "log_observation", turn, _observation_payload(observation),
+                    stage="pre_action",
+                    diagnostic=_diagnostic(),
+                )
             if on_observation is not None:
                 on_observation(turn, observation)
-            perception_s = time.perf_counter() - phase
             objects = ", ".join(
                 f"{obj.color} id={obj.segmentation_id}@({obj.x_cm:.1f},{obj.y_cm:.1f},{obj.height_cm:.1f}cm)"
                 for obj in observation.objects
@@ -106,17 +485,22 @@ def run_episode(
                     include_image=image_enabled,
                     structured_output=selected_structured_output,
                     session_id=session_id,
-                    on_request=on_request,
+                    on_request=_recorder_on_request(turn),
                     force_single=force_single_next,
                 )
             except RuntimeError as exc:
                 message = str(exc)
+                if turn not in recorded_model_turns:
+                    _synthesized_model_event(turn, observation, error=message)
                 if not message.startswith("model returned an invalid action:"):
                     raise
                 reject_turn(turn, None, message)
                 force_single_next = True
                 continue
+            if turn not in recorded_model_turns:
+                _synthesized_model_event(turn, observation, actions=actions)
             inference_s = time.perf_counter() - phase
+            inference_total_s += inference_s
             force_single_next = False
             print(f"turn={turn} planned_actions={len(actions)}")
             replan = False
@@ -148,6 +532,10 @@ def run_episode(
                         replan = True
                         break
                     verification = verify_placement(sim, scene.target_id, scene.goal_xy_cm)
+                    _emit(
+                        "log_verification", turn, action, verification,
+                        diagnostic=_diagnostic(action),
+                    )
                     print(
                         f"turn={turn} action={action} verified={verification.success} detail={verification.detail} "
                         f"distance_cm={verification.distance_cm:.2f} perception_s={perception_s:.3f} "
@@ -158,11 +546,24 @@ def run_episode(
                         force_single_next = True
                         replan = True
                         break
+                    _emit(
+                        "finish", success=True, outcome_kind="verified_success",
+                        verification=verification,
+                        wall_seconds=time.perf_counter() - episode_started,
+                        timings=_timings(perception_total_s, inference_total_s, simulation_total_s),
+                    )
                     return verification
 
                 phase = time.perf_counter()
                 result = sim.execute(action)
                 simulation_s = time.perf_counter() - phase
+                simulation_total_s += simulation_s
+                _emit(
+                    "log_action_result", turn, action, result,
+                    batch_index=index, batch_size=len(actions),
+                    diagnostic=_diagnostic(action),
+                    simulation_s=simulation_s,
+                )
                 print(
                     f"turn={turn} batch_action={index}/{len(actions)} action={action} accepted={result.accepted} "
                     f"detail={result.detail} perception_s={perception_s:.3f} inference_s={inference_s:.3f} "
@@ -188,8 +589,27 @@ def run_episode(
         if last_recovery_feedback:
             reason += f"; last rejected decision: {last_recovery_feedback}"
         raise RuntimeError(reason)
+    except BaseException as exc:
+        outcome_kind = (
+            "max_turns_exhausted"
+            if isinstance(exc, RuntimeError) and str(exc).startswith("model did not complete within")
+            else "terminal_error"
+        )
+        _emit(
+            "finish", success=False, outcome_kind=outcome_kind, error=exc,
+            wall_seconds=time.perf_counter() - episode_started,
+            timings=_timings(perception_total_s, inference_total_s, simulation_total_s),
+        )
+        raise
     finally:
-        sim.close()
+        if sim is not None:
+            sim.close()
+        try:
+            logger.close()
+        except Exception as exc:
+            print(f"warning: run artifact close failed: {exc}")
+        if logger_directory is not None:
+            print(f"run_artifacts={logger_directory}")
 
 
 def main() -> None:
@@ -202,12 +622,21 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--variation-cm", type=float, default=0.0)
     parser.add_argument("--model", default=MODEL)
+    parser.add_argument("--artifact-dir", "--run-artifact-dir", dest="artifact_dir", type=Path, default=None,
+                        help="directory for per-run artifacts (default: artifacts/runs/<timestamp>-<task-slug>-<rand6>/; "
+                             "must be new or empty when overridden)")
+    parser.add_argument("--no-run-logging", "--disable-run-logging", "--no-artifacts",
+                        dest="disable_run_artifacts", action="store_true",
+                        help="disable automatic per-run artifact logging")
     args = parser.parse_args()
     if args.max_turns < 1 or not 0 <= args.variation_cm <= 6:
         parser.error("max-turns must be positive and variation-cm must be between 0 and 6")
     scene = make_scenario(args.scenario, args.seed, args.variation_cm)
     target = next(obj for obj in scene.objects if obj[0] == scene.target_id)
     print(f"model={args.model} modalities={sorted(MODEL_INPUT_MODALITIES)} target={target[0]}")
+    artifact_dir = None
+    if not args.disable_run_artifacts:
+        artifact_dir = args.artifact_dir if args.artifact_dir is not None else default_run_dir(args.task)
     result = run_episode(
         args.task,
         gui=args.gui,
@@ -216,6 +645,7 @@ def main() -> None:
         seed=args.seed,
         variation_cm=args.variation_cm,
         model_id=args.model,
+        artifact_dir=artifact_dir,
     )
     print(f"success={result.success} detail={result.detail}")
 

@@ -113,6 +113,7 @@ class IntentHarnessTests(unittest.TestCase):
         records = events[0]["attempt_records"]
         self.assertEqual([r["attempt"] for r in records], [1, 2])
         self.assertEqual([r["outcome"] for r in records], ["timeout", "ok"])
+        self.assertEqual([r["status_code"] for r in records], [None, 200])
         self.assertEqual(records[0]["error"], "TimeoutError: slow first response")
         self.assertIsNone(records[1]["error"])
         # New fields stay JSON-serializable (whole-event dumps is not asserted
@@ -122,6 +123,43 @@ class IntentHarnessTests(unittest.TestCase):
         json.dumps(records)
         clock.sleep.assert_called_once_with(.5)
 
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_malformed_json_body_records_invalid_response_attempt(self, urlopen):
+        bad = Mock()
+        bad.__enter__ = Mock(return_value=bad)
+        bad.__exit__ = Mock(return_value=False)
+        bad.read.return_value = b"not-json{{"
+        urlopen.return_value = bad
+        events = []
+        with self.assertRaisesRegex(RuntimeError, "model returned an invalid action"):
+            intent.choose_action("sort", observation(), on_request=events.append)
+        self.assertEqual(urlopen.call_count, 1)
+        records = events[0]["attempt_records"]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["attempt"], 1)
+        self.assertEqual(records[0]["outcome"], "invalid_response")
+        self.assertEqual(records[0]["status_code"], 200)
+        self.assertIn("JSONDecodeError", records[0]["error"])
+        json.dumps(records)
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_reasoning_details_marks_reasoning_present(self, urlopen):
+        payload = {"choices": [{"message": {"content": json.dumps({"kind": "gripper", "state": "open"}),
+                                             "reasoning_details": [{"type": "reasoning.text", "text": "hmm"}]}}]}
+        resp = Mock()
+        resp.__enter__ = Mock(return_value=resp)
+        resp.__exit__ = Mock(return_value=False)
+        resp.read.return_value = json.dumps(payload).encode()
+        urlopen.return_value = resp
+        events = []
+        intent.choose_action("sort", observation(), on_request=events.append)
+        self.assertTrue(events[0]["reasoning_present"])
+        self.assertEqual(events[0]["response_message"]["reasoning_details"],
+                         [{"type": "reasoning.text", "text": "hmm"}])
+        self.assertEqual(events[0]["attempt_records"][0]["status_code"], 200)
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent.urllib.request, "urlopen", side_effect=TimeoutError("read timed out"))
@@ -143,6 +181,7 @@ class IntentHarnessTests(unittest.TestCase):
         records = events[0]["attempt_records"]
         self.assertEqual([r["attempt"] for r in records], [1, 2, 3])
         self.assertEqual([r["outcome"] for r in records], ["timeout"] * 3)
+        self.assertEqual([r["status_code"] for r in records], [None] * 3)
         self.assertTrue(all(isinstance(r["latency_s"], float) and r["latency_s"] >= 0 for r in records))
         json.dumps(events[0])  # trace stays JSON-serializable
 
