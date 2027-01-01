@@ -31,6 +31,7 @@ import numpy as np
 
 from .constants import (
     COLORS,
+    CUBE_SIDE_M,
     TABLE_Z_M,
     WORKSPACE_HEIGHT_CM,
     WORKSPACE_MAX_Z_CM,
@@ -72,7 +73,7 @@ ROBOT_BASE_M = (0.0, -0.40, TABLE_Z_M)   # TableSim mounts the arm at the near t
 TABLE_SIZES_M = (0.60, 0.60, 0.05)      # full extents; top face at 0.625 m = TABLE_Z_M
 TABLE_CENTRE_M = (0.45, 0.0, 0.600)
 TABLE_COLOR_RGB = (0.72, 0.70, 0.64)
-OBJECT_SIDE_M = 0.05
+OBJECT_SIDE_M = CUBE_SIDE_M  # single source in constants.py (was a duplicated 0.05)
 OBJECT_MASS_KG = 0.08
 
 # Gripper built in code on the native Panda's flange force sensor.  The hand frame

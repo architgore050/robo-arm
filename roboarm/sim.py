@@ -7,6 +7,7 @@ import math
 from .camera import BulletCamera
 from .constants import (
     COLORS,
+    CUBE_SIDE_M,
     TABLE_Z_M,
     WORKSPACE_HEIGHT_CM,
     WORKSPACE_MAX_Z_CM,
@@ -119,7 +120,7 @@ class TableSim:
     def _make_box(self, color, x_cm, y_cm, height_cm):
         p = self.p
         rgba, _ = COLORS[color]
-        side = 0.05
+        side = CUBE_SIDE_M
         visual = p.createVisualShape(p.GEOM_BOX, halfExtents=(side / 2, side / 2, height_cm / 200), rgbaColor=rgba, physicsClientId=self.client)
         collision = p.createCollisionShape(p.GEOM_BOX, halfExtents=(side / 2, side / 2, height_cm / 200), physicsClientId=self.client)
         pos = (WORKSPACE_ORIGIN_M[0] + x_cm / 100, WORKSPACE_ORIGIN_M[1] + y_cm / 100, self.table_z + height_cm / 200)
