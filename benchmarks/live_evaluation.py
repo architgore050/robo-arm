@@ -34,6 +34,10 @@ from roboarm.settings import (
     REQUIRE_IMAGE_INPUT,
 )
 
+IMAGE_INPUT_MODALITY = "rgb+sensor_summary"
+TEXT_INPUT_MODALITIES = frozenset({"text", "sensor_summary_only"})
+_KNOWN_INPUT_MODALITIES = TEXT_INPUT_MODALITIES | {IMAGE_INPUT_MODALITY}
+
 
 def _json_default(value: Any) -> Any:
     if hasattr(value, "as_dict"):
@@ -343,8 +347,11 @@ def run_live_matrix(
     The same scenario, seed, variation, and task are passed to every model.
     Each pair receives a fresh session ID. Exceptions are recorded as failed
     episodes and, by default, do not prevent the remaining matrix from running.
-    ``modality_by_model`` values are explicit labels such as ``text`` or
-    ``rgb+sensor_summary``; ``include_image`` is derived from the label.
+    ``modality_by_model`` values must be exact known labels: the canonical
+    ``rgb+sensor_summary`` image label or a known text label (``text`` /
+    ``sensor_summary_only``); unknown labels are always rejected and text
+    labels are rejected when ``REQUIRE_IMAGE_INPUT``. ``include_image`` is
+    derived by exact equality with the canonical image label.
 
     Termination classification prefers structured ``outcome_kind`` signals
     over error-string fallback, in this precedence: an ``outcome_kind``
@@ -365,9 +372,16 @@ def run_live_matrix(
     missing = [model for model in model_list if model not in modality_by_model]
     if missing:
         raise ValueError(f"missing input modality for models: {missing}")
+    unknown = [(model, modality_by_model[model]) for model in model_list
+               if not isinstance(modality_by_model[model], str)
+               or modality_by_model[model] not in _KNOWN_INPUT_MODALITIES]
+    if unknown:
+        raise ValueError(
+            f"unsupported input modality for models: {unknown}; "
+            f"allowed input modalities: {sorted(_KNOWN_INPUT_MODALITIES)}")
     if REQUIRE_IMAGE_INPUT:
         text_only = [model for model in model_list
-                     if not any(token in modality_by_model[model].lower() for token in ("image", "rgb"))]
+                     if modality_by_model[model] in TEXT_INPUT_MODALITIES]
         if text_only:
             raise ValueError(f"RGB image input is required for VLA evaluation; text-only models: {text_only}")
     structured = structured_output_by_model or {}
@@ -434,7 +448,7 @@ def run_live_matrix(
                         seed=seed,
                         variation_cm=variation_cm,
                         max_turns=max_turns,
-                        include_image="image" in modality.lower() or "rgb" in modality.lower(),
+                        include_image=modality == IMAGE_INPUT_MODALITY,
                         structured_output=structured.get(model, True),
                         session_id=f"roboarm-eval-{run_id}-{uuid.uuid4().hex}",
                         on_observation=artifacts.record_observation,
@@ -524,6 +538,9 @@ def main() -> None:
     else:
         discovery_error = None
     free_models = tuple(item for item in discovered if item.supports_image)
+    # Unfiltered map for explicit-model verdicts: a known text-only free
+    # model must report "text-only", not "not a current free model".
+    by_id = {item.model_id: item for item in discovered}
     if discovery_error is not None:
         if not args.model and not args.include_muse:
             parser.error(
@@ -534,7 +551,6 @@ def main() -> None:
               "continuing with explicit models only — catalog preflight did not pass, "
               "inference calls may fail while the provider is unreachable", file=sys.stderr)
     if args.model:
-        by_id = {item.model_id: item for item in free_models}
         candidates = []
         for model_id in args.model:
             if model_id == MODEL:
@@ -574,12 +590,12 @@ def main() -> None:
             label = f"{model_id}:rgb"
             labels.append(label)
             model_ids[label] = model_id
-            modalities[label] = "rgb+sensor_summary"
+            modalities[label] = IMAGE_INPUT_MODALITY
             structured[label] = candidate.structured_output
         else:
             labels.append(model_id)
             model_ids[model_id] = model_id
-            modalities[model_id] = "rgb+sensor_summary" if candidate.supports_image else "sensor_summary_only"
+            modalities[model_id] = IMAGE_INPUT_MODALITY
             structured[model_id] = candidate.structured_output
 
     scenarios = tuple(args.scenario or (

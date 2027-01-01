@@ -297,6 +297,47 @@ class LiveEvaluationTests(unittest.TestCase):
             self.assertEqual(result["outcome"], {"outcome_kind": "max_turns_exhausted"})
             self.assertEqual(by_model["returned-model"].termination, "inference_timeout")
 
+    def test_matrix_rejects_unknown_modality_labels_without_artifacts(self):
+        runner = Mock(return_value={"success": True})
+        for label in ("not_rgb_at_all", "rgb", "image", "RGB+sensor_summary",
+                      "rgb+sensor_summary ", ""):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tempdir:
+                root = Path(tempdir) / "artifacts"
+                with self.assertRaisesRegex(ValueError, "unsupported input modality"):
+                    run_live_matrix(
+                        models=("m1",), scenarios=("two_object_sort",), seeds=(0,),
+                        artifact_root=root, episode_runner=runner,
+                        task_factory=lambda s, seed: "test",
+                        modality_by_model={"m1": label},
+                    )
+                self.assertEqual(runner.call_count, 0)
+                self.assertFalse(root.exists())
+
+    def test_matrix_known_text_label_honors_require_flag_but_unknown_still_fails(self):
+        calls = []
+
+        def runner(**kwargs):
+            calls.append(kwargs)
+            return {"success": True}
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with patch("benchmarks.live_evaluation.REQUIRE_IMAGE_INPUT", False):
+                report = run_live_matrix(
+                    models=("m1",), scenarios=("two_object_sort",), seeds=(0,),
+                    artifact_root=Path(tempdir) / "ok", episode_runner=runner,
+                    task_factory=lambda s, seed: "test",
+                    modality_by_model={"m1": "sensor_summary_only"},
+                )
+                self.assertEqual(len(report.episodes), 1)
+                self.assertFalse(calls[-1]["include_image"])
+                with self.assertRaisesRegex(ValueError, "unsupported input modality"):
+                    run_live_matrix(
+                        models=("m1",), scenarios=("two_object_sort",), seeds=(0,),
+                        artifact_root=Path(tempdir) / "bad", episode_runner=runner,
+                        task_factory=lambda s, seed: "test",
+                        modality_by_model={"m1": "not_rgb_at_all"},
+                    )
+
     def test_rejects_empty_matrix_or_missing_modality(self):
         with tempfile.TemporaryDirectory() as tempdir:
             for kwargs in (
@@ -406,6 +447,21 @@ class LiveMainDiscoveryTests(unittest.TestCase):
         result = self._run_main(["prog", "--model", "some-free"], discovered=())
         self.assertEqual(result.code, 2)
         self.assertIn("is not a current free model", result.stderr)
+
+    def test_explicit_text_only_free_model_reports_text_only_not_absent(self):
+        discovered = (_candidate("free-text", image=False), _candidate("free-image"))
+        result = self._run_main(["prog", "--model", "free-text"], discovered=discovered)
+        self.assertEqual(result.code, 2)
+        self.assertEqual(result.matrix.call_count, 0)
+        self.assertIn("is text-only", result.stderr)
+        self.assertIn("free-text", result.stderr)
+        self.assertNotIn("is not a current free model", result.stderr)
+
+        result = self._run_main(["prog", "--model", "free-image"], discovered=discovered)
+        self.assertIsNone(result.code)
+        self.assertEqual(result.matrix.call_args.kwargs["models"], ["free-image"])
+        self.assertEqual(result.matrix.call_args.kwargs["modality_by_model"],
+                         {"free-image": "rgb+sensor_summary"})
 
     def test_discovery_success_filters_text_only_from_default_enrollment(self):
         discovered = (_candidate("free-image"), _candidate("free-text", image=False))
