@@ -727,6 +727,19 @@ class IntentHarnessTests(unittest.TestCase):
         with patch.dict("os.environ", {"ROBOARM_MODEL_MAX_ATTEMPTS": "0"}):
             with self.assertRaisesRegex(ValueError, "ROBOARM_MODEL_MAX_ATTEMPTS"):
                 settings.model_request_policy()
+        # Combined cap via env (#94/G24): timeout=600 alone composes to 1803 s,
+        # and the mapper prefixes all four variables (matched first), not just timeout.
+        combined_prefix = (
+            r"ROBOARM_MODEL_TIMEOUT_SECONDS\+ROBOARM_MODEL_MAX_ATTEMPTS\+"
+            r"ROBOARM_MODEL_BACKOFF_BASE_SECONDS\+ROBOARM_MODEL_BACKOFF_MAX_SECONDS"
+            r": model request worst_case_seconds .* exceeds combined cap 600s"
+        )
+        with patch.dict("os.environ", {"ROBOARM_MODEL_TIMEOUT_SECONDS": "600"}):
+            with self.assertRaisesRegex(ValueError, combined_prefix):
+                settings.model_request_policy()
+        with patch.dict("os.environ", {"ROBOARM_MODEL_MAX_ATTEMPTS": "10"}):
+            with self.assertRaisesRegex(ValueError, combined_prefix):
+                settings.model_request_policy()
 
     def test_settings_policy_validation_bounds_and_messages(self):
         with self.assertRaisesRegex(ValueError, "timeout must be a number"):
@@ -744,6 +757,20 @@ class IntentHarnessTests(unittest.TestCase):
         self.assertEqual(settings.ModelRequestPolicy(max_attempts=2.0).max_attempts, 2)
         with self.assertRaisesRegex(ValueError, "backoff max must be >= backoff base"):
             settings.ModelRequestPolicy(backoff_base_seconds=8, backoff_max_seconds=1)
+        # Combined worst-case cap (#94/G24): per-field-legal compositions whose
+        # nominal budget exceeds 600 s are rejected after coercion.
+        with self.assertRaisesRegex(ValueError, r"worst_case_seconds .* exceeds combined cap 600s"):
+            settings.ModelRequestPolicy(timeout_seconds=600, max_attempts=10,
+                                        backoff_base_seconds=600, backoff_max_seconds=600)
+        with self.assertRaisesRegex(ValueError, r"worst_case_seconds 1803\.0s exceeds combined cap 600s"):
+            settings.ModelRequestPolicy(timeout_seconds=600)
+        with self.assertRaisesRegex(ValueError, r"worst_case_seconds 655\.0s exceeds combined cap 600s"):
+            settings.ModelRequestPolicy(max_attempts=10)
+        # Exactly at the cap is accepted (> not >=), as is a legit slower endpoint.
+        self.assertEqual(
+            settings.ModelRequestPolicy(timeout_seconds=600, max_attempts=1).worst_case_seconds, 600.0)
+        self.assertEqual(
+            settings.ModelRequestPolicy(timeout_seconds=120, max_attempts=3).worst_case_seconds, 363.0)
         with patch.dict("os.environ", {"ROBOARM_MODEL_TIMEOUT_SECONDS": "inf"}):
             with self.assertRaisesRegex(ValueError, "ROBOARM_MODEL_TIMEOUT_SECONDS: model request timeout must be finite"):
                 settings.model_request_policy()
