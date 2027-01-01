@@ -32,6 +32,7 @@ from roboarm.settings import (
     MODEL_OUTPUT_PRICE,
     MODEL_STRUCTURED_OUTPUT,
     REQUIRE_IMAGE_INPUT,
+    model_request_policy,
 )
 
 IMAGE_INPUT_MODALITY = "rgb+sensor_summary"
@@ -501,6 +502,31 @@ def run_live_matrix(
     return report
 
 
+def _matrix_estimate(*, model_count, scenario_count, seed_count, max_turns, policy) -> dict:
+    """Worst-case pre-run estimate from the resolved model-request policy.
+
+    ``policy.worst_case_seconds`` is nominal (every attempt times out at its
+    per-attempt timeout plus backoff ceilings; the socket timeout is not a
+    total deadline) and excludes simulator overhead. No dollar total is
+    computed: tokens-per-call and price units are unknown pre-run, so a
+    future cost estimate would be
+    ``Σ_models calls_m × (in_tokens × input_price + out_tokens × out_price) / unit``
+    once units/token expectations exist; per-candidate prices are instead
+    printed verbatim in ``main()``.
+    """
+    episodes_per_model = scenario_count * seed_count
+    episodes = model_count * episodes_per_model
+    calls = episodes * max_turns
+    return {
+        "episodes_per_model": episodes_per_model,
+        "episodes": episodes,
+        "max_policy_calls": calls,
+        "max_attempts": calls * policy.max_attempts,
+        "worst_case_seconds_per_turn": policy.worst_case_seconds,
+        "worst_case_seconds": calls * policy.worst_case_seconds,
+    }
+
+
 def main() -> None:
     """Paired image-conditioned pilot using catalog-discovered free vision models."""
     from benchmarks.model_catalog import ModelCandidate, discover_free_models
@@ -520,9 +546,16 @@ def main() -> None:
                         help="add image-capable Muse Ember 1.1 (may use paid allowance)")
     parser.add_argument("--model", action="append",
                         help="run an explicit image-capable model ID instead of catalog-discovered free image models")
+    parser.add_argument("--max-models", type=int, default=3,
+                        help="maximum models enrolled from catalog discovery when no --model is given; "
+                             "explicit --model selections are unaffected (default: 3)")
+    parser.add_argument("--yes", action="store_true",
+                        help="acknowledge the printed estimate and run a default enrollment larger than --max-models")
     args = parser.parse_args()
     if args.repeats < 1 or args.max_turns < 1 or not 0 <= args.variation_cm <= 6:
         parser.error("repeats/max-turns must be positive and variation-cm must be in [0, 6]")
+    if args.max_models < 1:
+        parser.error("--max-models must be positive")
 
     # Preflight: the catalog fetch doubles as the endpoint reachability probe
     # (DNS/TCP/TLS/HTTP + parseable JSON on the provider host, no extra call).
@@ -584,6 +617,7 @@ def main() -> None:
     model_ids: dict[str, str] = {}
     modalities: dict[str, str] = {}
     structured: dict[str, bool] = {}
+    prices: dict[str, tuple[float, float]] = {}
     for candidate in candidates:
         model_id = candidate.model_id
         if model_id == MODEL:
@@ -592,23 +626,46 @@ def main() -> None:
             model_ids[label] = model_id
             modalities[label] = IMAGE_INPUT_MODALITY
             structured[label] = candidate.structured_output
+            prices[label] = (candidate.input_price, candidate.output_price)
         else:
             labels.append(model_id)
             model_ids[model_id] = model_id
             modalities[model_id] = IMAGE_INPUT_MODALITY
             structured[model_id] = candidate.structured_output
+            prices[model_id] = (candidate.input_price, candidate.output_price)
 
     scenarios = tuple(args.scenario or (
         "two_object_sort", "four_object_clutter", "tall_and_short", "occluded_pair",
         "edge_to_edge", "dense_cluster", "height_variety",
     ))
     seeds = tuple(range(args.seed_start, args.seed_start + args.repeats))
-    max_calls = len(labels) * len(scenarios) * len(seeds) * args.max_turns
+    policy = model_request_policy()
+    estimate = _matrix_estimate(
+        model_count=len(labels), scenario_count=len(scenarios), seed_count=len(seeds),
+        max_turns=args.max_turns, policy=policy)
+    enrollment = "explicit" if args.model else "default"
+    catalog_status = "unavailable-degraded" if discovery_error is not None else "ok"
     print(f"models={len(labels)} scenarios={len(scenarios)} seeds={len(seeds)} "
-          f"max_policy_calls={max_calls} max_turns={args.max_turns}")
+          f"episodes_per_model={estimate['episodes_per_model']} episodes={estimate['episodes']} "
+          f"max_policy_calls={estimate['max_policy_calls']} max_turns={args.max_turns} "
+          f"max_models={args.max_models} enrollment={enrollment} catalog_status={catalog_status}")
+    print(f"estimate_attempts={estimate['max_attempts']} "
+          f"worst_case_seconds_per_turn={estimate['worst_case_seconds_per_turn']:g} "
+          f"worst_case_time_s={estimate['worst_case_seconds']:g} "
+          f"worst_case_time_h={estimate['worst_case_seconds'] / 3600:g} "
+          "(nominal: every turn exhausts all attempts; excludes sim overhead)")
     for label in labels:
+        paid_flag = " paid_allowance_tokens_unknown=true" if model_ids[label] == MODEL else ""
         print(f"candidate={label} api_model={model_ids[label]} input={modalities[label]} "
-              f"structured_output={structured[label]}")
+              f"structured_output={structured[label]} "
+              f"input_price={prices[label][0]:g} output_price={prices[label][1]:g}{paid_flag}")
+
+    if not args.model and len(candidates) > args.max_models and not args.yes:
+        parser.error(
+            f"default enrollment is {len(candidates)} models, exceeding "
+            f"--max-models={args.max_models}: {', '.join(c.model_id for c in candidates)}. "
+            "Re-run with explicit --model <id> per model, a larger --max-models, "
+            "or --yes to acknowledge the estimate above")
 
     def task_factory(scenario: str, seed: int) -> str:
         scene = make_scenario(scenario, seed, args.variation_cm)

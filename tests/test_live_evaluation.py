@@ -14,9 +14,11 @@ from urllib.error import HTTPError, URLError
 import numpy as np
 
 from benchmarks.live_evaluation import (
-    EpisodeArtifacts, _safe_component, _termination_category, main as live_main, run_live_matrix,
+    EpisodeArtifacts, _matrix_estimate, _safe_component, _termination_category,
+    main as live_main, run_live_matrix,
 )
 from benchmarks.model_catalog import ModelCandidate
+from roboarm.settings import MODEL, ModelRequestPolicy, model_request_policy
 from roboarm.types import Action, ActionResult
 
 
@@ -469,6 +471,127 @@ class LiveMainDiscoveryTests(unittest.TestCase):
         self.assertIsNone(result.code)
         self.assertEqual(result.matrix.call_args.kwargs["models"],
                          ["free-image", "muse-ember-1.1:rgb"])
+
+
+    def test_matrix_estimate_uses_injected_policy(self):
+        policy = ModelRequestPolicy(timeout_seconds=10, max_attempts=2,
+                                    backoff_base_seconds=1, backoff_max_seconds=8)
+        self.assertEqual(policy.worst_case_seconds, 21.0)
+        estimate = _matrix_estimate(model_count=2, scenario_count=7, seed_count=3,
+                                    max_turns=12, policy=policy)
+        self.assertEqual(estimate["episodes_per_model"], 21)
+        self.assertEqual(estimate["episodes"], 42)
+        self.assertEqual(estimate["max_policy_calls"], 504)
+        self.assertEqual(estimate["max_attempts"], 1008)
+        self.assertEqual(estimate["worst_case_seconds_per_turn"], 21.0)
+        self.assertEqual(estimate["worst_case_seconds"], 10584)
+
+    def test_matrix_estimate_defaults_match_live_policy(self):
+        policy = model_request_policy()
+        estimate = _matrix_estimate(model_count=1, scenario_count=7, seed_count=3,
+                                    max_turns=12, policy=policy)
+        self.assertEqual(estimate["episodes_per_model"], 21)
+        self.assertEqual(estimate["episodes"], 21)
+        self.assertEqual(estimate["max_policy_calls"], 252)
+        self.assertEqual(estimate["max_attempts"], 756)
+        self.assertEqual(estimate["worst_case_seconds"], 46116)
+        self.assertAlmostEqual(estimate["worst_case_seconds"] / 3600, 12.81)
+        estimate15 = _matrix_estimate(model_count=15, scenario_count=7, seed_count=3,
+                                      max_turns=12, policy=policy)
+        self.assertEqual(estimate15["episodes"], 315)
+        self.assertEqual(estimate15["max_attempts"], 11340)
+        self.assertAlmostEqual(estimate15["worst_case_seconds"] / 3600, 192.15)
+
+    def test_default_enrollment_over_cap_is_gated_before_matrix(self):
+        discovered = tuple(_candidate(f"free-{suffix}") for suffix in "abcd")
+        result = self._run_main(["prog"], discovered=discovered)
+        self.assertEqual(result.code, 2)
+        self.assertEqual(result.matrix.call_count, 0)
+        self.assertIn("models=4", result.stdout)
+        self.assertIn("episodes=84", result.stdout)
+        self.assertIn("max_policy_calls=1008", result.stdout)
+        self.assertIn("worst_case_time_h=", result.stdout)
+        for suffix in "abcd":
+            self.assertIn(f"free-{suffix}", result.stderr)
+        self.assertIn("--max-models", result.stderr)
+        self.assertIn("--yes", result.stderr)
+
+    def test_cap_bypasses_run_matrix(self):
+        cases = [
+            (["prog", "--yes"], 4),
+            (["prog", "--max-models=4"], 4),
+            (["prog", "--max-models=1", "--yes"], 4),
+            (["prog"], 3),
+        ]
+        for argv, count in cases:
+            with self.subTest(argv=argv, count=count):
+                discovered = tuple(_candidate(f"free-{suffix}") for suffix in "abcd"[:count])
+                result = self._run_main(argv, discovered=discovered)
+                self.assertIsNone(result.code)
+                self.assertEqual(result.matrix.call_count, 1)
+
+    def test_max_models_validation_precedes_discovery(self):
+        result = self._run_main(["prog", "--max-models=0"],
+                                discovered=(_candidate("free-a"),))
+        self.assertEqual(result.code, 2)
+        self.assertEqual(result.discover.call_count, 0)
+        self.assertEqual(result.matrix.call_count, 0)
+
+    def test_explicit_models_bypass_cap(self):
+        discovered = tuple(_candidate(f"free-{suffix}") for suffix in "abcde")
+        argv = ["prog"] + [item for suffix in "abcde" for item in ("--model", f"free-{suffix}")]
+        result = self._run_main(argv, discovered=discovered)
+        self.assertIsNone(result.code)
+        self.assertEqual(result.matrix.call_count, 1)
+        self.assertIn("enrollment=explicit", result.stdout)
+
+        result = self._run_main(["prog", "--model", MODEL],
+                                discovered=tuple(_candidate(f"free-{s}") for s in "abcd"))
+        self.assertIsNone(result.code)
+        self.assertEqual(result.matrix.call_count, 1)
+
+    def test_include_muse_counts_toward_cap(self):
+        discovered = tuple(_candidate(f"free-{suffix}") for suffix in "abc")
+        result = self._run_main(["prog", "--include-muse"], discovered=discovered)
+        self.assertEqual(result.code, 2)
+        self.assertEqual(result.matrix.call_count, 0)
+        self.assertIn(MODEL, result.stderr)
+        for suffix in "abc":
+            self.assertIn(f"free-{suffix}", result.stderr)
+
+        discovered = tuple(_candidate(f"free-{suffix}") for suffix in "ab")
+        result = self._run_main(["prog", "--include-muse"], discovered=discovered)
+        self.assertIsNone(result.code)
+        self.assertEqual(result.matrix.call_count, 1)
+
+    def test_estimate_prints_prices_without_fabricated_total(self):
+        discovered = (_candidate("free-a"), _candidate("free-b"))
+        result = self._run_main(["prog", "--include-muse"], discovered=discovered)
+        self.assertIsNone(result.code)
+        self.assertIn("models=3", result.stdout)
+        self.assertIn("episodes_per_model=21", result.stdout)
+        self.assertIn("worst_case_seconds_per_turn=183", result.stdout)
+        self.assertIn("worst_case_time_s=138348", result.stdout)
+        self.assertIn("worst_case_time_h=", result.stdout)
+        self.assertIn("enrollment=default", result.stdout)
+        self.assertIn("catalog_status=ok", result.stdout)
+        lines = result.stdout.splitlines()
+        free_line = next(line for line in lines if line.startswith("candidate=free-a "))
+        self.assertIn("input_price=0 ", free_line + " ")
+        self.assertIn("output_price=0", free_line)
+        muse_line = next(line for line in lines if line.startswith("candidate=muse-ember-1.1:rgb "))
+        self.assertIn("input_price=0.07", muse_line)
+        self.assertIn("output_price=0.35", muse_line)
+        self.assertIn("paid_allowance_tokens_unknown=true", muse_line)
+        self.assertNotIn("$", result.stdout)
+
+    def test_degraded_discovery_estimates_single_muse_model(self):
+        result = self._run_main(["prog", "--include-muse"],
+                                discovery_exc=URLError("Name or service not known"))
+        self.assertIsNone(result.code)
+        self.assertIn("models=1", result.stdout)
+        self.assertIn("catalog_status=unavailable-degraded", result.stdout)
+        self.assertIn("worst_case_time_s=46116", result.stdout)
 
 
 if __name__ == "__main__":

@@ -73,6 +73,16 @@ Run the full seven-scenario, three-seed image-conditioned suite:
 ```
 
 For a shorter diagnostic pilot, pass two scenarios and two seeds explicitly.
+Default (catalog-discovered) enrollment is capped by `--max-models`
+(default 3): a larger default enrollment fails before any episode or
+artifact is created unless `--yes` acknowledges the estimate or
+`--max-models` is raised; explicit `--model` selections are unaffected and
+enrollment is never silently truncated. The runner always prints a pre-run
+estimate (episodes, policy calls, transport attempts, and the nominal
+worst-case time from the resolved model-request policy, excluding sim
+overhead) and each candidate's stored input/output prices verbatim — no
+fabricated dollar total, and the paid Muse allowance token cost is flagged
+as unknown.
 The runner prints the episode count and policy-call upper bound before running,
 then per-scenario successes/denominators, Wilson 95% intervals, request count,
 retry count, accepted actions, and mean episode time. Each episode has a JSONL
