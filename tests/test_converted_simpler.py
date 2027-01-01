@@ -51,30 +51,32 @@ class SimplerAgenticAdapterTests(unittest.TestCase):
         self.assertTrue(answer["must_be_stationary"])
         self.assertEqual(answer["max_goal_distance_cm"], 3.0)
 
-    @patch("benchmarks.converted.simpler_agentic.run_live_matrix")
-    def test_run_case_routes_prompt_and_case_to_live_harness(self, live_matrix):
-        with TemporaryDirectory() as temp_dir:
-            live_matrix.return_value = SimpleNamespace(
-                episodes=(SimpleNamespace(artifact_dir=temp_dir),)
-            )
-            result = run_case(
-                "google_robot_pick_object",
-                model_id="test-model",
-                seed=7,
-                variation_cm=1.5,
-                max_turns=9,
-                modality="rgb+sensor_summary",
-            )
+    def test_run_case_routes_prompt_and_case_to_live_harness(self):
+        calls = []
 
-            self.assertIs(result, live_matrix.return_value)
-            kwargs = live_matrix.call_args.kwargs
-            self.assertEqual(kwargs["models"], ("test-model",))
-            self.assertEqual(kwargs["scenarios"], ("four_object_clutter",))
-            self.assertEqual(kwargs["seeds"], (7,))
-            self.assertEqual(kwargs["max_turns"], 9)
-            self.assertEqual(kwargs["modality_by_model"], {"test-model": "rgb+sensor_summary"})
-            self.assertIn("google_robot_pick_object", kwargs["task_factory"]("four_object_clutter", 7))
-            golden = json.loads((Path(temp_dir) / "golden.json").read_text())
+        def episode_runner(**kwargs):
+            calls.append(kwargs)
+            return {"success": True, "oracle": "mocked RoboArm placement"}
+
+        with TemporaryDirectory() as temp_dir:
+            report = run_case(
+                "google_robot_pick_object",
+                model_id="test-model", seed=7, variation_cm=1.5, max_turns=9,
+                modality="rgb+sensor_summary",
+                episode_runner=episode_runner, artifact_root=temp_dir,
+            )
+            golden_path = Path(report.episodes[0].artifact_dir) / "golden.json"
+            golden = json.loads(golden_path.read_text())
+
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["model_id"], "test-model")
+            self.assertEqual(calls[0]["scenario"], "four_object_clutter")
+            self.assertEqual(calls[0]["seed"], 7)
+            self.assertEqual(calls[0]["variation_cm"], 1.5)
+            self.assertEqual(calls[0]["max_turns"], 9)
+            self.assertTrue(calls[0]["include_image"])
+            self.assertIn("google_robot_pick_object", calls[0]["task"])
+            self.assertEqual(report.success_rate_by_model, {"test-model": 1.0})
             self.assertTrue(golden["surrogate"])
             self.assertEqual(golden["target_id"], "blue-cube")
             self.assertEqual(golden["goal_xy_cm"], [54.0, 8.0])

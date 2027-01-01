@@ -119,6 +119,7 @@ def run_case(
     max_turns: int = 12,
     artifact_root: str | Path = "artifacts/live-evaluation/simpler-surrogates",
     modality: str = IMAGE_INPUT_MODALITY,
+    episode_runner=None,
 ):
     """Run one converted case through RoboArm's live LLM-action harness.
 
@@ -130,7 +131,7 @@ def run_case(
         models=(model_id,),
         scenarios=(case.scenario,),
         seeds=(seed,),
-        artifact_root=artifact_root,
+        artifact_root=artifact_root, episode_runner=episode_runner,
         task_factory=lambda _scenario, _seed: case.prompt,
         modality_by_model={model_id: modality},
         model_ids_by_label={model_id: model_id},
