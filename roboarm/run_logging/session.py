@@ -38,28 +38,13 @@ from .diagnostics import label_diagnostic
 from .media import save_png, save_sensor_npz
 from .sanitize import json_default, sanitize
 
-try:  # settings are plain constants; guard so the infra stays importable alone
-    from ..settings import (
-        API_KEY_ENV,
-        BASE_URL,
-        MODEL,
-        MODEL_INPUT_MODALITIES,
-        MODEL_STRUCTURED_OUTPUT,
-        REQUIRE_IMAGE_INPUT,
-        model_request_policy,
-    )
-except Exception:  # pragma: no cover - settings always present in this repo
-    API_KEY_ENV, BASE_URL, MODEL = "OPENAI_API_KEY", "", "muse-ember-1.1"
-    MODEL_INPUT_MODALITIES, MODEL_STRUCTURED_OUTPUT, REQUIRE_IMAGE_INPUT = frozenset({"text", "image"}), True, True
-    model_request_policy = None
+from .. import settings
 
 
 def _model_request_policy_snapshot() -> dict[str, Any]:
     """Effective request policy for the manifest; never raises, never leaks env values."""
-    if model_request_policy is None:
-        return {"available": False}
     try:
-        policy = model_request_policy()
+        policy = settings.model_request_policy()
     except Exception as exc:  # message may embed the offending env value; record type only
         return {"available": False, "error_type": type(exc).__name__}
     return {
@@ -92,6 +77,12 @@ def _git_revision() -> str | None:
 def task_slug(task: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", str(task).lower()).strip("-")[:60].strip("-")
     return slug or "task"
+
+
+def _safe_path_component(value: Any, *, fallback: str = "unnamed") -> str:
+    """One filename component: alnum/._- kept (else '_'); never '.'/'..'/empty."""
+    cleaned = "".join(c if c.isalnum() or c in "._-" else "_" for c in str(value))
+    return cleaned.strip(".")[:96] or fallback
 
 
 def default_run_dir(task: str, *, base: str | Path = Path("artifacts/runs"),
@@ -274,7 +265,7 @@ class RunLogger:
         views = payload.pop("views", []) or []
         images: list[dict[str, Any]] = []
         sensor_arrays: dict[str, Any] = {}
-        safe_stage = "".join(c if c.isalnum() or c in "._-" else "_" for c in str(stage))
+        safe_stage = _safe_path_component(stage)
         for index, view in enumerate(views):
             if not isinstance(view, Mapping):
                 continue
@@ -289,8 +280,8 @@ class RunLogger:
             rgb = view.get("rgb")
             if rgb is not None:
                 try:
-                    stem = f"turn-{turn:03d}-{safe_stage}-frame{view_frame_id}-{view_name}" \
-                        if view_frame_id is not None else f"turn-{turn:03d}-{safe_stage}-{view_name}"
+                    stem = f"turn-{turn:03d}-{safe_stage}-frame{_safe_path_component(view_frame_id)}-{_safe_path_component(view_name)}" \
+                        if view_frame_id is not None else f"turn-{turn:03d}-{safe_stage}-{_safe_path_component(view_name)}"
                     rel = f"images/{stem}.png"
                     info = save_png(self.directory / rel, rgb)
                     entry.update({"path": rel, **info})
@@ -304,7 +295,7 @@ class RunLogger:
         sensor_error = None
         if sensor_arrays:
             try:
-                name = f"turn-{turn:03d}-frame{frame_id}-sensors.npz" if frame_id is not None \
+                name = f"turn-{turn:03d}-frame{_safe_path_component(frame_id)}-sensors.npz" if frame_id is not None \
                     else f"turn-{turn:03d}-sensors.npz"
                 save_sensor_npz(self.directory / "sensors" / name, sensor_arrays)
                 sensor_file = f"sensors/{name}"
@@ -364,7 +355,7 @@ class RunLogger:
         chat: dict[str, Any] = {}
         try:
             chat = build_chat_artifact(trace, turn=turn, call_id=call_id, image_refs=image_refs)
-            frame_part = f"-frame{frame_id}" if frame_id is not None else ""
+            frame_part = f"-frame{_safe_path_component(frame_id)}" if frame_id is not None else ""
             chat_rel = f"chat/{turn_label}-call{self._call_count}{frame_part}.json"
             _write_json(self.directory / chat_rel, chat)
             chat_file = chat_rel
@@ -532,7 +523,7 @@ class RunLogger:
             else:
                 try:
                     rel = (f"images/turn-{int(turn):03d}-batch{int(batch_index)}"
-                           f"-post_action-{view_name}.png")
+                           f"-post_action-{_safe_path_component(view_name)}.png")
                     entry.update({"path": rel, **save_png(self.directory / rel, rgb)})
                     self._post_action_image_count += 1
                 except Exception as exc:
@@ -826,8 +817,8 @@ def create_run_logger(directory: str | Path, *, task: str, model_id: str,
     docstring); callers that treat logging as optional should catch and
     fall back to ``NULL_LOGGER``.
     """
-    if model_id == MODEL:
-        modal = sorted(MODEL_INPUT_MODALITIES)
+    if model_id == settings.MODEL:
+        modal = sorted(settings.MODEL_INPUT_MODALITIES)
     elif modalities:
         modal = sorted(str(m) for m in modalities)
     else:
@@ -850,14 +841,14 @@ def create_run_logger(directory: str | Path, *, task: str, model_id: str,
         "goal_xy_cm": list(goal_xy_cm) if goal_xy_cm is not None else None,
         "started_at_utc": datetime.now(timezone.utc).isoformat(),
         "git_revision": _git_revision(),
-        "endpoint_host": urlparse(BASE_URL).hostname,
+        "endpoint_host": urlparse(settings.BASE_URL).hostname,
         "settings": {
-            "default_model": MODEL,
-            "default_model_input_modalities": sorted(MODEL_INPUT_MODALITIES),
-            "default_model_structured_output": MODEL_STRUCTURED_OUTPUT,
-            "require_image_input": REQUIRE_IMAGE_INPUT,
-            "provider_key_env_name": API_KEY_ENV,  # name only; the value is never recorded
-            "endpoint_host": urlparse(BASE_URL).hostname,
+            "default_model": settings.MODEL,
+            "default_model_input_modalities": sorted(settings.MODEL_INPUT_MODALITIES),
+            "default_model_structured_output": settings.MODEL_STRUCTURED_OUTPUT,
+            "require_image_input": settings.REQUIRE_IMAGE_INPUT,
+            "provider_key_env_name": settings.API_KEY_ENV,  # name only; the value is never recorded
+            "endpoint_host": urlparse(settings.BASE_URL).hostname,
             "model_request_policy": _model_request_policy_snapshot(),
         },
     }

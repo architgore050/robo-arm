@@ -470,6 +470,61 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(policy["timeout_seconds"], 5.0)
             self.assertEqual(policy["worst_case_seconds"], 18.0)
 
+    def test_manifest_settings_derive_from_settings_module_at_use_time(self):
+        with tempfile.TemporaryDirectory() as tempdir, \
+                patch.object(settings, "MODEL", "patched-model"), \
+                patch.object(settings, "API_KEY_ENV", "PATCHED_PROVIDER_KEY"), \
+                patch.object(settings, "BASE_URL", "https://patched.example/v1"):
+            directory = Path(tempdir) / "run"
+            create_run_logger(directory, task="pick blue", model_id="patched-model").finish(
+                success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            manifest = json.loads((directory / "manifest.json").read_text())
+            self.assertEqual(manifest["settings"]["default_model"], "patched-model")
+            self.assertEqual(manifest["settings"]["provider_key_env_name"], "PATCHED_PROVIDER_KEY")
+            self.assertEqual(manifest["settings"]["endpoint_host"], "patched.example")
+            self.assertEqual(manifest["endpoint_host"], "patched.example")
+            self.assertEqual(manifest["model_modalities"], sorted(settings.MODEL_INPUT_MODALITIES))
+
+    def test_observation_and_chat_filenames_sanitize_path_components(self):
+        from roboarm.run_logging.session import _safe_path_component
+
+        self.assertEqual(_safe_path_component(".."), "unnamed")
+        self.assertEqual(_safe_path_component("."), "unnamed")
+        self.assertEqual(_safe_path_component(""), "unnamed")
+        self.assertEqual(_safe_path_component("primary_workspace"), "primary_workspace")
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            payload = _observation_payload(make_observation(1))
+            payload["frame_id"] = "../../escape2"
+            payload["views"][0]["view"] = "../../escape1"
+            payload["views"][0]["frame_id"] = "../../escape2"
+            logger.log_observation(1, payload)
+            logger.log_model_call(1, {
+                "model": "muse-ember-1.1", "frame_id": "../../x", "attempts": 1,
+                "retry_count": 0, "raw_response": "{}", "parsed_actions": [], "error": None,
+                "system_prompt": "S", "user_text": "U", "sensor_summary": {"recent_turns": []}})
+            logger.finish(success=False, outcome_kind="terminal_error",
+                          error=RuntimeError("boom"), wall_seconds=0.1)
+
+            run_root = directory.resolve()
+            for written in directory.rglob("*"):
+                if written.is_file():
+                    self.assertTrue(written.resolve().is_relative_to(run_root), written)
+            # Nothing escaped into the temp parent beside the run directory.
+            self.assertEqual([p.name for p in Path(tempdir).iterdir()], ["run"])
+            images = list((directory / "images").glob("*.png"))
+            self.assertTrue(images)
+            for image in images:
+                self.assertTrue(image.resolve().is_relative_to((directory / "images").resolve()))
+            events = load_events(directory)
+            observation_event = next(e for e in events if e["kind"] == "observation")
+            # Filenames are sanitized; the audit trail keeps the raw values.
+            self.assertEqual(observation_event["images"][0]["view"], "../../escape1")
+            self.assertEqual(observation_event["frame_id"], "../../escape2")
+            model_event = next(e for e in events if e["kind"] == "model_request")
+            self.assertTrue((directory / model_event["chat_file"]).resolve().is_relative_to(run_root))
+
     def test_malformed_json_body_records_invalid_response_attempt_in_chat(self):
         response_obj = Mock()
         response_obj.__enter__ = Mock(return_value=response_obj)

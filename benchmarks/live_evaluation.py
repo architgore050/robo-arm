@@ -61,7 +61,7 @@ def _git_revision() -> str | None:
 
 def _safe_component(value: str) -> str:
     cleaned = "".join(char if char.isalnum() or char in "._-" else "_" for char in value)
-    return cleaned[:96] or "unnamed"
+    return cleaned.strip(".")[:96] or "unnamed"
 
 
 def _termination_category(error: str | None, success: bool) -> str:
