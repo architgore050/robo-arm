@@ -20,6 +20,15 @@ import math
 from .constants import WORKSPACE_ORIGIN_M
 
 
+# Default XY window of the strict (harness done-claim) level; created by
+# G3/#70 and adopted here as the strict level default — do not redefine.
+STRICT_PLACEMENT_TOLERANCE_CM = 3.0
+CATALOG_PLACEMENT_TOLERANCE_CM = 5.0
+PLACEMENT_SETTLE_STEPS = 120  # 0.5 s at sim's 1/240 timestep, mirrors gripper-open step count
+
+_LEVEL_TOLERANCES_CM = {"strict": STRICT_PLACEMENT_TOLERANCE_CM, "catalog": CATALOG_PLACEMENT_TOLERANCE_CM}
+
+
 @dataclass(frozen=True)
 class PlacementVerification:
     success: bool
@@ -30,16 +39,10 @@ class PlacementVerification:
     distance_cm: float
     detail: str
     actual_xy_cm: tuple[float, float] = (0.0, 0.0)  # measured centre, workspace cm
-    level: str = "strict"                            # "strict" | "catalog"
-
-
-# Default XY window of the strict (harness done-claim) level; created by
-# G3/#70 and adopted here as the strict level default — do not redefine.
-STRICT_PLACEMENT_TOLERANCE_CM = 3.0
-CATALOG_PLACEMENT_TOLERANCE_CM = 5.0
-PLACEMENT_SETTLE_STEPS = 120  # 0.5 s at sim's 1/240 timestep, mirrors gripper-open step count
-
-_LEVEL_TOLERANCES_CM = {"strict": STRICT_PLACEMENT_TOLERANCE_CM, "catalog": CATALOG_PLACEMENT_TOLERANCE_CM}
+    level: str = "strict"                            # level as requested ("strict" | "catalog")
+    # Resolved XY tolerance actually applied. ``level`` alone does not imply
+    # it when a caller passes an explicit ``tolerance_cm`` override (#143).
+    tolerance_cm: float = STRICT_PLACEMENT_TOLERANCE_CM
 
 
 def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *, level: str = "strict",
@@ -53,8 +56,12 @@ def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *, 
     named object to be released, horizontally near the target, supported at the
     table surface, and moving slowly. ``level`` selects the XY tolerance when
     ``tolerance_cm`` is not given explicitly (strict: ``STRICT_PLACEMENT_TOLERANCE_CM``;
-    catalog: ``CATALOG_PLACEMENT_TOLERANCE_CM``). ``height_tolerance_cm`` is the
-    tolerance on the AABB bottom gap to the table surface. Measurement happens
+    catalog: ``CATALOG_PLACEMENT_TOLERANCE_CM``). The result records the level
+    as requested in ``level`` and the tolerance actually applied (level
+    default or explicit override) in ``tolerance_cm``, so log readers need
+    not infer the effective window from ``level`` alone (#143).
+    ``height_tolerance_cm`` is the tolerance on the AABB bottom gap to the
+    table surface. Measurement happens
     after ``settle_steps`` physics steps, which advances the sim; ``settle_steps=0``
     restores pure-snapshot behaviour. A stub sim exposing neither ``_step`` nor
     ``stepSimulation`` skips the settle entirely (the same degradation as the
@@ -71,7 +78,7 @@ def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *, 
         raise ValueError("settle_steps must be non-negative")
     obj = next((item for item in sim.objects if item.object_id == object_id), None)
     if obj is None:
-        raise ValueError(f"unknown object_id: {object_id}")
+        raise ValueError(f"unknown object_id: {object_id!r}")
     p = sim.p
     step = getattr(sim, "_step", None)
     if step is not None:
@@ -94,7 +101,10 @@ def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *, 
     try:
         aabb_min, _aabb_max = p.getAABB(obj.body_id, -1, physicsClientId=sim.client)
         on_table = abs((aabb_min[2] - sim.table_z) * 100) <= height_tolerance_cm
-    except Exception:  # stub sims without getAABB: fall back to upright centre-z
+    except AttributeError:
+        # Stub sims without getAABB: fall back to upright centre-z. Only the
+        # missing-capability error degrades (#143); a real backend error
+        # propagates instead of silently judging on_table by this formula.
         on_table = abs(pos[2] - (sim.table_z + obj.height_cm / 200)) * 100 <= height_tolerance_cm
     stationary = (math.sqrt(sum(v * v for v in linear)) <= max_linear_speed_m_s and
                   math.sqrt(sum(v * v for v in angular)) <= max_angular_speed_rad_s)
@@ -103,4 +113,4 @@ def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *, 
               ("on table", on_table), ("stationary", stationary)) if not passed]
     detail = "placement verified" if success else "placement failed: " + ", ".join(failed)
     return PlacementVerification(success, released, at_target, on_table, stationary, distance_cm, detail,
-                                 actual_xy_cm, level)
+                                 actual_xy_cm, level, resolved_tolerance_cm)

@@ -157,6 +157,8 @@ class PlacementEvaluation:
     on_table: bool = False
     stationary: bool = False
     level: str = "catalog"
+    # Resolved XY tolerance actually applied (see PlacementVerification).
+    tolerance_cm: float = CATALOG_PLACEMENT_TOLERANCE_CM
 
 
 def evaluate_placement(sim, object_id: str, target_xy_cm: tuple[float, float],
@@ -166,9 +168,11 @@ def evaluate_placement(sim, object_id: str, target_xy_cm: tuple[float, float],
 
     Thin delegate to ``verification.verify_placement``: success requires
     released, on-table (AABB bottom gap), and stationary after settle, with
-    XY distance within ``tolerance_cm`` (5 cm by default). Catalog success is
-    not harness-strict success — the levels differ only in XY tolerance, and
-    episode success rates across the two harnesses are not comparable (see
+    XY distance within ``tolerance_cm`` (5 cm by default; the resolved value
+    is recorded on the result alongside the ``catalog`` level, #143).
+    Catalog success is not harness-strict success — the levels differ only
+    in XY tolerance, and episode success rates across the two harnesses are
+    not comparable (see
     the ``verification.py`` module docstring).
     """
     if tolerance_cm < 0:
@@ -177,4 +181,4 @@ def evaluate_placement(sim, object_id: str, target_xy_cm: tuple[float, float],
                                 tolerance_cm=tolerance_cm, settle_steps=settle_steps)
     return PlacementEvaluation(object_id, target_xy_cm, verified.actual_xy_cm, verified.distance_cm,
                                verified.success, verified.released, verified.on_table,
-                               verified.stationary, verified.level)
+                               verified.stationary, verified.level, verified.tolerance_cm)

@@ -546,6 +546,12 @@ class SimulationTests(unittest.TestCase):
         self.assertTrue(outcome.on_table)
         self.assertTrue(outcome.stationary)
         self.assertEqual(outcome.level, "catalog")
+        self.assertEqual(outcome.tolerance_cm, 5.0)
+        # #143: an explicit catalog override is recorded as applied, not
+        # implied by the level label.
+        narrowed = evaluate_placement(self.sim, obj.object_id, (30, 30), tolerance_cm=3.0, settle_steps=0)
+        self.assertEqual((narrowed.level, narrowed.tolerance_cm), ("catalog", 3.0))
+        self.assertFalse(narrowed.success)
         self.assertAlmostEqual(outcome.distance_cm, 4.0, delta=0.1)
         self._reset_cube(self.sim, obj, 32, 30, 2.5)
         self.assertTrue(evaluate_placement(self.sim, obj.object_id, (30, 30)).success)

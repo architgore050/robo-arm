@@ -147,8 +147,51 @@ class SafetyVerificationTests(unittest.TestCase):
             verify_placement(self.sim, obj.object_id, (30, 30), tolerance_cm=-1)
         with self.assertRaises(ValueError):
             verify_placement(self.sim, obj.object_id, (30, 30), height_tolerance_cm=-1)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as caught:
             verify_placement(self.sim, "no-such-cube", (30, 30), settle_steps=0)
+        # #143: the quoted form restored from the pre-oracle catalog message.
+        self.assertEqual(str(caught.exception), "unknown object_id: 'no-such-cube'")
+
+    def test_explicit_tolerance_override_is_recorded_separately_from_level(self):
+        # #143: level records the requested level; tolerance_cm records the
+        # window actually applied, so an explicit override cannot be misread
+        # from the level alone.
+        obj = self.sim.objects[0]
+        self._place(self.sim, obj, 34, 30, 2.5)  # 4 cm from target
+        overridden = verify_placement(
+            self.sim, obj.object_id, (30, 30), level="catalog", tolerance_cm=3.0, settle_steps=0)
+        self.assertEqual(overridden.level, "catalog")
+        self.assertEqual(overridden.tolerance_cm, 3.0)
+        self.assertFalse(overridden.at_target)
+        widened = verify_placement(
+            self.sim, obj.object_id, (30, 30), level="strict", tolerance_cm=5.0, settle_steps=0)
+        self.assertEqual(widened.level, "strict")
+        self.assertEqual(widened.tolerance_cm, 5.0)
+        self.assertTrue(widened.at_target)
+        defaulted = verify_placement(self.sim, obj.object_id, (30, 30), settle_steps=0)
+        self.assertEqual((defaulted.level, defaulted.tolerance_cm), ("strict", 3.0))
+
+    def test_getaabb_backend_error_propagates_instead_of_falling_back(self):
+        # #143: only the missing-capability AttributeError degrades to the
+        # centre-z fallback; a real backend failure must not be silently
+        # judged by the upright formula.
+        class StubPhysics:
+            def getBasePositionAndOrientation(self, body_id, physicsClientId=None):
+                return (WORKSPACE_ORIGIN_M[0] + 0.30, WORKSPACE_ORIGIN_M[1] + 0.30,
+                        TABLE_Z_M + 0.025), (0, 0, 0, 1)
+
+            def getBaseVelocity(self, body_id, physicsClientId=None):
+                return (0, 0, 0), (0, 0, 0)
+
+            def getAABB(self, body_id, link_index, physicsClientId=None):
+                raise RuntimeError("backend AABB exploded")
+
+        stub = SimpleNamespace(
+            objects=[SimpleNamespace(object_id="stub-cube", body_id=1, height_cm=5.0)],
+            p=StubPhysics(), client=0, table_z=TABLE_Z_M, held=None, _grasp_constraint=None,
+        )
+        with self.assertRaises(RuntimeError):
+            verify_placement(stub, "stub-cube", (30, 30), settle_steps=0)
 
     def test_on_table_falls_back_to_centre_z_without_getaabb(self):
         # Stub sims without getAABB use the old upright centre-z formula.
