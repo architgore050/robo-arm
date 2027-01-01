@@ -18,8 +18,13 @@ class PlacementVerification:
     detail: str
 
 
+# Default XY window of the strict done-claim oracle below; distinct from
+# scenarios.evaluate_placement's 5 cm catalog score (#23).
+STRICT_PLACEMENT_TOLERANCE_CM = 3.0
+
+
 def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *,
-                     tolerance_cm: float = 3.0, height_tolerance_cm: float = 1.5,
+                     tolerance_cm: float = STRICT_PLACEMENT_TOLERANCE_CM, height_tolerance_cm: float = 1.5,
                      max_linear_speed_m_s: float = 0.03,
                      max_angular_speed_rad_s: float = 0.5) -> PlacementVerification:
     """Verify release and placement from Bullet state, without model-provided claims.

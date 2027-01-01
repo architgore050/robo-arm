@@ -31,7 +31,7 @@ from .settings import (
 )
 from .sim import TableSim
 from .types import ActionResult
-from .verification import verify_placement
+from .verification import STRICT_PLACEMENT_TOLERANCE_CM, verify_placement
 
 # Cap recorded diagnostic contact points so a dense contact patch cannot
 # bloat run artifacts; ``contact_points_truncated`` flags any capping.
@@ -453,7 +453,10 @@ def run_episode(
     captured. Logging never alters the model-visible prompt or history,
     and a logging failure warns once and falls back to the null logger.
     Terminal exceptions carry an informational ``outcome_kind`` attribute;
-    their type and message are unchanged.
+    their type and message are unchanged. A user ``on_request`` callback
+    failure likewise warns once per turn, is recorded as ``callback_error``
+    in that turn's model-request event, and does not alter the episode
+    outcome (model errors, terminal outcomes).
     """
     selected_model = model_id or MODEL
     image_enabled = (
@@ -568,9 +571,23 @@ def run_episode(
         def _recorder_on_request(turn: int):
             def _callback(trace) -> None:
                 recorded_model_turns.add(turn)
-                _emit("log_model_call", turn, trace)
+                # Snapshot before the user callback so a mutating callback
+                # cannot rewrite the persisted trace (preserves the old
+                # emit-first insulation for top-level keys); the shallow
+                # copy is enough — the only key we merge in afterwards is
+                # callback_error itself.
+                logged_trace = dict(trace) if isinstance(trace, dict) else trace
                 if on_request is not None:
-                    on_request(trace)
+                    try:
+                        on_request(trace)
+                    except Exception as exc:
+                        error = f"{type(exc).__name__}: {exc}"
+                        if isinstance(logged_trace, dict):
+                            logged_trace["callback_error"] = error
+                        if isinstance(trace, dict):
+                            trace["callback_error"] = error
+                        print(f"warning: on_request callback failed on turn {turn}: {error}")
+                _emit("log_model_call", turn, logged_trace)
             return _callback
 
         def _synthesized_model_event(turn: int, observation, actions=(), error=None) -> None:
@@ -604,6 +621,7 @@ def run_episode(
                     "status_code": None,
                     "usage": None,
                     "error": error,
+                    "callback_error": None,
                     "recent_turns": list(history),
                     "sensor_summary": summary,
                     "user_text": json.dumps(summary),
@@ -669,6 +687,7 @@ def run_episode(
                     _synthesized_model_event(turn, observation, error=message)
                 if not message.startswith("model returned an invalid action:"):
                     raise
+                inference_total_s += time.perf_counter() - phase
                 reject_turn(turn, None, message)
                 force_single_next = True
                 continue
@@ -682,7 +701,8 @@ def run_episode(
             for index, action in enumerate(actions, start=1):
                 if action.kind == "done":
                     expected_goal = (
-                        f"expected goal ({scene.goal_xy_cm[0]:g}, {scene.goal_xy_cm[1]:g}) cm within 3 cm"
+                        f"expected goal ({scene.goal_xy_cm[0]:g}, {scene.goal_xy_cm[1]:g}) cm "
+                        f"within {STRICT_PLACEMENT_TOLERANCE_CM:g} cm"
                     )
                     if action.object_id is None or action.goal_xy_cm is None:
                         reject_turn(
@@ -695,24 +715,33 @@ def run_episode(
                     target = next(item for item in sim.objects if item.object_id == scene.target_id)
                     expected_visible_id = f"body-{target.body_id}"
                     if action.object_id != expected_visible_id:
-                        reject_turn(
-                            turn, action,
-                            f"completion claim named {action.object_id}; task target is {expected_visible_id}; {expected_goal}",
-                        )
+                        if target.body_id in {o.segmentation_id for o in observation.objects}:
+                            reason = (
+                                f"completion claim named {action.object_id}; "
+                                f"task target is {expected_visible_id}; {expected_goal}"
+                            )
+                        else:
+                            reason = (
+                                f"completion claim named {action.object_id}; "
+                                f"target is not currently visible — re-observe/re-identify from camera views; {expected_goal}"
+                            )
+                        reject_turn(turn, action, reason)
                         force_single_next = True
                         replan = True
                         break
                     distance = ((action.goal_xy_cm[0] - scene.goal_xy_cm[0]) ** 2 +
                                 (action.goal_xy_cm[1] - scene.goal_xy_cm[1]) ** 2) ** 0.5
-                    if distance > 3:
+                    if distance > STRICT_PLACEMENT_TOLERANCE_CM:
                         reject_turn(
                             turn, action,
-                            f"completion claim named a goal outside the task's 3 cm tolerance; {expected_goal}",
+                            f"completion claim named a goal outside the task's {STRICT_PLACEMENT_TOLERANCE_CM:g} cm tolerance; {expected_goal}",
                         )
                         force_single_next = True
                         replan = True
                         break
-                    verification = verify_placement(sim, scene.target_id, scene.goal_xy_cm)
+                    verification = verify_placement(
+                        sim, scene.target_id, scene.goal_xy_cm,
+                        tolerance_cm=STRICT_PLACEMENT_TOLERANCE_CM)
                     _emit(
                         "log_verification", turn, action, verification,
                         diagnostic=_diagnostic(action),

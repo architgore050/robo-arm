@@ -8,6 +8,7 @@ import platform
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import asdict
@@ -34,6 +35,14 @@ from roboarm.verification import PlacementVerification
 
 SECRET = "sk-test-secret-value-98765"
 DONE = (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),)
+
+
+class CallbackBoom(RuntimeError):
+    pass
+
+
+BOOM = CallbackBoom("caller callback exploded")
+CREDENTIAL_ERROR = "model artifact must not contain credentials, session IDs, or request headers"
 
 
 def make_observation(frame_id=1):
@@ -143,10 +152,12 @@ class FakeSim:
         self.closed = True
 
 
-def make_choose(plans, calls, trace_mutator=None):
+def make_choose(plans, calls, trace_mutator=None, call_delay_s: float = 0.0):
     def fake_choose(task, observation, history, **kwargs):
         calls.append(SimpleNamespace(task=task, history=list(history), kwargs=dict(kwargs),
                                      observation=observation))
+        if call_delay_s:
+            time.sleep(call_delay_s)
         plan = plans[len(calls) - 1]
         raw = json.dumps({"plan": str(plan)})
         trace = {
@@ -187,7 +198,7 @@ def make_choose(plans, calls, trace_mutator=None):
 
 
 @contextmanager
-def fake_episode(plans, execute_results=(), trace_mutator=None):
+def fake_episode(plans, execute_results=(), trace_mutator=None, call_delay_s: float = 0.0):
     sim = FakeSim()
     sim.execute_results = list(execute_results)
     calls = []
@@ -200,7 +211,7 @@ def fake_episode(plans, execute_results=(), trace_mutator=None):
     with patch.object(harness.TableSim, "from_scenario", return_value=sim), \
             patch.object(harness, "perceive", side_effect=fake_perceive), \
             patch.object(harness, "choose_actions",
-                         side_effect=make_choose(plans, calls, trace_mutator)), \
+                         side_effect=make_choose(plans, calls, trace_mutator, call_delay_s)), \
             patch.object(harness, "verify_placement",
                          return_value=PlacementVerification(
                              True, True, True, True, True, 0.0, "placement verified")) as verify:
@@ -944,6 +955,106 @@ class RunArtifactsTests(unittest.TestCase):
                     result = harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
             self.assertTrue(result.success)
             self.assertIn("warning: run artifact logging failed", out.getvalue())
+
+    def test_raising_user_on_request_does_not_crash_success_episode(self):
+        def raising(trace):
+            raise ValueError(CREDENTIAL_ERROR)
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode([DONE]):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    result = harness.run_episode(
+                        "pick blue", max_turns=1, artifact_dir=directory, on_request=raising)
+            self.assertTrue(result.success)
+            self.assertEqual(
+                out.getvalue().count(
+                    f"warning: on_request callback failed on turn 1: ValueError: {CREDENTIAL_ERROR}"), 1)
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "verified_success")
+            events = load_events(directory)
+            model_event = next(e for e in events if e["kind"] == "model_request")
+            self.assertEqual(model_event["callback_error"], f"ValueError: {CREDENTIAL_ERROR}")
+
+    def test_raising_user_on_request_preserves_invalid_then_done_recovery(self):
+        def raising(trace):
+            raise BOOM
+
+        plans = [RuntimeError("model returned an invalid action: unsupported action"), DONE]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    result = harness.run_episode(
+                        "pick blue", max_turns=2, artifact_dir=directory, on_request=raising)
+            self.assertTrue(result.success)
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "verified_success")
+            events = load_events(directory)
+            model_events = [e for e in events if e["kind"] == "model_request"]
+            self.assertEqual(model_events[0]["callback_error"], "CallbackBoom: caller callback exploded")
+            self.assertEqual(model_events[1]["callback_error"], "CallbackBoom: caller callback exploded")
+
+    def test_raising_user_on_request_preserves_transport_terminal_error(self):
+        def raising(trace):
+            raise BOOM
+
+        def break_trace(trace, call):
+            trace.update({"attempts": 3, "retry_count": 2, "raw_response": None,
+                          "error": "timed out", "status_code": None})
+
+        transport = RuntimeError("OpenCode vision action request timed out after 3 attempts: slow")
+        plans = [transport]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans, trace_mutator=break_trace):
+                out = io.StringIO()
+                with redirect_stdout(out), self.assertRaises(RuntimeError) as raised:
+                    harness.run_episode(
+                        "pick blue", max_turns=3, artifact_dir=directory, on_request=raising)
+            self.assertIs(raised.exception, transport)
+            self.assertIsNot(raised.exception, BOOM)
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "terminal_error")
+            self.assertIn("timed out after 3 attempts", summary["error_message"])
+            events = load_events(directory)
+            model_event = next(e for e in events if e["kind"] == "model_request")
+            self.assertEqual(model_event["error"], "timed out")
+            self.assertEqual(model_event["callback_error"], "CallbackBoom: caller callback exploded")
+
+    def test_invalid_action_turn_counts_toward_summary_inference_s(self):
+        plans = [RuntimeError("model returned an invalid action: unsupported action"), DONE]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans, call_delay_s=0.06):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    result = harness.run_episode(
+                        "pick blue", max_turns=2, artifact_dir=directory)
+            self.assertTrue(result.success)
+            summary = json.loads((directory / "summary.json").read_text())
+            timings = summary["timings"]
+            self.assertGreaterEqual(timings["inference_s"], 0.11)
+            self.assertLess(timings["inference_s"], timings["wall_seconds"])
+            self.assertEqual(summary["counts"]["model_requests"], 2)
+            self.assertEqual(timings["total_model_latency_s"], 0.02)
+            self.assertIn(
+                "decision_rejected=model returned an invalid action: unsupported action",
+                out.getvalue())
+
+    def test_invalid_action_turn_counts_toward_exhausted_summary_inference_s(self):
+        plans = [RuntimeError("model returned an invalid action: unsupported action")]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans, call_delay_s=0.06):
+                with redirect_stdout(io.StringIO()), \
+                        self.assertRaisesRegex(RuntimeError, "did not complete within 1"):
+                    harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "max_turns_exhausted")
+            self.assertGreaterEqual(summary["timings"]["inference_s"], 0.05)
 
     def test_unwritable_artifact_dir_warns_and_episode_succeeds(self):
         with fake_episode([DONE]):

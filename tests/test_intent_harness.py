@@ -5,11 +5,20 @@ import json
 import os
 import urllib.error
 import unittest
+from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from roboarm import intent, settings
 from roboarm.types import CameraFrame, CameraInfo, ObjectEstimate, Observation
+
+
+class CallbackBoom(RuntimeError):
+    pass
+
+
+BOOM = CallbackBoom("caller callback exploded")
+CREDENTIAL_ERROR = "model artifact must not contain credentials, session IDs, or request headers"
 
 
 class StubRng:
@@ -80,6 +89,103 @@ class IntentHarnessTests(unittest.TestCase):
         urlopen.return_value = response({"kind": "done", "object_id": "body-9", "goal_xy_cm": [40, 42]})
         with self.assertRaisesRegex(RuntimeError, "currently visible"):
             intent.choose_action("place the blue cube at 40,42", observation((target,)))
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_raising_on_request_does_not_replace_success_or_warn_twice(self, urlopen):
+        urlopen.return_value = response({"kind": "gripper", "state": "open"})
+        seen = []
+
+        def raising(trace):
+            seen.append(trace)
+            raise BOOM
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            action = intent.choose_action("sort", observation(), on_request=raising)
+        self.assertEqual(action.kind, "gripper")
+        self.assertEqual(seen[0]["callback_error"], "CallbackBoom: caller callback exploded")
+        self.assertEqual(
+            out.getvalue().count("warning: on_request callback failed: CallbackBoom: caller callback exploded"), 1)
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_value_error_on_request_does_not_replace_success(self, urlopen):
+        urlopen.return_value = response({"kind": "gripper", "state": "open"})
+        seen = []
+
+        def raising(trace):
+            seen.append(trace)
+            raise ValueError(CREDENTIAL_ERROR)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            action = intent.choose_action("sort", observation(), on_request=raising)
+        self.assertEqual(action.kind, "gripper")
+        self.assertEqual(seen[0]["callback_error"], f"ValueError: {CREDENTIAL_ERROR}")
+        self.assertIn(f"warning: on_request callback failed: ValueError: {CREDENTIAL_ERROR}", out.getvalue())
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_non_raising_on_request_leaves_callback_error_none(self, urlopen):
+        urlopen.return_value = response({"kind": "gripper", "state": "open"})
+        seen = []
+        action = intent.choose_action("sort", observation(), on_request=seen.append)
+        self.assertEqual(action.kind, "gripper")
+        self.assertIsNone(seen[0]["callback_error"])
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_raising_on_request_preserves_invalid_action_error(self, urlopen):
+        urlopen.return_value = response({"kind": "teleport"})
+        seen = []
+
+        def raising(trace):
+            seen.append(trace)
+            raise BOOM
+
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(RuntimeError) as raised:
+            intent.choose_action("sort", observation(), on_request=raising)
+        self.assertIsNot(raised.exception, BOOM)
+        self.assertEqual(str(raised.exception), "model returned an invalid action: unsupported action")
+        self.assertIsInstance(raised.exception.__cause__, ValueError)
+        self.assertEqual(str(raised.exception.__cause__), "unsupported action")
+        self.assertEqual(seen[0]["error"], "unsupported action")
+        self.assertEqual(seen[0]["callback_error"], "CallbackBoom: caller callback exploded")
+        self.assertIn("warning: on_request callback failed: CallbackBoom: caller callback exploded", out.getvalue())
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_raising_on_request_preserves_transport_error_identity(self, urlopen):
+        timeout = TimeoutError("slow")
+        urlopen.side_effect = timeout
+        seen = []
+
+        def raising(trace):
+            seen.append(trace)
+            raise BOOM
+
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaisesRegex(RuntimeError, "timed out after 2 attempts") as raised:
+            intent.choose_action("sort", observation(), on_request=raising,
+                                 max_request_attempts=2, sleep=lambda _: None, retry_rng=StubRng())
+        self.assertIsNot(raised.exception, BOOM)
+        self.assertIs(raised.exception.__cause__, timeout)
+        self.assertEqual(seen[0]["attempts"], 2)
+        self.assertEqual(seen[0]["error"], "slow")
+        self.assertEqual(seen[0]["callback_error"], "CallbackBoom: caller callback exploded")
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_keyboard_interrupt_from_on_request_propagates(self, urlopen):
+        urlopen.return_value = response({"kind": "gripper", "state": "open"})
+
+        def raising(trace):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            intent.choose_action("sort", observation(), on_request=raising)
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent, "time")
