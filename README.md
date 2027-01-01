@@ -45,9 +45,11 @@ Layout (`artifacts/runs/<timestamp>-<task-slug>-<rand6>/` by default):
 ```
 manifest.json   settings snapshot: verbatim task prompt, model id + modalities,
                 structured output, scenario/seed/variation, git revision, start time,
-                python/pybullet versions, the timeout-policy snapshot source
-                (resolved at episode start; each per-turn trace repeats the values),
-                and per-variable env-vs-default provenance for the request policy
+                python/pybullet versions, `diagnostics_schema_version`
+                (diagnostic-schema version, see below), the timeout-policy
+                snapshot source (resolved at episode start; each per-turn trace
+                repeats the values), and per-variable env-vs-default
+                provenance for the request policy
 summary.json    final outcome (verified success + distance, max-turns failure, or
                 terminal error type/message), turn/request/action/retry counts, timings,
                 and a `cost` rollup (attempts by outcome, attempts_without_usage,
@@ -86,6 +88,10 @@ chat/           exact per-call chat history (turn-NNN-callK-frameNNNN.json, link
 ```
 
 Observation events carry the per-object payloads verbatim, so perception fields such as `visible_px`/`source_frame`/bbox/occluded fraction (when provided) appear unchanged in `events.jsonl` and in the chat `sensor_summary`. Events may also carry a `diagnostic_ground_truth` section (labelled `not_model_visible`): simulator truth for offline diagnosis -- commanded vs achieved end-effector pose (workspace cm, height above table), fingertip heights, true object poses vs perceived estimates, and held/contact state at gripper close. It is never included in the model prompt or sensor summary. Credential-like keys (substring-matched: `api_key`, `token`, `secret`, `auth`, `session`, `cookie`, `password`, `credential`, …), environment credential values, bearer tokens, credential URL query parameters, free-text credential assignments (`key=value`/`key: value`, including JSON-in-string and header forms), `Authorization` scheme/raw values, and credential URL userinfo passwords, `sig` parameters, and credential path segments are redacted before anything is written. Numeric token-usage counts and their detail breakdowns (`*_tokens_details`, `opencode.tokens`) are kept counts-only (numeric/`None` leaves preserved; secret-shaped keys and non-numeric leaves inside them redacted), while other credential-like values under token-shaped keys stay wholesale-redacted. Scripted (non-`--model`) runs are not logged; they have no model loop and already report through the evaluation path (`--artifact-dir` is ignored, with a warning, for `--evaluate-catalog`). Benchmark runs keep their existing `artifacts/live-evaluation/` format.
+
+Diagnostic `diagnostic_ground_truth` follows the schema notes in `roboarm/run_logging/diagnostics.py`; the downstream-facing parts of that schema: `finger_joint_origins` are the finger link 9/10 joint origins (never read grasp depth from them -- finger geometry extends several cm below), while `fingertips` are the true fingertip tips (lowest AABB corner of each finger link; `tip_z_above_table_cm` is its height above the table). The headline `tip_clearance_cm` is footprint-gated -- `null` with a `tip_clearance_note` when no object footprint contains or nearly contains the tip corner -- while `tip_clearance_vs_objects_cm` is ungated arithmetic against every object's top, so far-object entries are not beneath-tip clearance. Runs written before PR #73 recorded the joint origins alone under `fingertips`: a `fingertips` section with no sibling `finger_joint_origins` is an origin, not a tip (current runs always carry both, which is also how older artifacts remain readable). Each `manifest.json` records `diagnostics_schema_version` (`1` for this schema; absent in older runs -- the key-presence rule above applies there).
+
+Two representation/cost notes for artifact readers: AABB vectors are intentionally uneven -- workspace `min/max_workspace_cm` are 2-element `[x, y]` with z split out as `*_z_above_table_cm` scalars (matching every `workspace_cm`), while `size_cm` (and the world-m min/max) are 3-element. Recording a post-action image costs one fresh `sim.capture()` (primary + wrist renders, ≈61 ms per gripper action measured on a real TableSim at PR #73 review, load-dependent; PNGs only, no `.npz` sensor arrays) for every gripper action when logging is enabled -- linear in gripper-action count, charged to `recording_s` (see the summary timing notes; `counts.post_action_images` in `summary.json` is the multiplier), and zero with `--no-run-logging`/`NULL_LOGGER`.
 
 An overridden `--artifact-dir` must be new or empty: logging refuses a non-empty directory (warning printed, episode continues unlogged) so two runs can never silently mix in one `events.jsonl`. The generated default directory is unique per run.
 

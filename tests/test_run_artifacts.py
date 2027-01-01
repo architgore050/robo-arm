@@ -28,6 +28,7 @@ from roboarm.run_logging import (
     default_run_dir,
     sanitize,
 )
+from roboarm.run_logging.diagnostics import DIAGNOSTICS_SCHEMA_VERSION
 from roboarm.run_logging.media import encode_png
 from roboarm.types import Action, ActionResult, CameraInfo, ObjectEstimate, Observation
 from roboarm.verification import PlacementVerification
@@ -785,6 +786,8 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertIn("pick up the blue block", markdown)
             self.assertIn("verified_success", markdown)
             self.assertIn("not_model_visible", markdown)
+            self.assertIn("diagnostics_schema_version", markdown)
+            self.assertIn("finger_joint_origins", markdown)
             self.assertIn("chat/", markdown)
 
     def test_absent_reasoning_records_reasoning_present_false(self):
@@ -2344,6 +2347,18 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(manifest["pybullet_version"], expected_pybullet)
             self.assertIn("resolved_at_start", manifest["timeout_policy_snapshot_source"])
             self.assertIn("per_turn_trace", manifest["timeout_policy_snapshot_source"])
+
+    def test_manifest_records_diagnostics_schema_version(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1").finish(
+                success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            manifest = json.loads((directory / "manifest.json").read_text())
+            # Literal 1 on purpose: bumping the schema version is a deliberate
+            # change that must come back and update this assertion (see the
+            # bump rule in diagnostics.py).
+            self.assertEqual(manifest["diagnostics_schema_version"], 1)
+            self.assertEqual(manifest["diagnostics_schema_version"], DIAGNOSTICS_SCHEMA_VERSION)
 
     def test_model_request_event_chat_request_parts_join_saved_images(self):
         observation = make_observation(1)

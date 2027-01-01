@@ -36,7 +36,7 @@ from .chat_history import (
     reasoning_readable,
     reasoning_ref,
 )
-from .diagnostics import label_diagnostic
+from .diagnostics import DIAGNOSTICS_SCHEMA_VERSION, label_diagnostic
 from .media import save_png, save_sensor_npz
 from .sanitize import json_default, sanitize
 
@@ -229,6 +229,13 @@ class RunLogger:
         manifest = dict(manifest)
         manifest.setdefault("python_version", platform.python_version())
         manifest.setdefault("pybullet_version", _package_version("pybullet"))
+        # Writer-owned schema stamp (force-assigned, not setdefault): a
+        # stale caller-supplied value must not mislabel a new artifact.
+        # Absent from manifests written before versioning existed; there
+        # the presence of ``finger_joint_origins`` discriminates true
+        # tips from pre-PR#73 joint origins recorded under ``fingertips``
+        # (see diagnostics.py schema notes).
+        manifest["diagnostics_schema_version"] = DIAGNOSTICS_SCHEMA_VERSION
         # The manifest policy snapshot is resolved at episode start; each
         # per-turn trace also repeats the resolved values
         # (request_timeout_seconds/max_attempts/backoff_*), which is the
@@ -845,7 +852,9 @@ class RunLogger:
             "file in machine-readable form.",
             "- Events may carry `diagnostic_ground_truth` (simulator truth, "
             "`not_model_visible: true`). That section is offline diagnosis only and was never "
-            "included in the model prompt or sensor summary.",
+            "included in the model prompt or sensor summary; its `fingertips` are true AABB "
+            "tips (`finger_joint_origins` are joint origins) -- see `diagnostics_schema_version` "
+            "in `manifest.json` for that schema.",
         ]
         if summary.get("console_file"):
             lines.append(
