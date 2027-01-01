@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from benchmarks.live_evaluation import EpisodeArtifacts, run_live_matrix
+from benchmarks.live_evaluation import EpisodeArtifacts, _safe_component, run_live_matrix
 from roboarm.types import Action, ActionResult
 
 
@@ -84,6 +84,19 @@ class LiveEvaluationTests(unittest.TestCase):
                 self.assertEqual(sorted(arrays.files), ["depth_m", "rgb", "segmentation_ids"])
             summary = json.loads(saved.with_suffix(".json").read_text())
             self.assertEqual(summary["auxiliary_cameras"], [])
+
+    def test_safe_component_rejects_dot_segments(self):
+        self.assertEqual(_safe_component(".."), "unnamed")
+        self.assertEqual(_safe_component("."), "unnamed")
+        self.assertEqual(_safe_component(""), "unnamed")
+        self.assertEqual(_safe_component("muse-ember-1.1_rgb"), "muse-ember-1.1_rgb")
+        with tempfile.TemporaryDirectory() as tempdir:
+            run_dir = Path(tempdir) / "run"
+            component = _safe_component("../../x")
+            self.assertNotIn("/", component)
+            self.assertNotIn("\\", component)
+            self.assertNotIn(component, (".", "..", ""))
+            self.assertTrue((run_dir / component).resolve().is_relative_to(run_dir.resolve()))
 
     def test_matrix_pairs_tasks_across_models_and_records_failures(self):
         calls = []
