@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import numbers
 import os
 import platform
@@ -124,6 +125,38 @@ def _numeric(value: Any) -> float | int | None:
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
     return value
+
+
+def _diagnostic_timing_fields(timings: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Per-capture diagnostic timings (#96): count/max derived, scalar kept/filled.
+
+    Returns ``{}`` when no ``diagnostic_captures_s`` list was supplied
+    (legacy/direct callers), so those summaries are unchanged. When a
+    list is supplied it is normalized to finite non-negative 6-dp
+    floats; ``diagnostic_captures_max_s`` is ``None`` for an empty list
+    (measured-none, distinct from a measured 0.0 capture). A numeric
+    ``diagnostic_s`` supplied by the caller is kept (the harness
+    supplies ``round(sum(list), 6)``); otherwise it is filled from the
+    normalized list sum.
+    """
+    raw = (timings or {}).get("diagnostic_captures_s")
+    if not isinstance(raw, (list, tuple)):
+        return {}
+    values: list[float] = []
+    for value in raw:
+        if _numeric(value) is None:
+            continue
+        number = float(value)
+        if math.isfinite(number) and number >= 0:
+            values.append(round(number, 6))
+    fields: dict[str, Any] = {
+        "diagnostic_captures_s": values,
+        "diagnostic_captures_count": len(values),
+        "diagnostic_captures_max_s": max(values) if values else None,
+    }
+    if _numeric((timings or {}).get("diagnostic_s")) is None:
+        fields["diagnostic_s"] = round(sum(values), 6)
+    return fields
 
 
 # Attempt outcomes the recorder knows how to roll up (unknown outcomes are
@@ -651,6 +684,7 @@ class RunLogger:
             "cost": self._cost_summary(),
             "timings": {
                 **dict(timings or {}),
+                **_diagnostic_timing_fields(timings),
                 "wall_seconds": wall_seconds,
                 "total_model_latency_s": round(self._model_latency_total_s, 6),
             },
@@ -659,13 +693,22 @@ class RunLogger:
                 "simulation_s is sim.execute only; inference_s includes the "
                 "request-trace callback; recording_s is artifact-writing time "
                 "and overlaps the surrounding phases (non-additive); "
-                "diagnostic_s is simulator ground-truth capture time."),
+                "diagnostic_s is simulator ground-truth capture time. "
+                "diagnostic_s is the sum of diagnostic_captures_s (each "
+                "ground-truth capture, in call order; "
+                "diagnostic_captures_count/diagnostic_captures_max_s are its "
+                "length and maximum, max null when there were no captures)."),
             "events_file": "events.jsonl",
             "manifest_file": "manifest.json",
             "images_dir": "images",
             "sensors_dir": "sensors",
             "chat_dir": "chat",
         }
+        # #96: surface the harness tee only when console.log was actually
+        # created (the harness opens it before finish() and closes it in
+        # its finally, so the file exists here exactly when teed).
+        if (self.directory / "console.log").is_file():
+            summary["console_file"] = "console.log"
         self._summary = sanitize(summary)
         try:
             self._append("episode_end", None, self._summary)
@@ -751,6 +794,11 @@ class RunLogger:
             f"Diagnostic s: {timings.get('diagnostic_s')}  "
             f"Model latency s: {timings.get('total_model_latency_s')}",
         ]
+        if "diagnostic_captures_s" in timings:
+            lines.append(
+                f"- Diagnostic captures: count={timings.get('diagnostic_captures_count')}  "
+                f"max_s={timings.get('diagnostic_captures_max_s')}  "
+                "(per-capture list in summary.json timings.diagnostic_captures_s)")
         if counts.get("synthesized_model_events"):
             lines.append(
                 f"- Synthesized model events (no intent trace; system_prompt null by design): "
@@ -798,8 +846,13 @@ class RunLogger:
             "- Events may carry `diagnostic_ground_truth` (simulator truth, "
             "`not_model_visible: true`). That section is offline diagnosis only and was never "
             "included in the model prompt or sensor summary.",
-            "",
         ]
+        if summary.get("console_file"):
+            lines.append(
+                "- `console.log` -- harness stdout for the episode (turn/action/timing "
+                "lines), teed live when logging is enabled; Python stdout only "
+                "(stderr and native simulator output are not captured).")
+        lines.append("")
         return "\n".join(lines)
 
 

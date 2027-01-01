@@ -12,8 +12,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 import time
 from collections.abc import Callable
+from contextlib import ExitStack, redirect_stdout
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
@@ -36,6 +38,49 @@ from .verification import STRICT_PLACEMENT_TOLERANCE_CM, verify_placement
 # Cap recorded diagnostic contact points so a dense contact patch cannot
 # bloat run artifacts; ``contact_points_truncated`` flags any capping.
 _DIAGNOSTIC_CONTACT_POINT_CAP = 32
+
+
+class _Tee:
+    """Fan stdout out to the caller's stream and the run's ``console.log`` (#96).
+
+    The artifact stream is best-effort (a full disk must never crash an
+    episode -- the harness's logging invariant) and flushes per write so
+    the file is live-readable mid-episode, like ``events.jsonl``; the
+    caller's stream keeps plain-print semantics, including propagating
+    its errors. ``console.log`` is unsanitized verbatim stdout by design
+    (scope: Python stdout only -- stderr and native PyBullet output are
+    not captured); file-first ordering means the artifact copy survives
+    a broken-pipe caller stdout. ``fileno`` is deliberately not
+    delegated (nothing in the episode path needs it).
+    """
+
+    def __init__(self, *streams):
+        self._streams = streams
+
+    def write(self, text):
+        for stream in self._streams[1:]:  # artifact file(s)
+            try:
+                stream.write(text)
+                stream.flush()
+            except Exception:
+                pass
+        self._streams[0].write(text)  # caller stdout: errors propagate as usual
+        return len(text)
+
+    def flush(self):
+        for stream in self._streams[1:]:
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        self._streams[0].flush()
+
+    def isatty(self):
+        return bool(getattr(self._streams[0], "isatty", lambda: False)())
+
+    @property
+    def encoding(self):
+        return getattr(self._streams[0], "encoding", None)
 
 
 def _workspace_pose(pos_m, table_z_m: float) -> dict:
@@ -502,12 +547,10 @@ def run_episode(
     if logger is None:
         logger = NULL_LOGGER
     logger_directory = getattr(logger, "directory", None)
-    if logger_directory is not None:
-        print(f"run_artifacts={logger_directory}")
 
     logger_failed = False
     recording_total_s = 0.0
-    diagnostic_total_s = 0.0
+    diagnostic_captures_s: list[float] = []
 
     def _logger_active() -> bool:
         return not logger_failed and bool(getattr(logger, "is_enabled", True))
@@ -535,7 +578,8 @@ def run_episode(
         # The invariant: no active logger => zero simulator GT queries, and
         # a capture failure degrades to an errors payload, never a crash.
         # Capture time is attributed to diagnostic_s (not perception/recording).
-        nonlocal diagnostic_total_s
+        # Each capture's duration is appended individually (#96) so the
+        # summary can report count/max alongside the compat scalar sum.
         if not _logger_active():
             return None
         started = time.perf_counter()
@@ -545,7 +589,7 @@ def run_episode(
             return {"not_model_visible": True, "available": False,
                     "errors": [f"capture failed: {type(exc).__name__}: {exc}"]}
         finally:
-            diagnostic_total_s += time.perf_counter() - started
+            diagnostic_captures_s.append(round(time.perf_counter() - started, 6))
 
     def _timings(perception_s: float, inference_s: float, simulation_s: float) -> dict:
         return {
@@ -553,8 +597,35 @@ def run_episode(
             "inference_s": round(inference_s, 6),
             "simulation_s": round(simulation_s, 6),
             "recording_s": round(recording_total_s, 6),
-            "diagnostic_s": round(diagnostic_total_s, 6),
+            "diagnostic_s": round(sum(diagnostic_captures_s), 6),
+            "diagnostic_captures_s": list(diagnostic_captures_s),
         }
+
+    # Tee harness stdout into the run's console.log (#96), installed only
+    # for an active logger with a directory -- no-logger / disabled /
+    # scripted runs keep today's stdout exactly. The tee captures the
+    # caller's sys.stdout at install time, so caller-side redirection
+    # (e.g. tests wrapping run_episode) still receives every line.
+    # Open failure warns once on the still-unredirected stdout and the
+    # episode continues without a console file.
+    _console_stack = ExitStack()
+    if logger_directory is not None and _logger_active():
+        _console_fh = None
+        try:
+            _console_fh = open(Path(logger_directory) / "console.log", "w",
+                               encoding="utf-8", buffering=1)
+        except Exception as exc:
+            print(f"warning: console.log disabled for {logger_directory}: {exc}")
+        if _console_fh is not None:
+            _console_stack.callback(_console_fh.close)  # registered first ...
+            try:
+                _console_stack.enter_context(
+                    redirect_stdout(_Tee(sys.stdout, _console_fh)))  # ... exits last (LIFO)
+            except Exception as exc:
+                _console_stack.close()
+                print(f"warning: console.log disabled for {logger_directory}: {exc}")
+    if logger_directory is not None:
+        print(f"run_artifacts={logger_directory}")
 
     sim = None
     perception_total_s = 0.0
@@ -837,14 +908,19 @@ def run_episode(
         )
         raise
     finally:
-        if sim is not None:
-            sim.close()
+        # Nested finally (#96): the console tee is restored on every exit
+        # path even if sim.close() raises (the one unguarded call here).
         try:
-            logger.close()
-        except Exception as exc:
-            print(f"warning: run artifact close failed: {exc}")
-        if logger_directory is not None:
-            print(f"run_artifacts={logger_directory}")
+            if sim is not None:
+                sim.close()
+            try:
+                logger.close()
+            except Exception as exc:
+                print(f"warning: run artifact close failed: {exc}")
+            if logger_directory is not None:
+                print(f"run_artifacts={logger_directory}")
+        finally:
+            _console_stack.close()
 
 
 def main() -> None:

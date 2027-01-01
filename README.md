@@ -52,6 +52,9 @@ summary.json    final outcome (verified success + distance, max-turns failure, o
                 and a `cost` rollup (attempts by outcome, attempts_without_usage,
                 prompt/completion/total tokens and opencode.allowance summed where
                 present, backoff total when attempt records carry it)
+console.log     harness stdout for the episode (turn/action/timing lines), teed live
+                when logging is enabled (Python stdout only; stderr/native output
+                is not captured, and user callbacks' prints are included)
 summary.md      the same summary in human/agent-readable form, incl. a Cost and usage
                 section -- start here. `[REDACTED]` in recorded usage sub-fields means
                 logger-redacted by the sanitizer, not provider-redacted

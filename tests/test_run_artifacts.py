@@ -996,6 +996,156 @@ class RunArtifactsTests(unittest.TestCase):
         self.assertTrue(result.success)
         self.assertEqual(calls, [])
 
+    def test_console_log_teed_and_per_capture_diagnostic_timings(self):
+        plans = [
+            (Action("move", 20, 20, 10), Action("gripper", state="closed")),
+            DONE,
+        ]
+        original = harness.capture_diagnostic_ground_truth
+        calls = []
+
+        def counting(sim, action=None):
+            calls.append(action)
+            return original(sim, action)
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans):
+                out = io.StringIO()
+                with patch.object(harness, "capture_diagnostic_ground_truth",
+                                  side_effect=counting), redirect_stdout(out):
+                    result = harness.run_episode(
+                        "pick up the blue block and place it at x=54 cm, y=8 cm",
+                        max_turns=2, artifact_dir=directory,
+                        on_request=lambda trace: print("callback-marker"))
+            self.assertTrue(result.success)
+            console = (directory / "console.log").read_text()
+            for line in (f"run_artifacts={directory}", "turn=1 frame=",
+                         "turn=1 planned_actions=2", "turn=1 batch_action="):
+                self.assertIn(line, console)
+                self.assertIn(line, out.getvalue())
+            self.assertIn("turn=2 ", console)
+            self.assertIn("verified=True", console)
+            # Callback prints during the episode are teed too (#96 §2.3).
+            self.assertIn("callback-marker", console)
+
+            summary = json.loads((directory / "summary.json").read_text())
+            captures = summary["timings"]["diagnostic_captures_s"]
+            self.assertEqual(len(calls), 5)
+            self.assertEqual(len(captures), 5)
+            self.assertEqual(summary["timings"]["diagnostic_captures_count"], 5)
+            self.assertEqual(summary["timings"]["diagnostic_captures_max_s"], max(captures))
+            self.assertEqual(summary["timings"]["diagnostic_s"], round(sum(captures), 6))
+            self.assertTrue(all(value >= 0 for value in captures))
+            self.assertEqual(summary["console_file"], "console.log")
+            markdown = (directory / "summary.md").read_text()
+            self.assertIn("console.log", markdown)
+            self.assertIn("Diagnostic captures: count=5", markdown)
+
+    def test_no_console_tee_without_logger(self):
+        with fake_episode([DONE]):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                result = harness.run_episode("pick blue", max_turns=1)
+                self.assertIs(sys.stdout, out)
+        self.assertTrue(result.success)
+        self.assertIn("turn=1 planned_actions=1", out.getvalue())
+
+    def test_console_tee_restores_stdout_on_episode_failure(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode([(Action("move", 20, 20, 10),)]):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    with self.assertRaisesRegex(RuntimeError, "did not complete within 1"):
+                        harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
+                    self.assertIs(sys.stdout, out)
+            console = (directory / "console.log").read_text()
+            self.assertIn("turn=1 planned_actions=1", console)
+            self.assertTrue((directory / "summary.json").is_file())
+
+    def test_console_tee_restores_stdout_when_sim_close_raises(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode([DONE]) as fake:
+                fake.sim.close = Mock(side_effect=RuntimeError("close boom"))
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    with self.assertRaisesRegex(RuntimeError, "close boom"):
+                        harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
+                    self.assertIs(sys.stdout, out)
+            self.assertIn("turn=1 planned_actions=1",
+                          (directory / "console.log").read_text())
+
+    def test_tee_file_stream_failure_does_not_break_stdout(self):
+        class BadStream:
+            def write(self, text):
+                raise OSError("disk full")
+
+            def flush(self):
+                raise OSError("disk full")
+
+        caller = io.StringIO()
+        tee = harness._Tee(caller, BadStream())
+        self.assertEqual(tee.write("hello\n"), 6)
+        self.assertEqual(caller.getvalue(), "hello\n")
+        tee.flush()  # must not raise
+        self.assertFalse(tee.isatty())
+
+    def test_session_derives_diagnostic_capture_count_and_max(self):
+        cases = [
+            ("list plus scalar kept",
+             {"diagnostic_captures_s": [0.001, 0.004, 0.002], "diagnostic_s": 0.007},
+             [0.001, 0.004, 0.002], 3, 0.004, 0.007),
+            ("empty list fills scalar zero", {"diagnostic_captures_s": []},
+             [], 0, None, 0.0),
+        ]
+        for name, timings, expected_list, expected_count, expected_max, expected_s in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tempdir:
+                directory = Path(tempdir) / "run"
+                logger = create_run_logger(
+                    directory, task="pick blue", model_id="muse-ember-1.1")
+                logger.finish(success=True, outcome_kind="verified_success",
+                              wall_seconds=0.1, timings=timings)
+                summary = json.loads((directory / "summary.json").read_text())
+                self.assertEqual(summary["timings"]["diagnostic_captures_s"], expected_list)
+                self.assertEqual(summary["timings"]["diagnostic_captures_count"], expected_count)
+                self.assertEqual(summary["timings"]["diagnostic_captures_max_s"], expected_max)
+                self.assertEqual(summary["timings"]["diagnostic_s"], expected_s)
+                self.assertNotIn("console_file", summary)
+                self.assertIn(f"Diagnostic captures: count={expected_count}",
+                              (directory / "summary.md").read_text())
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            logger.finish(success=True, outcome_kind="verified_success",
+                          wall_seconds=0.1, timings={"perception_s": 0.1})
+            summary = json.loads((directory / "summary.json").read_text())
+            for key in ("diagnostic_captures_s", "diagnostic_captures_count",
+                        "diagnostic_captures_max_s", "console_file"):
+                self.assertNotIn(key, summary["timings"])
+            self.assertNotIn("console_file", summary)
+            self.assertNotIn("Diagnostic captures", (directory / "summary.md").read_text())
+
+    def test_console_open_failure_warns_and_episode_continues(self):
+        class StubLogger(NullRunLogger):
+            is_enabled = True
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            file_path = Path(tempdir) / "not-a-directory"
+            file_path.write_text("x", encoding="utf-8")
+            stub = StubLogger()
+            stub.directory = file_path
+            with fake_episode([DONE]):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    result = harness.run_episode(
+                        "pick blue", max_turns=1, run_logger=stub)
+                    self.assertIs(sys.stdout, out)
+            self.assertTrue(result.success)
+            self.assertIn("warning: console.log disabled", out.getvalue())
+
     def test_gt_capture_raising_does_not_crash_episode_with_recorder(self):
         with tempfile.TemporaryDirectory() as tempdir:
             directory = Path(tempdir) / "run"
