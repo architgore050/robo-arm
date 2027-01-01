@@ -841,8 +841,10 @@ class RunArtifactsTests(unittest.TestCase):
             directory = Path(tempdir) / "run"
             with fake_episode(plans, trace_mutator=break_trace):
                 with redirect_stdout(io.StringIO()), \
-                        self.assertRaisesRegex(RuntimeError, "after 3 attempts"):
+                        self.assertRaisesRegex(RuntimeError, "after 3 attempts") as raised:
                     harness.run_episode("pick blue", max_turns=3, artifact_dir=directory)
+            self.assertIs(raised.exception, plans[0])
+            self.assertEqual(raised.exception.outcome_kind, "terminal_error")
             summary = json.loads((directory / "summary.json").read_text())
             self.assertEqual(summary["outcome"], "terminal_error")
             self.assertEqual(summary["error_type"], "RuntimeError")
@@ -867,14 +869,32 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertNotIn("finish boom", str(raised.exception))
             self.assertIn("warning: run artifact logging failed", out.getvalue())
 
+    def test_harness_preserves_intent_outcome_kind_annotation(self):
+        annotated = RuntimeError(
+            "OpenCode Go vision request failed (HTTP 503) after 3 attempts "
+            "(per-attempt timeout 60s, nominal worst-case turn budget 183s; "
+            "per-attempt socket timeouts, not a total deadline)")
+        annotated.outcome_kind = "http_error"
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode([annotated]):
+                with redirect_stdout(io.StringIO()), \
+                        self.assertRaises(RuntimeError) as raised:
+                    harness.run_episode("pick blue", max_turns=3, artifact_dir=directory)
+            self.assertIs(raised.exception, annotated)
+            self.assertEqual(raised.exception.outcome_kind, "http_error")
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "terminal_error")
+
     def test_max_turns_exhaustion_is_recorded(self):
         plans = [(Action("gripper", state="closed"),)] * 2
         with tempfile.TemporaryDirectory() as tempdir:
             directory = Path(tempdir) / "run"
             with fake_episode(plans):
                 with redirect_stdout(io.StringIO()), \
-                        self.assertRaisesRegex(RuntimeError, "did not complete within 2"):
+                        self.assertRaisesRegex(RuntimeError, "did not complete within 2") as raised:
                     harness.run_episode("pick blue", max_turns=2, artifact_dir=directory)
+            self.assertEqual(raised.exception.outcome_kind, "max_turns_exhausted")
             summary = json.loads((directory / "summary.json").read_text())
             self.assertEqual(summary["outcome"], "max_turns_exhausted")
             self.assertEqual(summary["counts"]["turns"], 2)

@@ -540,6 +540,23 @@ class IntentHarnessTests(unittest.TestCase):
         self.assertTrue(all(isinstance(r["latency_s"], float) and r["latency_s"] >= 0 for r in records))
         json.dumps(events[0])  # trace stays JSON-serializable
 
+    def test_exhausted_exceptions_carry_structured_outcome_kind(self):
+        cases = [
+            ("timeout", TimeoutError("read timed out"), "timeout", "timed out after 3 attempts"),
+            ("http", urllib.error.HTTPError("url", 503, "busy", {}, None), "http_error",
+             "OpenCode Go vision request failed (HTTP 503) after 3 attempts"),
+            ("dns", urllib.error.URLError("Name or service not known"), "transport_error",
+             "failed after 3 attempts"),
+        ]
+        for name, error, expected_kind, message_part in cases:
+            with self.subTest(name=name), patch.dict("os.environ", {"OPENAI_API_KEY": "test"}), \
+                    patch.object(intent.urllib.request, "urlopen", side_effect=error), \
+                    self.assertRaises(RuntimeError) as raised:
+                intent.choose_action("sort", observation(), sleep=lambda _: None, retry_rng=StubRng())
+            self.assertEqual(raised.exception.outcome_kind, expected_kind)
+            self.assertIn(message_part, str(raised.exception))
+            self.assertIs(raised.exception.__cause__, error)
+
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent.urllib.request, "urlopen", side_effect=TimeoutError("read timed out"))
     def test_backoff_ceiling_and_jitter_follow_policy(self, urlopen):

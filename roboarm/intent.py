@@ -461,9 +461,13 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                 f"per-attempt socket timeouts, not a total deadline)"
             )
             if isinstance(last_error, urllib.error.HTTPError):
-                raise RuntimeError(f"OpenCode Go vision request failed (HTTP {last_error.code}) {budget}") from last_error
+                exc = RuntimeError(f"OpenCode Go vision request failed (HTTP {last_error.code}) {budget}")
+                exc.outcome_kind = "http_error"
+                raise exc from last_error
             verb = "timed out" if _is_timeout_error(last_error) else "failed"
-            raise RuntimeError(f"OpenCode vision action request {verb} {budget}: {last_error}") from last_error
+            exc = RuntimeError(f"OpenCode vision action request {verb} {budget}: {last_error}")
+            exc.outcome_kind = "timeout" if verb == "timed out" else "transport_error"
+            raise exc from last_error
         request_trace["usage"] = body.get("usage") if isinstance(body, dict) else None
         # Preserve the provider message object verbatim (all fields, e.g.
         # reasoning_content/tool_calls when present) for artifact logging;

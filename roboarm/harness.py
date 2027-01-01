@@ -452,6 +452,8 @@ def run_episode(
     no-op ``NULL_LOGGER`` facade is used and no diagnostic ground truth is
     captured. Logging never alters the model-visible prompt or history,
     and a logging failure warns once and falls back to the null logger.
+    Terminal exceptions carry an informational ``outcome_kind`` attribute;
+    their type and message are unchanged.
     """
     selected_model = model_id or MODEL
     image_enabled = (
@@ -794,6 +796,11 @@ def run_episode(
             if isinstance(exc, RuntimeError) and str(exc).startswith("model did not complete within")
             else "terminal_error"
         )
+        try:
+            if isinstance(exc, Exception) and not hasattr(exc, "outcome_kind"):
+                exc.outcome_kind = outcome_kind
+        except Exception:
+            pass
         _emit(
             "finish", success=False, outcome_kind=outcome_kind, error=exc,
             wall_seconds=time.perf_counter() - episode_started,
