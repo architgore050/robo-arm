@@ -28,9 +28,12 @@ Pre-existing open issues from PR #7's review, re-verified by area 02
 and not re-filed: #13 (shape-invalid 200 recorded `ok`), #14 (HTTP
 error bodies not captured), #15 (grouped residuals).
 
-Totals: **4 BLOCKING, 41 MINOR-finding issues filed by this swarm
-(#16–#64 minus dedupes), 4 RESIDUAL issues (#28, #29, #57, #64) plus
-doc-only residual groups in areas 02 and 04.** Full suite at audit
+Totals: **49 issues filed by this swarm (#16–#64) = 4 BLOCKING +
+41 minor-titled + 4 RESIDUAL issues (#28, #29, #57, #64), plus
+doc-only residual groups in areas 02 and 04. Distinct minor
+findings are 40, not 41: area 02's #43 duplicates area 01's #25
+(same harness diagnostic "fingertips" finding; a human closes one
+as duplicate during triage).** Full suite at audit
 base: 113 tests OK (every area ran it); coverage re-measured by
 area 04 at 84% total vs the CI floor of 80%.
 
@@ -72,7 +75,7 @@ area 04 at 84% total vs the CI floor of 80%.
 - **Doc drift after PRs #1–#10** (#59–#63, #26): harness assessment,
   benchmark review, README and MODEL_EVALUATION statements that
   predate retries/timeouts/batching/run-logging/CI.
-- **Test/CI composition** (#37–#48, #44): polluted-env leakage in the
+- **Test/CI composition** (#37, #39, #41, #44–#48): polluted-env leakage in the
   new manifest-policy tests (the same class PR #8 fixed in intent
   tests), coverage denominator includes a 0% smoke module, harness
   is the thinnest critical module at 82%.
@@ -83,9 +86,11 @@ area 04 at 84% total vs the CI floor of 80%.
 artifact, not in this PR): three live model runs (owner's exact
 prompt, corrected prompt, canonical task). Both gripper closes that
 were attempted succeeded (z=5 and z=6 on the 5 cm cube); the ranked
-causes of failure were the missing prompt depth rule, close-approach
-perception collapse, and the #30 goal mismatch. Its logger-gap
-findings map to #13/#14/#15/#25.
+depth causes were (1) the missing prompt depth rule, (2) close-approach
+perception collapse, and (3) stochastic long-reasoning latency /
+timeout-regeneration (H6). The #30 goal mismatch is a separate added
+hypothesis (H7) dominating Run 1's scoring label, not ranked cause 3.
+Its logger-gap findings map to #13/#14/#15/#25.
 
 ## How to use this audit
 

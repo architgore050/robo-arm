@@ -24,7 +24,7 @@ risks rather than live defects (the current constants happen to match their sour
 
 #### B1 [implementation/benchmark-quality][confirmed] `benchmarks/live_evaluation.py:67-83` — termination classification mislabels exhausted HTTP/transport errors (and budget exhaustion) as timeouts/other causes
 
-`_termination_category` substring-matches in priority order: `"timeout"/"timed out"` → 
+`_termination_category` substring-matches in priority order: `"timeout"/"timed out"` →
 `inference_timeout` *before* the `"http "/"connection"/"urlopen"` transport branch (lines 71-74),
 and `"did not complete"/"max_turns"` → `action_budget_exhausted` *last* (lines 81-82). Since
 PR #8, every exhausted-request error string produced by `roboarm/intent.py:309-320` embeds a
