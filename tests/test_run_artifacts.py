@@ -419,6 +419,9 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(policy["timeout_seconds"], 60.0)
             self.assertEqual(policy["max_attempts"], 3)
             self.assertEqual(policy["worst_case_seconds"], 183.0)
+            for field in ("timeout_seconds", "max_attempts",
+                          "backoff_base_seconds", "backoff_max_seconds"):
+                self.assertEqual(policy[f"{field}_source"], "default", field)
             image_parts = [p for p in chat["request_messages"][1]["content"] if p["type"] == "image_url"]
             self.assertEqual(len(image_parts), 2)
             for part in image_parts:
@@ -482,6 +485,81 @@ class RunArtifactsTests(unittest.TestCase):
             policy = manifest["settings"]["model_request_policy"]
             self.assertEqual(policy["timeout_seconds"], 5.0)
             self.assertEqual(policy["worst_case_seconds"], 18.0)
+            self.assertEqual(policy["timeout_seconds_source"], "env")
+            self.assertEqual(policy["max_attempts_source"], "default")
+            self.assertEqual(policy["backoff_base_seconds_source"], "default")
+            self.assertEqual(policy["backoff_max_seconds_source"], "default")
+
+    def test_manifest_policy_sources_distinguish_explicit_equal_to_default(self):
+        # The triage probe regression (#40): explicit values equal to the
+        # defaults are byte-identical in value but must differ in source.
+        env = {"ROBOARM_MODEL_TIMEOUT_SECONDS": "60",
+               "ROBOARM_MODEL_MAX_ATTEMPTS": "3"}
+        with tempfile.TemporaryDirectory() as tempdir, patch.dict("os.environ", env):
+            directory = Path(tempdir) / "run"
+            create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1").finish(
+                success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            policy = json.loads((directory / "manifest.json").read_text())[
+                "settings"]["model_request_policy"]
+            self.assertEqual(policy["timeout_seconds"], 60.0)
+            self.assertEqual(policy["timeout_seconds_source"], "env")
+            self.assertEqual(policy["max_attempts_source"], "env")
+            self.assertEqual(policy["backoff_base_seconds_source"], "default")
+            self.assertEqual(policy["backoff_max_seconds_source"], "default")
+
+    def test_manifest_policy_sources_count_dotenv_as_env(self):
+        policy_vars = (
+            settings.MODEL_REQUEST_TIMEOUT_ENV,
+            settings.MODEL_REQUEST_MAX_ATTEMPTS_ENV,
+            settings.MODEL_REQUEST_BACKOFF_BASE_ENV,
+            settings.MODEL_REQUEST_BACKOFF_MAX_ENV,
+        )
+
+        def manifest_policy(file_text, shell_env):
+            with tempfile.TemporaryDirectory() as tempdir:
+                Path(tempdir, ".env").write_text(file_text, encoding="utf-8")
+                directory = Path(tempdir) / "run"
+                previous = os.getcwd()
+                os.chdir(tempdir)
+                try:
+                    with patch.dict(os.environ, {}):
+                        # Remove (not ""-set) so ./.env setdefault can fill.
+                        for name in policy_vars:
+                            os.environ.pop(name, None)
+                        os.environ.update(shell_env)
+                        create_run_logger(
+                            directory, task="pick blue",
+                            model_id="muse-ember-1.1").finish(
+                            success=True, outcome_kind="verified_success", wall_seconds=0.1)
+                finally:
+                    os.chdir(previous)
+                return json.loads((directory / "manifest.json").read_text())[
+                    "settings"]["model_request_policy"]
+
+        cases = [
+            (".env value counts as env", "ROBOARM_MODEL_TIMEOUT_SECONDS=7\n", {},
+             7.0, "env"),
+            ("shell wins over .env file", "ROBOARM_MODEL_TIMEOUT_SECONDS=7\n",
+             {"ROBOARM_MODEL_TIMEOUT_SECONDS": "9"}, 9.0, "env"),
+            (".env empty entry is default", "ROBOARM_MODEL_TIMEOUT_SECONDS=\n", {},
+             60.0, "default"),
+        ]
+        for name, file_text, shell_env, expected_value, expected_source in cases:
+            with self.subTest(name=name):
+                policy = manifest_policy(file_text, shell_env)
+                self.assertEqual(policy["timeout_seconds"], expected_value)
+                self.assertEqual(policy["timeout_seconds_source"], expected_source)
+
+    def test_manifest_policy_invalid_env_shape_unchanged(self):
+        with tempfile.TemporaryDirectory() as tempdir, patch.dict(
+                "os.environ", {"ROBOARM_MODEL_TIMEOUT_SECONDS": "soon-not-a-number"}):
+            directory = Path(tempdir) / "run"
+            create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1").finish(
+                success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            manifest_text = (directory / "manifest.json").read_text()
+            policy = json.loads(manifest_text)["settings"]["model_request_policy"]
+            self.assertEqual(policy, {"available": False, "error_type": "ValueError"})
+            self.assertNotIn("soon-not-a-number", manifest_text)
 
     def test_manifest_settings_derive_from_settings_module_at_use_time(self):
         with tempfile.TemporaryDirectory() as tempdir, \

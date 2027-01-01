@@ -44,8 +44,9 @@ Layout (`artifacts/runs/<timestamp>-<task-slug>-<rand6>/` by default):
 ```
 manifest.json   settings snapshot: verbatim task prompt, model id + modalities,
                 structured output, scenario/seed/variation, git revision, start time,
-                python/pybullet versions, and the timeout-policy snapshot source
-                (resolved at episode start; each per-turn trace repeats the values)
+                python/pybullet versions, the timeout-policy snapshot source
+                (resolved at episode start; each per-turn trace repeats the values),
+                and per-variable env-vs-default provenance for the request policy
 summary.json    final outcome (verified success + distance, max-turns failure, or
                 terminal error type/message), turn/request/action/retry counts, timings,
                 and a `cost` rollup (attempts by outcome, attempts_without_usage,

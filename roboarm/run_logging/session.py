@@ -43,17 +43,28 @@ from .. import settings
 
 
 def _model_request_policy_snapshot() -> dict[str, Any]:
-    """Effective request policy for the manifest; never raises, never leaks env values."""
+    """Effective request policy for the manifest; never raises, never leaks.
+
+    Per-variable ``*_source`` flags (#40) are presence-only ``"env"``
+    (shell or ``.env``-loaded) / ``"default"`` literals from
+    ``settings.model_request_policy_sources()``; computed inside the
+    same ``try`` so any failure yields the exact error shape below.
+    """
     try:
         policy = settings.model_request_policy()
+        sources = settings.model_request_policy_sources()
     except Exception as exc:  # message may embed the offending env value; record type only
         return {"available": False, "error_type": type(exc).__name__}
     return {
         "available": True,
         "timeout_seconds": policy.timeout_seconds,
+        "timeout_seconds_source": sources.get("timeout_seconds", "default"),
         "max_attempts": policy.max_attempts,
+        "max_attempts_source": sources.get("max_attempts", "default"),
         "backoff_base_seconds": policy.backoff_base_seconds,
+        "backoff_base_seconds_source": sources.get("backoff_base_seconds", "default"),
         "backoff_max_seconds": policy.backoff_max_seconds,
+        "backoff_max_seconds_source": sources.get("backoff_max_seconds", "default"),
         "worst_case_seconds": policy.worst_case_seconds,
     }
 
@@ -188,7 +199,9 @@ class RunLogger:
         # The manifest policy snapshot is resolved at episode start; each
         # per-turn trace also repeats the resolved values
         # (request_timeout_seconds/max_attempts/backoff_*), which is the
-        # mitigation for env-override provenance.
+        # mitigation for env-override provenance. The per-variable
+        # ``*_source`` flags in the snapshot are likewise at-start
+        # provenance only.
         manifest.setdefault(
             "timeout_policy_snapshot_source",
             "resolved_at_start_per_turn_trace_repeats_values")
