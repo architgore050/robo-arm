@@ -7,6 +7,7 @@ from roboarm.constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from roboarm.sim import TableSim
 from roboarm.types import Action
 from roboarm.verification import (
+    CATALOG_PLACEMENT_TOLERANCE_CM,
     PLACEMENT_SETTLE_STEPS,
     STRICT_PLACEMENT_TOLERANCE_CM,
     verify_placement,
@@ -27,6 +28,7 @@ class SafetyVerificationTests(unittest.TestCase):
         default = inspect.signature(verify_placement).parameters["tolerance_cm"].default
         self.assertIsNone(default)
         self.assertEqual(STRICT_PLACEMENT_TOLERANCE_CM, 3.0)
+        self.assertEqual(CATALOG_PLACEMENT_TOLERANCE_CM, 5.0)
 
     def _place(self, sim, obj, x_cm, y_cm, centre_z_cm, velocity=(0, 0, 0), euler=(0, 0, 0)):
         pos = (WORKSPACE_ORIGIN_M[0] + x_cm / 100, WORKSPACE_ORIGIN_M[1] + y_cm / 100,
@@ -50,6 +52,27 @@ class SafetyVerificationTests(unittest.TestCase):
         self._place(self.sim, obj, 32, 30, 2.5)
         accepted = verify_placement(self.sim, obj.object_id, (30, 30))
         self.assertTrue(accepted.success, accepted.detail)
+
+    def test_exact_tolerance_boundaries_pass_and_just_over_fails(self):
+        # #142: at/below the level tolerance passes (<=), just over fails.
+        # Pins both level values behaviourally -- mutating the strict level
+        # 3.0 -> 2.5 or the catalog level 5.0 -> 4.5 fails here, which the
+        # 2 cm / 4 cm brackets alone did not catch.
+        obj = self.sim.objects[0]
+        cases = (
+            ("strict", 3.0, True),
+            ("strict", 3.1, False),
+            ("catalog", 5.0, True),
+            ("catalog", 5.1, False),
+        )
+        for level, offset_cm, expected_at_target in cases:
+            with self.subTest(level=level, offset_cm=offset_cm):
+                self._place(self.sim, obj, 30 + offset_cm, 30, 2.5)
+                outcome = verify_placement(
+                    self.sim, obj.object_id, (30, 30), level=level, settle_steps=0)
+                self.assertAlmostEqual(outcome.distance_cm, offset_cm, delta=0.1)
+                self.assertEqual(outcome.at_target, expected_at_target)
+                self.assertEqual(outcome.success, expected_at_target, outcome.detail)
 
     def test_moving_object_judged_after_settle_not_instantly(self):
         obj = self.sim.objects[0]
