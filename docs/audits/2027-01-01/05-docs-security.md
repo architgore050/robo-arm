@@ -41,6 +41,14 @@
 - **Why MINOR not BLOCKING:** local single-user tool; artifacts are git-ignored; the common cases (an actual `OPENAI_API_KEY`/session env value, Bearer token, `sk-…`, `?api_key=`) **are** redacted; exploitation needs a credential-shaped, non-env string to land in a log-bound field (e.g. an exception echoing a key) and the user then sharing artifacts. Still a real defect against the documented redaction contract, and `summary.md` is explicitly the "start here" shareable file (`README.md:49`).
 - **Fix direction:** extend `redact_text` with key=value/key: assignment patterns (`api_key|password|secret|session|cookie|credential|token` …), `Basic` auth, URL userinfo/fragment/`sig`, and add `SESSION|CREDENTIAL|PRIVATE` env hints; route `benchmarks/live_evaluation.py` writes through `sanitize` (or pattern-reject like `record_model_event` but on normalized keys + string patterns). Dedupe vs open #13 (intent attempt outcome), #14 (HTTP bodies), #15 (run-logging residuals: choice fields/synthesized prompt/fsync) — no overlap.
 
+#### Solution (architect, 2027-01-01) — group G4
+
+Extend `redact_text` with one credential vocabulary for free text: `key[:=]value` assignments (including JSON-in-string and `sig` without substring false positives), `Authorization` Basic/raw forms, and URL userinfo/`sig` parameters, applied idempotently after the existing env-exact pass. Dict-key and Bearer handling already work and are untouched. [full solution](solutions/32.md). Lands first in G4 (same writer’s #33 PR follows, reusing the token-count helper — read solutions/33.md), and before #58 consumes these patterns.
+
+#### Solution (architect, 2027-01-01) — group G8
+
+Route every live-artifact write through `sanitize()` at the two existing serializers (`_write_json`, `_append_event` on the assembled event) plus the stored manifest copy, and replace `record_model_event`’s reject-guard with sanitize-and-record. No pattern logic is duplicated in `benchmarks/` — free-text coverage arrives from #32. [full solution](solutions/58.md). G8 second PR after #34 (keep its enrichment verbatim) and after #32; must read solutions/34.md, 32.md, 64.md.
+
 ### M2 [minor][docs-sync][confirmed] `docs/HARNESS_ASSESSMENT.md` body (baseline snapshot) reads as current and contradicts the code and the doc's own follow-up section
 
 - Doc side: `:15` "there is no live-model evaluation, recovery policy, …, durable live-model trace format"; `:19` "the only end-to-end task evidence is scripted, and a live model's decision quality has not been measured"; ratings table `:23-28` (conversation 1/5 "sends only a system message…no local transcript", execution 2/5 "simulator does not reject an unreachable IK result…harness does not verify a model-declared completion", evaluation 2/5 "live-model task success … unmeasured"); `:32` "A 24-turn cap with a **45-second** synchronous model timeout … and **no retry policy**" (the pre-flagged stale line — confirmed still present); `:36-43` highest-value improvements list items already implemented; `:51` "Turn cap and observation/action loop: `roboarm/cli.py`".
@@ -48,17 +56,29 @@
 - Verified-true parts (do not regress): `:13` seed-4/2 cm 5/7 claim re-ran exact; `:9-12` follow-up claims match code.
 - **Fix:** banner or date-stamp the baseline sections ("baseline at 661049b — superseded by the follow-up above"), or update `:15,19,23-28,32,38-43,51`. One grouped issue for this file.
 
+#### Solution (architect, 2027-01-01) — group G14
+
+Banner and date-stamp the HARNESS_ASSESSMENT baseline sections as superseded at `661049b`, fix the follow-up’s own stale clause and misordered cross-ref, and correct the loop pointer in place — preserving the dated seed-4 5/7 result as evidence rather than rewriting ratings to current state. [full solution](solutions/59.md). Docs PR G14 (with #26/#60 shared convention); cite the 3/21 run by date+policy, not by #63’s heading.
+
 ### M3 [minor][docs-sync][confirmed] `docs/VISION_OCCLUSION_ARCHITECTURE.md` present-tense claims overtaken by the wrist camera + recovery loop — deduped to #26 (filed by parallel audit, covers M3+M8)
 
 - Doc side: `:5` "RoboArm **currently has one fixed** virtual eye-to-hand camera"; `:7` "the harness **currently treats one rejected action as terminal**"; `:36` step 5 "Add an eye-in-hand camera as a separate track **if** close-up approach failures remain".
 - Code side: fixed **and** gripper-mounted wrist camera (`roboarm/sim.py:70-71,133-139` auxiliary frame on every capture; `README.md:3`); rejected sim actions feed back and replan within the turn budget (`roboarm/harness.py:572-587`), invalid-action/completion rejections likewise (`:491-499,508-548`). The historical failure narrative (`:7`, supplied run) is fine as history; the present-tense "currently" claims are not. Genuinely still-open items in the doc (no temporal tracker/visibility state, `perceive()` stateless pixels-only — `roboarm/perception.py:8-52`) remain accurate and should be kept.
 - **Fix:** update `:5,7,36` (and `:18` speculation) to current two-view + recovery reality; keep the options analysis as history. One grouped issue for this file.
 
+#### Solution (architect, 2027-01-01) — group G14
+
+Banner the vision-occlusion doc as superseded-in-part and surgically rewrite only the stale present-tense claims (two views, wrist implemented, rejection feeding replan within the turn budget) with Implemented/Partial/Open status, keeping the supplied-run history and literature analysis; one line in BENCHMARK_FAILURE_ANALYSIS gets the same treatment. [full solution](solutions/26.md). Docs PR G14 (with #59/#60, shared banner convention); disjoint from #64’s APPROACH-doc line.
+
 ### M4 [minor][docs-sync][confirmed] `docs/BENCHMARK_REVIEW.md` provenance + baseline contradict `benchmarks/README.md` and current code
 
 - Doc side: `:3` "**No upstream repositories … were checked out** … based on the linked public pages, not a local build"; `:7` "one rendered RGB-D/segmentation camera … It does not yet record a rollout trace"; `:15` "RoboArm lacks … **wrist camera**"; `:16` "RoboArm currently has **one camera**".
 - Other side: `benchmarks/README.md:3-6,11` records inspecting three upstream checkouts at named SHAs (LIBERO `8f1084e`, CALVIN `fa03f01`, ManiSkill `62ff3a5`); `docs/HARNESS_ASSESSMENT.md:15` "The upstream checkouts have now been inspected"; wrist camera exists (`roboarm/sim.py:71,138`); scripted episodes retain replayable traces (`roboarm/evaluation.py:25-45,82-89`, `benchmarks/evaluation.py:115-124` `--json-output`). (The `:7` "does not require a successful grasp as part of the placement predicate" is literally true of `evaluate_placement` (`roboarm/scenarios.py:88-98`, distance-only) but the catalog success does require grasped+released+placed (`roboarm/evaluation.py:118-124`) — worth disambiguating in the same fix.)
 - **Fix:** date/supersede-note the review ("pre-checkout snapshot; see benchmarks/README.md for inspected checkouts") and correct `:7,15,16`. One grouped issue for this file.
+
+#### Solution (architect, 2027-01-01) — group G14
+
+Date/supersede-banner BENCHMARK_REVIEW and surgically correct its skim-read claims (inspected upstream checkouts, two cameras, persisted traces) and disambiguate the distance-only `evaluate_placement` predicate from grasped+released+placed episode success, with a pointer to `benchmarks/README.md` as canonical. [full solution](solutions/60.md). Docs PR G14 (with #26/#59); must read solutions/26.md for the shared banner/camera wording.
 
 ### M5 [minor][docs-sync][confirmed] `README.md`: batched actions omitted, harness-module command implies offline, PyBullet "wheel" claim, cli.py loop attribution
 
@@ -67,6 +87,14 @@
 - `:9` "PyBullet 3.2.7 currently publishes the most reliable **wheel**" vs `.github/workflows/ci.yml:41-44` "pybullet 3.2.7 publishes **no cp312 wheel**, so pip builds it from sdist on the runner".
 - `:79` "`roboarm/cli.py` connects … in a bounded loop" vs `roboarm/cli.py:56-71` (delegates to `run_episode`/`evaluate_scenario`) and the loop at `roboarm/harness.py:459` — cf. README's own correct `:29`.
 - **Fix:** mention 1–5-action batches; move/annotate the harness-module example as a live-model command; fix the wheel sentence; reattribute the loop to `harness.py` (cli.py as facade). One grouped issue for this file. (The timeout/scenario/flag/run-log claims in README were otherwise verified exact — see Verified-sound.)
+
+#### Solution (architect, 2027-01-01) — group G12
+
+Four paste-ready README corrections: batches of 1–5 without intervening images, the always-live harness example moved below the CLI-only explicit-inference note, pybullet-has-no-cp312-wheel/sdist wording, and loop attribution to `harness.run_episode` instead of `cli.py`. [full solution](solutions/61.md). Same G12 README PR as #88 (disjoint hunks); after G1b/G10a/G6 README regions — must read solutions/88.md.
+
+#### Solution (architect, 2027-01-01) — group G12
+
+Replace README line 3’s “derived from the fixed view” with fused fixed+wrist wording (healthy fixed-view estimate wins; otherwise more valid pixels wins), matching the shipped #74 fusion rule. One clause, no other line touched. [full solution](solutions/88.md). Same G12 README PR as #61 (preferred combined diff); must read solutions/61.md. Survives #19’s semantics change by design.
 
 ### M6 [minor][docs-sync][likely] `AGENTS.md` review-loop paragraph vs visible PR practice; `docs/TODO.md` referenced but absent
 
@@ -80,10 +108,18 @@
 - `:103` heading "## **Current** image-conditioned full-suite results" over the 2026-12-31 run, whose paragraph (`:105`) correctly discloses the then-policy ("20-second per-request timeout, three attempts") — but current defaults are 60 s/attempt (`roboarm/settings.py:37-40`, and this doc's own protocol section `:24-27` says 60 s). "Per-request" is also the wrong unit for the old cap (it was per-attempt/per-socket-op; cf. `docs/BENCHMARK_FAILURE_ANALYSIS.md:39`'s careful request-vs-attempt distinction). Risk: a reader skims the heading + 3/21 as the score under today's policy.
 - **Fix:** rename to the dated run ("2026-12-31 full-suite results (20 s/attempt policy)") and say "per-attempt". All numbers in the section verified exact (above) — no arithmetic issue. One grouped issue for this file.
 
+#### Solution (architect, 2027-01-01) — group G13
+
+Retitle MODEL_EVALUATION’s “Current … results” heading with its 2026-12-31 date and superseded 20 s/attempt policy, fix “per-request” to “per-attempt”, and add one pointer paragraph stating no current-policy full-suite results exist yet. No numbers change and no live re-run is implied. [full solution](solutions/63.md). Same G13 PR as #54 (two commits); recommend keeping the commits separate for auditability.
+
 ### M8 [minor][docs-sync][confirmed] `docs/BENCHMARK_FAILURE_ANALYSIS.md` recommendation 5 describes current behaviour that no longer exists — deduped to #26
 
 - `:25` "The single no-contact close **currently terminates the episode immediately**. Feed the failed grasp result back … and allow a bounded recovery attempt" — at master, a rejected gripper close (empty grasp, `roboarm/sim.py:174`) is fed back via `reject_turn`, forces single-action recovery mode, and the episode continues (`roboarm/harness.py:440-457,572-587`; PR #1). The doc's follow-up (`:39`) updates recommendation 2 (timeout) accurately but not 5. Recommendations 1, 3, 4 remain open/accurate (edge IK failures still reproduce: catalog seed 4 = 4.2 cm, repeats-5 edge 0/5).
 - **Fix:** mark rec. 5 implemented (cite harness recovery) or scope the sentence to the Dec-31 run. One grouped issue for this file. (Rec. 2's framing "test 40 s" vs shipped 60 s is already honestly reconciled at `:39`; no issue there.)
+
+#### Solution (architect, 2027-01-01) — group G14
+
+Banner the vision-occlusion doc as superseded-in-part and surgically rewrite only the stale present-tense claims (two views, wrist implemented, rejection feeding replan within the turn budget) with Implemented/Partial/Open status, keeping the supplied-run history and literature analysis; one line in BENCHMARK_FAILURE_ANALYSIS gets the same treatment. [full solution](solutions/26.md). Docs PR G14 (with #59/#60, shared banner convention); disjoint from #64’s APPROACH-doc line.
 
 ## RESIDUAL (grouped — one issue)
 
@@ -96,6 +132,10 @@
 - **R7 Undocumented env var:** `OPENCODE_SESSION_ID` is consumed at `roboarm/intent.py:31` (and treated as secret by `sanitize.py:22`) but appears in neither `.env.example` (only `OPENAI_API_KEY` + `ROBOARM_MODEL_*`, all verified against `roboarm/settings.py:41-44`) nor README/AGENTS. Either document it as an optional `.env` entry or leave as internal detail — noted, not assessed exploitable.
 - **R8 Historical availability doc tail:** `benchmarks/converted/opencode_model_availability.md:26` "Use catalog ID `beam-contributor` or `iceman-contributor-free`…" is the dated 2026-12-31 probe conclusion; both are now **excluded text-only** models for capability runs (`docs/MODEL_EVALUATION.md:29-35`, `benchmarks/converted/README.md:34-36` marks the smokes "Excluded"). The probe doc itself labels `:7` models text-only and its request arithmetic checks out (3+4+1=8, `:21-24`); only the closing advice can mislead a skim-reader. Add a superseded pointer to MODEL_EVALUATION.
 - **R9 `settings.py` env-error echo (accepted-risk note):** invalid `ROBOARM_MODEL_*` values are echoed in `ValueError` messages (`roboarm/settings.py:138,148`, policy validation `:65-107`); the manifest snapshot deliberately records only the error **type** (`roboarm/run_logging/session.py:46-53`) — verified sound. Residual only matters if a user pastes a secret into a numeric-var typo. No action proposed beyond M1's pattern work.
+
+#### Solution (architect, 2027-01-01) — group G18
+
+One grouped-hygiene PR: fix the stale intent line-ref in the APPROACH doc, complete the truncated PR-template bullet, derive session fallback values from settings (fail loud, no copied literals), harden view/frame path interpolation with one shared sanitizer, pin GitHub Actions to full SHAs, document `OPENCODE_SESSION_ID`, and supersede-pointer the availability doc (accepted-risk item excluded). [full solution](solutions/64.md). Individual group G18; lands before G11/G5/G8 — must read solutions/39.md, 40.md, 58.md for the neighbour regions it precedes.
 
 ## Verified sound (no issue)
 

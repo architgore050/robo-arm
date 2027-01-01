@@ -92,6 +92,24 @@ timeout-regeneration (H6). The #30 goal mismatch is a separate added
 hypothesis (H7) dominating Run 1's scoring label, not ranked cause 3.
 Its logger-gap findings map to #13/#14/#15/#25.
 
+## Solutions + orchestration
+
+Every accepted issue (53: #15–#102 per `docs/TODO.md`) has an
+architect solution in [`solutions/`](solutions/) (`<NN>.md`, one per
+issue), clash-resolved and grouped for implementation in
+[`ORCHESTRATION.md`](ORCHESTRATION.md): **25 fix groups → 34 PRs**
+(one fix subagent per group; sequential PRs within a group stay with
+the same writer). Each area report above carries a compact
+`#### Solution (architect, 2027-01-01) — group Gx` pointer below
+every finding that has a solution, linking the full solution file
+and naming its group and any must-read sibling solution.
+`ORCHESTRATION.md` holds the group table, the combined contracts
+for the shared-surface clusters (`sim.execute`, prompt versions,
+done-claim feedback strings, benchmarks `main()`/loop, `ci.yml`),
+the landing-order waves and critical path, the warnings register,
+and the issues explicitly not merged. Implementers read their
+group's solution **and** its orchestration amendment first.
+
 ## How to use this audit
 
 1. Read the BLOCKING four first, then themes above.
