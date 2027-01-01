@@ -21,6 +21,11 @@ from urllib.parse import urlparse
 
 import numpy as np
 
+from roboarm.run_logging.chat_history import (
+    reasoning_format,
+    reasoning_present,
+    reasoning_readable,
+)
 from roboarm.settings import (
     BASE_URL,
     MODEL,
@@ -199,7 +204,15 @@ class EpisodeArtifacts:
         return sensor_path
 
     def record_model_event(self, turn: int | None, event: Mapping[str, Any]) -> None:
-        """Save sanitized model telemetry; authorization/session headers are forbidden."""
+        """Save sanitized model telemetry; authorization/session headers are forbidden.
+
+        Reasoning labelling (issue #34): every recorded event carries
+        ``reasoning_present``/``reasoning_format``/``reasoning_readable`` derived
+        from ``response_message`` via the run-logging chat-history helpers -- the
+        same names/semantics as run-logging chat + event rows. The reasoning
+        payload itself is stored verbatim (single copy in this artifact layout);
+        only its classification is added.
+        """
         forbidden = {"authorization", "api_key", "openai_api_key", "session_id", "x-opencode-session"}
         def unsafe(value: Any) -> bool:
             if isinstance(value, Mapping):
@@ -222,7 +235,14 @@ class EpisodeArtifacts:
                 retained_outcome = last_record.get("outcome")
                 if isinstance(retained_outcome, str):
                     self.last_attempt_outcome = retained_outcome
-        self._append_event("model_request", turn, event)
+        payload = dict(event)
+        response_message = event.get("response_message")
+        payload["reasoning_present"] = bool(
+            event.get("reasoning_present") or event.get("response_reasoning_present")
+        ) or reasoning_present(response_message)
+        payload["reasoning_format"] = reasoning_format(response_message)
+        payload["reasoning_readable"] = reasoning_readable(response_message)
+        self._append_event("model_request", turn, payload)
 
     def on_request(self, event: Mapping[str, Any]) -> None:
         """Callback adapter for CLI request events, which carry ``frame_id``."""
