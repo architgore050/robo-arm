@@ -4,6 +4,39 @@ The logging infra is domain-independent: callers (the harness, which owns
 the simulator) capture ground-truth payloads as plain dicts and pass them
 in. This module only sanitizes them and stamps the offline-only label; it
 never queries a simulator and never feeds anything back to a model.
+
+Schema notes -- every field below is diagnostic only and
+``not_model_visible`` (stamped here on the whole payload; never included
+in any model prompt, sensor summary, or chat request):
+
+- ``finger_joint_origins``: world poses of finger links 9/10. These are
+  joint ORIGINS, not fingertip tips; finger geometry extends several cm
+  below them. Never read grasp depth from these values.
+- ``fingertips``: true fingertip tips, i.e. the lowest AABB corner of
+  each finger link. ``tip_z_above_table_cm`` (alias
+  ``z_above_table_cm``) is that corner's height above the table;
+  ``lowest_point``/``lowest_point_world_m`` give its position.
+  ``tip_clearance_cm`` is tip height minus the nearest scene object's
+  top (negative = tip below the top, i.e. straddling the object);
+  ``tip_clearance_vs_objects_cm`` gives the same per object.
+  ``joint_origin_z_above_table_cm`` keeps the origin height alongside
+  for reference.
+- ``objects[]``: centre pose plus ``aabb`` (world min/max, workspace
+  min/max, above-table min/max/top, ``size_cm``), the top-level aliases
+  ``top_z_above_table_cm`` and ``size_cm``. AABB numbers are plain
+  floats so sanitization passes them through unchanged.
+- ``gripper``: ``joint_positions`` (finger joint angles in rad for
+  links 9/10 at capture) and ``held_offset`` (held object id/body,
+  centre world position, centre delta vs the end-effector target in
+  world and end-effector frames; also mirrored as top-level
+  ``held_offset``; ``None`` when nothing is held).
+- ``contact_points``: scene-object contacts at capture (object body id,
+  contact position world/workspace/above-table), capped at 32 entries
+  (``contact_points_cap``) with ``contact_points_truncated`` when
+  capped. Existing ``contacting_body_ids``/``contacting_object_ids``
+  body-id lists are kept alongside.
+- Sections unavailable in a given simulator degrade to per-entry
+  ``*_error``/``error`` strings instead of failing capture.
 """
 from __future__ import annotations
 

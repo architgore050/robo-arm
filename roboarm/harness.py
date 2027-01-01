@@ -34,6 +34,9 @@ from .verification import verify_placement
 
 _WORKSPACE_ORIGIN_M = (0.15, -0.3)
 _DEFAULT_TABLE_Z_M = 0.625
+# Cap recorded diagnostic contact points so a dense contact patch cannot
+# bloat run artifacts; ``contact_points_truncated`` flags any capping.
+_DIAGNOSTIC_CONTACT_POINT_CAP = 32
 
 
 def _workspace_pose(pos_m, table_z_m: float) -> dict:
@@ -54,6 +57,17 @@ def capture_diagnostic_ground_truth(sim, commanded_action=None) -> dict:
     exception returns an ``available: false`` payload -- capture errors
     must never crash an episode. Callers must invoke this only while a
     run logger is enabled (see ``_diagnostic`` in ``run_episode``).
+
+    Schema highlights (all ``not_model_visible``, diagnostic only):
+    ``finger_joint_origins`` are the link 9/10 joint origins (NOT tips);
+    ``fingertips`` are the true tips = lowest AABB corner per finger link,
+    with ``tip_z_above_table_cm`` and per-object/nearest-object top
+    clearance (negative = tip below the object top); ``objects`` carry
+    ``aabb``/``top_z_above_table_cm``/``size_cm``; ``gripper`` carries
+    finger joint positions and the held-object offset; ``contact_points``
+    list scene-object contacts capped at ``_DIAGNOSTIC_CONTACT_POINT_CAP``.
+    Sections whose queries are unavailable (e.g. a fake sim without
+    ``getAABB``/``getJointState``) degrade to per-entry ``*_error`` fields.
     """
     try:
         return _capture_diagnostic_ground_truth(sim, commanded_action)
@@ -109,11 +123,14 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
         pose["link"] = int(link)
         return pose
 
+    ee_pos = None
+    ee_orn = None
     try:
         ee_link = int(getattr(sim, "ee_link", 11))
         ee = link_pose(ee_link)
         try:
             state = p.getLinkState(robot, ee_link, computeForwardKinematics=True, physicsClientId=client)
+            ee_pos, ee_orn = state[4], state[5]
             orn = state[5]
             try:
                 euler = p.getEulerFromQuaternion(orn)
@@ -135,31 +152,54 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
     except Exception as exc:
         errors.append(f"end_effector: {type(exc).__name__}: {exc}")
 
-    try:
-        fingers = []
-        for link in (getattr(sim, "gripper_joints", None) or [9, 10]):
-            try:
-                fingers.append(link_pose(int(link)))
-            except Exception as exc:
-                fingers.append({"link": int(link), "error": f"{type(exc).__name__}: {exc}"})
-        gt["fingertips"] = fingers
-    except Exception as exc:
-        errors.append(f"fingertips: {type(exc).__name__}: {exc}")
+    def aabb_payload(body_id, link=-1) -> dict:
+        aabb_min, aabb_max = p.getAABB(body_id, link, physicsClientId=client)
+        mn = [float(v) for v in aabb_min]
+        mx = [float(v) for v in aabb_max]
+        return {
+            "min_world_m": [round(v, 6) for v in mn],
+            "max_world_m": [round(v, 6) for v in mx],
+            "min_workspace_cm": [round((mn[0] - _WORKSPACE_ORIGIN_M[0]) * 100, 3),
+                                 round((mn[1] - _WORKSPACE_ORIGIN_M[1]) * 100, 3)],
+            "max_workspace_cm": [round((mx[0] - _WORKSPACE_ORIGIN_M[0]) * 100, 3),
+                                 round((mx[1] - _WORKSPACE_ORIGIN_M[1]) * 100, 3)],
+            "min_z_above_table_cm": round((mn[2] - table_z) * 100, 3),
+            "max_z_above_table_cm": round((mx[2] - table_z) * 100, 3),
+            "top_z_above_table_cm": round((mx[2] - table_z) * 100, 3),
+            "size_cm": [round((mx[i] - mn[i]) * 100, 3) for i in range(3)],
+        }
+
+    def aabb_or_error(entry: dict, body_id, link=-1) -> dict | None:
+        try:
+            payload = aabb_payload(body_id, link)
+        except Exception as exc:
+            entry["aabb_error"] = f"{type(exc).__name__}: {exc}"
+            return None
+        entry["aabb"] = payload
+        return payload
 
     objects: list[dict] = []
+    object_tops: list[tuple] = []  # (object_id, body_id, top_z_above_table_cm, centre_workspace_cm)
     try:
         for obj in getattr(sim, "objects", ()) or ():
             try:
                 body_id = int(obj.body_id)
                 pos, orn = p.getBasePositionAndOrientation(body_id, physicsClientId=client)
-                objects.append({
+                entry = {
                     "object_id": getattr(obj, "object_id", None),
                     "color": getattr(obj, "color", None),
                     "body_id": body_id,
                     "height_cm": getattr(obj, "height_cm", None),
                     **_workspace_pose(pos, table_z),
                     "orientation_quat_xyzw": [float(v) for v in orn] if orn is not None else None,
-                })
+                }
+                payload = aabb_or_error(entry, body_id)
+                if payload is not None:
+                    entry["top_z_above_table_cm"] = payload["top_z_above_table_cm"]
+                    entry["size_cm"] = payload["size_cm"]
+                    object_tops.append((entry["object_id"], body_id,
+                                        payload["top_z_above_table_cm"], entry["workspace_cm"]))
+                objects.append(entry)
             except Exception as exc:
                 objects.append({
                     "object_id": getattr(obj, "object_id", None),
@@ -170,15 +210,149 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
     except Exception as exc:
         errors.append(f"objects: {type(exc).__name__}: {exc}")
 
+    gripper_links = []
+    try:
+        gripper_links = [int(v) for v in (getattr(sim, "gripper_joints", None) or [9, 10])]
+    except (TypeError, ValueError):
+        gripper_links = [9, 10]
+
+    # Finger links 9/10 poses are JOINT ORIGINS, not fingertip tips: the
+    # finger geometry extends several cm below them. Record the origins
+    # honestly under ``finger_joint_origins`` and the true tips (lowest
+    # AABB corner) under ``fingertips``.
+    try:
+        origins: list[dict] = []
+        tips: list[dict] = []
+        for link in gripper_links:
+            origin_entry: dict = {"link": int(link)}
+            try:
+                origin_entry = link_pose(int(link))
+            except Exception as exc:
+                origin_entry["error"] = f"{type(exc).__name__}: {exc}"
+            origins.append(origin_entry)
+
+            tip: dict = {"link": int(link)}
+            if "z_above_table_cm" in origin_entry:
+                tip["joint_origin_z_above_table_cm"] = origin_entry["z_above_table_cm"]
+                tip["joint_origin_world_m"] = origin_entry["world_m"]
+            payload = aabb_or_error(tip, robot, int(link))
+            if payload is not None:
+                lowest = payload["min_world_m"]
+                tip_z = payload["min_z_above_table_cm"]
+                tip["lowest_point_world_m"] = lowest
+                tip["lowest_point"] = _workspace_pose(lowest, table_z)
+                tip["tip_z_above_table_cm"] = tip_z
+                tip["z_above_table_cm"] = tip_z
+                clearance: dict = {}
+                nearest = None
+                for object_id, _body_id, top_z, centre_cm in object_tops:
+                    value = round(tip_z - float(top_z), 3)
+                    clearance[object_id if object_id is not None else _body_id] = value
+                    dist = math.dist(_workspace_pose(lowest, table_z)["workspace_cm"], centre_cm)
+                    if nearest is None or dist < nearest[0]:
+                        nearest = (dist, object_id, top_z, value)
+                tip["tip_clearance_vs_objects_cm"] = clearance
+                if nearest is not None:
+                    tip["nearest_object_id"] = nearest[1]
+                    tip["nearest_object_top_z_above_table_cm"] = nearest[2]
+                    tip["tip_clearance_cm"] = nearest[3]
+            tips.append(tip)
+        gt["finger_joint_origins"] = origins
+        gt["fingertips"] = tips
+    except Exception as exc:
+        errors.append(f"fingertips: {type(exc).__name__}: {exc}")
+
     held = getattr(sim, "held", None)
-    gt["held_object_id"] = getattr(held, "object_id", None) if held is not None else None
+    held_object_id = getattr(held, "object_id", None) if held is not None else None
+    gt["held_object_id"] = held_object_id
     gt["grasp_constraint_active"] = getattr(sim, "_grasp_constraint", None) is not None
+
+    joint_positions: list[dict] = []
+    for link in gripper_links:
+        joint_entry: dict = {"link": int(link), "joint_index": int(link)}
+        try:
+            state = p.getJointState(robot, int(link), physicsClientId=client)
+            joint_entry["position_rad"] = round(float(state[0]), 6)
+        except Exception as exc:
+            joint_entry["error"] = f"{type(exc).__name__}: {exc}"
+        joint_positions.append(joint_entry)
+
+    held_offset = None
+    if held is not None:
+        held_offset = {"object_id": held_object_id, "body_id": getattr(held, "body_id", None)}
+        try:
+            held_body = int(held.body_id)
+            hpos, horn = p.getBasePositionAndOrientation(held_body, physicsClientId=client)
+            held_offset["centre_world_m"] = [round(float(v), 6) for v in hpos]
+            held_offset["centre_z_above_table_cm"] = round((float(hpos[2]) - table_z) * 100, 3)
+            if ee_pos is not None:
+                held_offset["centre_delta_vs_end_effector_world_m"] = [
+                    round(float(hpos[i]) - float(ee_pos[i]), 6) for i in range(3)]
+                held_offset["centre_delta_vs_end_effector_cm"] = [
+                    round((float(hpos[i]) - float(ee_pos[i])) * 100, 3) for i in range(3)]
+                if ee_orn is not None:
+                    try:
+                        inv_pos, inv_orn = p.invertTransform(ee_pos, ee_orn)
+                        rel_pos, _rel_orn = p.multiplyTransforms(inv_pos, inv_orn, hpos, horn)
+                        held_offset["centre_in_end_effector_frame_m"] = [round(float(v), 6) for v in rel_pos]
+                        held_offset["centre_in_end_effector_frame_cm"] = [
+                            round(float(v) * 100, 3) for v in rel_pos]
+                    except Exception as exc:
+                        held_offset["end_effector_frame_error"] = f"{type(exc).__name__}: {exc}"
+        except Exception as exc:
+            held_offset["error"] = f"{type(exc).__name__}: {exc}"
+    gt["held_offset"] = held_offset
+    gt["gripper"] = {
+        "joint_positions": joint_positions,
+        "held_object_id": held_object_id,
+        "held_offset": held_offset,
+    }
+
     try:
         contacts = p.getContactPoints(bodyA=robot, physicsClientId=client) or ()
-        touching = sorted({int(c[2]) for c in contacts})
+        touching = sorted({int(c[2]) for c in contacts if len(c) > 2})
         scene_ids = {int(o.body_id) for o in (getattr(sim, "objects", ()) or ()) if hasattr(o, "body_id")}
+        id_by_body = {}
+        for obj in getattr(sim, "objects", ()) or ():
+            if hasattr(obj, "body_id"):
+                id_by_body[int(obj.body_id)] = getattr(obj, "object_id", None)
+        contact_points: list[dict] = []
+        truncated = False
+        for contact in contacts:
+            try:
+                body_a = int(contact[1]) if len(contact) > 1 else None
+                body_b = int(contact[2]) if len(contact) > 2 else None
+            except (TypeError, ValueError, IndexError):
+                continue
+            if body_b not in scene_ids and body_a not in scene_ids:
+                continue
+            if len(contact_points) >= _DIAGNOSTIC_CONTACT_POINT_CAP:
+                truncated = True
+                break
+            object_body = body_b if body_b in scene_ids else body_a
+            point_entry: dict = {
+                "object_body_id": object_body,
+                "body_id": object_body,
+                "object_id": id_by_body.get(object_body),
+                "link_index_a": int(contact[3]) if len(contact) > 3 else None,
+                "link_index_b": int(contact[4]) if len(contact) > 4 else None,
+            }
+            # getContactPoints tuple: (flag, bodyA, bodyB, linkA, linkB,
+            # positionOnA, positionOnB, normalOnB, distance, ...).
+            raw_pos = contact[6] if (object_body == body_b and len(contact) > 6) else (
+                contact[5] if len(contact) > 5 else None)
+            if raw_pos is not None:
+                pos_list = [round(float(v), 6) for v in raw_pos]
+                point_entry["contact_position_world_m"] = pos_list
+                ws = _workspace_pose(pos_list, table_z)
+                point_entry["workspace_cm"] = ws["workspace_cm"]
+                point_entry["z_above_table_cm"] = ws["z_above_table_cm"]
+            contact_points.append(point_entry)
         gt["contacting_body_ids"] = touching
         gt["contacting_object_ids"] = [bid for bid in touching if bid in scene_ids]
+        gt["contact_points"] = contact_points
+        gt["contact_points_cap"] = _DIAGNOSTIC_CONTACT_POINT_CAP
+        gt["contact_points_truncated"] = truncated
     except Exception as exc:
         errors.append(f"contacts: {type(exc).__name__}: {exc}")
 
@@ -564,6 +738,23 @@ def run_episode(
                     diagnostic=_diagnostic(action),
                     simulation_s=simulation_s,
                 )
+                if action.kind == "gripper" and _logger_active():
+                    # Post-action image right after the gripper moved (only
+                    # gripper actions, to bound cost): fresh capture before
+                    # the next batch action / turn. Best-effort via a
+                    # guarded optional logger method so this works with
+                    # loggers that predate it; failures never crash the
+                    # episode or disable the logger. Contract:
+                    # record_action_image(turn, batch_index, frame) -> dict
+                    record_image = getattr(logger, "record_action_image", None)
+                    if callable(record_image):
+                        image_started = time.perf_counter()
+                        try:
+                            record_image(turn, index, sim.capture())
+                        except Exception as exc:
+                            print(f"warning: post-action image capture failed: {exc}")
+                        finally:
+                            recording_total_s += time.perf_counter() - image_started
                 print(
                     f"turn={turn} batch_action={index}/{len(actions)} action={action} accepted={result.accepted} "
                     f"detail={result.detail} perception_s={perception_s:.3f} inference_s={inference_s:.3f} "
