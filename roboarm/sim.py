@@ -16,6 +16,19 @@ from .constants import (
 from .types import Action, ActionResult
 
 
+def _orientation_error_deg(actual, commanded) -> float:
+    """Angle in degrees ([0, 180]) between two xyzw quaternions."""
+    dot = abs(sum(a * b for a, b in zip(actual, commanded)))
+    return math.degrees(2.0 * math.acos(min(1.0, dot)))
+
+
+def _move_accepted(position_error_m, orientation_error_deg,
+                   position_tolerance_m, orientation_tolerance_deg) -> bool:
+    """Both-gate acceptance for a stepped move (see TableSim.execute)."""
+    return (position_error_m <= position_tolerance_m
+            and orientation_error_deg <= orientation_tolerance_deg)
+
+
 @dataclass
 class SimObject:
     object_id: str
@@ -33,6 +46,11 @@ class TableSim:
     height_cm = WORKSPACE_HEIGHT_CM
     table_z = TABLE_Z_M
     move_tolerance_m = 0.02
+    move_max_rounds = 4        # IK rounds per commanded move
+    move_settle_blocks = 3     # 180-step blocks per round (540 steps max/round)
+    move_stall_cm = 0.1        # <0.1 cm improvement over a block/round = stalled
+    min_tip_clearance_cm = 0.2
+    move_orientation_tolerance_deg = 10.0
 
     def __init__(self, objects=None, *, gui: bool = False):
         try:
@@ -141,6 +159,26 @@ class TableSim:
         auxiliary = self.wrist_camera.capture()
         return replace(primary, auxiliary_frames=(auxiliary,))
 
+    def _predicted_min_tip_z_above_table_cm(self, joints) -> float:
+        """Lowest fingertip height (cm above table) at the IK candidate pose.
+
+        Temporarily places the arm joints at the candidate solution and reads the
+        finger-link AABBs (same links/metric as harness GT, PR #73) without
+        stepping; restores the exact prior joint positions AND velocities.
+        """
+        p = self.p
+        saved = [p.getJointState(self.robot, j, physicsClientId=self.client)[:2]
+                 for j in self.arm_joints]
+        try:
+            for j, q in zip(self.arm_joints, joints[:7]):
+                p.resetJointState(self.robot, j, float(q), physicsClientId=self.client)
+            return min((p.getAABB(self.robot, link, physicsClientId=self.client)[0][2]
+                        - self.table_z) * 100 for link in self.gripper_joints)
+        finally:
+            for j, (q, v) in zip(self.arm_joints, saved):
+                p.resetJointState(self.robot, j, q, targetVelocity=v,
+                                  physicsClientId=self.client)
+
     def execute(self, action: Action) -> ActionResult:
         p = self.p
         if action.kind == "move":
@@ -151,19 +189,55 @@ class TableSim:
                 return ActionResult(False, f"target is outside the {WORKSPACE_WIDTH_CM:g} x {WORKSPACE_HEIGHT_CM:g} x {WORKSPACE_MAX_Z_CM:g} cm workspace")
             # Workspace origin is the front-left table corner; the robot receives metres.
             # The API's z is object-bottom clearance; Panda grasp target sits
-            # near a short cube's vertical center (2 cm below the top).
+            # near a short cube's vertical center (2 cm below the top). EE sits
+            # z-2, tips about z-3.1; the per-round guard below rejects predicted
+            # tips <0.2 cm above the table (effective minimum z about 3.3).
             target = (WORKSPACE_ORIGIN_M[0] + x / 100, WORKSPACE_ORIGIN_M[1] + y / 100, self.table_z + z / 100 - 0.02)
             orientation = p.getQuaternionFromEuler((math.pi, 0, 0))
-            joints = p.calculateInverseKinematics(self.robot, self.ee_link, target, orientation, maxNumIterations=100, residualThreshold=1e-4, physicsClientId=self.client)
-            for j, q in zip(self.arm_joints, joints[:7]):
-                p.setJointMotorControl2(self.robot, j, p.POSITION_CONTROL, targetPosition=q, force=120, maxVelocity=1.5, physicsClientId=self.client)
-            self._step(180)
-            actual = p.getLinkState(self.robot, self.ee_link, computeForwardKinematics=True,
-                                    physicsClientId=self.client)[4]
-            error = math.dist(actual, target)
+            prev_round_err_m = None
+            error = math.inf
+            orientation_error = math.inf
+            for _round in range(self.move_max_rounds):
+                joints = p.calculateInverseKinematics(self.robot, self.ee_link, target, orientation, maxNumIterations=100, residualThreshold=1e-4, physicsClientId=self.client)
+                if len(joints) >= len(self.arm_joints):
+                    try:
+                        min_tip_cm = self._predicted_min_tip_z_above_table_cm(joints)
+                    except Exception as exc:  # fail closed: guard is a safety invariant
+                        return ActionResult(False, f"move rejected: fingertip clearance check failed ({type(exc).__name__}: {exc})")
+                    if min_tip_cm < self.min_tip_clearance_cm:
+                        return ActionResult(False,
+                            f"move rejected before execution: predicted fingertip height {min_tip_cm:.2f} cm "
+                            f"above the table (minimum {self.min_tip_clearance_cm:.2f} cm); increase z_cm")
+                for j, q in zip(self.arm_joints, joints[:7]):
+                    p.setJointMotorControl2(self.robot, j, p.POSITION_CONTROL, targetPosition=q, force=120, maxVelocity=1.5, physicsClientId=self.client)
+                prev_block_err_m = None
+                for _block in range(self.move_settle_blocks):
+                    self._step(180)  # first block == the pre-rounds behaviour
+                    link_state = p.getLinkState(self.robot, self.ee_link, computeForwardKinematics=True,
+                                                physicsClientId=self.client)
+                    error = math.dist(link_state[4], target)
+                    orientation_error = _orientation_error_deg(link_state[5], orientation)
+                    # Both gates must pass; orientation is judged only when
+                    # position passes (position-first detail precedence below).
+                    if _move_accepted(error, orientation_error, self.move_tolerance_m,
+                                      self.move_orientation_tolerance_deg):
+                        return ActionResult(True, f"Panda arm reached target (position error {error * 100:.1f} cm, "
+                                                  f"orientation error {orientation_error:.1f} deg)")
+                    if error <= self.move_tolerance_m:
+                        break  # position passes, orientation fails -> next re-IK round
+                    if prev_block_err_m is not None and (prev_block_err_m - error) * 100 < self.move_stall_cm:
+                        break  # settling stalled -> fresh IK round
+                    prev_block_err_m = error
+                if error <= self.move_tolerance_m:
+                    continue  # orientation-only failure: all rounds before terminal reject
+                if prev_round_err_m is not None and (prev_round_err_m - error) * 100 < self.move_stall_cm:
+                    break  # re-IK stopped helping -> reject below
+                prev_round_err_m = error
             if error > self.move_tolerance_m:
                 return ActionResult(False, f"move failed: end-effector position error {error * 100:.1f} cm exceeds 2.0 cm")
-            return ActionResult(True, f"Panda arm reached target (position error {error * 100:.1f} cm)")
+            return ActionResult(False, f"move failed: end-effector orientation error {orientation_error:.1f} deg "
+                                       f"exceeds {self.move_orientation_tolerance_deg:.1f} deg "
+                                       f"(position error {error * 100:.1f} cm)")
         if action.kind == "gripper" and action.state in ("open", "closed"):
             if action.state == "closed" and (self.held is not None or self._grasp_constraint is not None):
                 held_id = self.held.object_id if self.held is not None else "an object"

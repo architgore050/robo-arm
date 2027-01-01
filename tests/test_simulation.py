@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import unittest
 from unittest.mock import patch
 
@@ -8,7 +9,7 @@ import numpy as np
 
 from roboarm import intent
 from roboarm.perception import perceive
-from roboarm.sim import TableSim
+from roboarm.sim import TableSim, _move_accepted, _orientation_error_deg
 from roboarm.scenarios import Scenario, evaluate_placement, make_scenario, scenario_names
 from roboarm.evaluation import evaluate_scenario, run_catalog
 from roboarm.types import Action
@@ -274,7 +275,10 @@ class SimulationTests(unittest.TestCase):
             with self.subTest(height_cm=height):
                 sim = TableSim([("blue-cube", "blue", 30, 30, height)])
                 try:
-                    for pose in ((30, 30, 20), (30, 30, height)):
+                    # Descend to the intent grasp_z, not z=height: for h=3 the
+                    # latter puts the tips below the table (guard rejects it).
+                    grasp_z_cm = max(height, height / 2 + 3.1)
+                    for pose in ((30, 30, 20), (30, 30, grasp_z_cm)):
                         result = sim.execute(Action("move", *pose))
                         self.assertTrue(result.accepted, result.detail)
                     result = sim.execute(Action("gripper", state="closed"))
@@ -287,6 +291,209 @@ class SimulationTests(unittest.TestCase):
                     self.assertIsNone(sim._grasp_constraint)
                 finally:
                     sim.close()
+
+    def _count_steps(self, sim):
+        counts = []
+        original_step = sim._step
+
+        def counting(count, original_step=original_step, counts=counts):
+            counts.append(count)
+            return original_step(count)
+
+        sim._step = counting
+        return counts
+
+    def _ee_position(self, sim):
+        return sim.p.getLinkState(sim.robot, sim.ee_link, computeForwardKinematics=True,
+                                  physicsClientId=sim.client)[4]
+
+    def test_move_from_home_accepts_after_extra_settle_blocks(self):
+        # #24 Type S: essentially exact IK caught mid-swing at the old 180 steps.
+        for pose in ((54, 8, 15), (54, 8, 5)):
+            with self.subTest(pose=pose):
+                sim = TableSim()
+                try:
+                    result = sim.execute(Action("move", *pose))
+                    self.assertTrue(result.accepted, result.detail)
+                    self.assertIn("Panda arm reached target", result.detail)
+                finally:
+                    sim.close()
+
+    def test_move_reik_rounds_accept_edge_descent(self):
+        # #24 Type I: poor IK branch that only re-seeding from settled joints fixes.
+        for pose in ((30, 30, 25), (9.4, 10.5, 14), (9.4, 10.5, 4)):
+            result = self.sim.execute(Action("move", *pose))
+            self.assertTrue(result.accepted, result.detail)
+
+    def test_happy_path_move_uses_one_180_step_block(self):
+        counts = self._count_steps(self.sim)
+        result = self.sim.execute(Action("move", 35, 16, 15))
+        self.assertTrue(result.accepted, result.detail)
+        self.assertEqual(counts, [180])
+        self.assertIn("position error", result.detail)
+
+    def test_catalog_seed0_succeeds_seven_of_seven(self):
+        outcomes = run_catalog(seed=0, variation_cm=0)
+        self.assertEqual(len(outcomes), 7)
+        self.assertEqual([item.scenario for item in outcomes if not item.success], [],
+                         [(item.scenario, item.detail) for item in outcomes if not item.success])
+
+    def test_unreachable_moves_reject_loudly_and_sim_recovers(self):
+        pattern = re.compile(r"^move failed: end-effector position error (\d+\.\d) cm exceeds 2\.0 cm$")
+        for pose in ((49, 48, 9), (52, 52, 12)):
+            with self.subTest(pose=pose):
+                sim = TableSim()
+                try:
+                    result = sim.execute(Action("move", *pose))
+                    self.assertFalse(result.accepted)
+                    match = pattern.match(result.detail)
+                    self.assertIsNotNone(match, result.detail)
+                    self.assertGreater(float(match.group(1)), 2.0)
+                    recovered = sim.execute(Action("move", 35, 16, 15))
+                    self.assertTrue(recovered.accepted, recovered.detail)
+                finally:
+                    sim.close()
+
+    def test_contact_blocked_place_descent_rejects_and_keeps_grasp(self):
+        # #24 Type C (probe table): holding the h=10 cube, the fixed z=5 place
+        # descent is physically blocked by the table and must reject loudly at
+        # the plateau without disturbing the grasp. (The h=8/(42,42,5) staging
+        # in #24 test 5 accepts at 1.1 cm in this build; the h=10 goal descent
+        # is the probe-verified rejecting case.)
+        scene = make_scenario("tall_and_short", seed=0, variation_cm=0)
+        sim = TableSim.from_scenario(scene)
+        try:
+            target = next(obj for obj in sim.objects if obj.object_id == scene.target_id)
+            for pose in ((19, 40, 20), (19, 40, 10)):
+                result = sim.execute(Action("move", *pose))
+                self.assertTrue(result.accepted, result.detail)
+            result = sim.execute(Action("gripper", state="closed"))
+            self.assertTrue(result.accepted, result.detail)
+            self.assertIs(sim.held, target)
+            for pose in ((19, 40, 15), (54, 8, 15)):
+                result = sim.execute(Action("move", *pose))
+                self.assertTrue(result.accepted, result.detail)
+            result = sim.execute(Action("move", 54, 8, 5))
+            self.assertFalse(result.accepted)
+            self.assertRegex(result.detail,
+                             r"^move failed: end-effector position error \d+\.\d cm exceeds 2\.0 cm$")
+            self.assertIs(sim.held, target)
+            self.assertIsNotNone(sim._grasp_constraint)
+        finally:
+            sim.close()
+
+    def test_move_rounds_are_deterministic(self):
+        first = evaluate_scenario("edge_to_edge", seed=0, variation_cm=0)
+        second = evaluate_scenario("edge_to_edge", seed=0, variation_cm=0)
+        self.assertEqual(first, second)
+        details = []
+        for _ in range(2):
+            sim = TableSim()
+            try:
+                details.append(sim.execute(Action("move", 54, 8, 15)).detail)
+            finally:
+                sim.close()
+        self.assertEqual(details[0], details[1])
+
+    def test_fingertip_guard_rejects_low_moves_before_stepping(self):
+        sim = TableSim([("blue-cube", "blue", 30, 30, 5)])
+        try:
+            staged = sim.execute(Action("move", 30, 30, 15))
+            self.assertTrue(staged.accepted, staged.detail)
+            joints_before = [sim.p.getJointState(sim.robot, j, physicsClientId=sim.client)[:2]
+                             for j in sim.arm_joints]
+            ee_before = self._ee_position(sim)
+            counts = self._count_steps(sim)
+            for z_cm in (3, 0, 3.2):
+                with self.subTest(z_cm=z_cm):
+                    counts.clear()
+                    result = sim.execute(Action("move", 30, 30, z_cm))
+                    self.assertFalse(result.accepted)
+                    self.assertIn("fingertip", result.detail)
+                    self.assertEqual(counts, [])
+                    self.assertEqual(self._ee_position(sim), ee_before)
+                    self.assertEqual(
+                        [sim.p.getJointState(sim.robot, j, physicsClientId=sim.client)[:2]
+                         for j in sim.arm_joints],
+                        joints_before)
+                    self.assertEqual(
+                        sim.p.getContactPoints(bodyA=sim.robot, bodyB=sim.table,
+                                               physicsClientId=sim.client),
+                        ())
+            # Threshold brackets at centre (tips about z-3.12) and the baseline.
+            for z_cm in (3.4, 5):
+                result = sim.execute(Action("move", 30, 30, z_cm))
+                self.assertTrue(result.accepted, result.detail)
+        finally:
+            sim.close()
+
+    def test_fingertip_guard_preserves_held_grasp(self):
+        for pose in ((35, 16, 15), (35, 16, 5)):
+            result = self.sim.execute(Action("move", *pose))
+            self.assertTrue(result.accepted, result.detail)
+        result = self.sim.execute(Action("gripper", state="closed"))
+        self.assertTrue(result.accepted, result.detail)
+        constraint = self.sim._grasp_constraint
+        self.assertIsNotNone(constraint)
+        rejected = self.sim.execute(Action("move", 35, 16, 3))
+        self.assertFalse(rejected.accepted)
+        self.assertIn("fingertip", rejected.detail)
+        self.assertEqual(self.sim.held.object_id, "blue-cube")
+        self.assertEqual(self.sim._grasp_constraint, constraint)
+        lifted = self.sim.execute(Action("move", 35, 16, 15))
+        self.assertTrue(lifted.accepted, lifted.detail)
+
+    def test_short_cube_grasps_at_grasp_z_above_table(self):
+        # #20 test 5: lowest legitimate catalog grasp (h=3 at z=4.6, tips ~1.48 cm).
+        sim = TableSim([("blue-cube", "blue", 30, 30, 3)])
+        try:
+            for pose in ((30, 30, 20), (30, 30, 4.6)):
+                result = sim.execute(Action("move", *pose))
+                self.assertTrue(result.accepted, result.detail)
+            result = sim.execute(Action("gripper", state="closed"))
+            self.assertTrue(result.accepted, result.detail)
+            self.assertEqual(sim.held.object_id, "blue-cube")
+        finally:
+            sim.close()
+
+    def test_normal_moves_report_orientation_error_within_tolerance(self):
+        for pose in ((30, 30, 25), (35, 16, 15), (35, 16, 5)):
+            result = self.sim.execute(Action("move", *pose))
+            self.assertTrue(result.accepted, result.detail)
+            self.assertIn("orientation error", result.detail)
+            match = re.search(r"orientation error (\d+\.\d) deg", result.detail)
+            self.assertIsNotNone(match, result.detail)
+            self.assertLessEqual(float(match.group(1)), 10.0)
+
+    def test_rolled_orientation_move_rejected_despite_position_passing(self):
+        staged = self.sim.execute(Action("move", 30, 30, 25))
+        self.assertTrue(staged.accepted, staged.detail)
+        original_ik = self.sim.p.calculateInverseKinematics
+
+        def rolled_ik(robot, link, target_pose, commanded, **kwargs):
+            roll = self.sim.p.getQuaternionFromEuler((0, 0, math.radians(30)))
+            rolled = self.sim.p.multiplyTransforms((0, 0, 0), commanded, (0, 0, 0), roll)[1]
+            return original_ik(robot, link, target_pose, rolled, **kwargs)
+
+        with patch.object(self.sim.p, "calculateInverseKinematics", side_effect=rolled_ik):
+            result = self.sim.execute(Action("move", 30, 30, 15))
+        self.assertFalse(result.accepted)
+        self.assertTrue(result.detail.startswith("move failed:"), result.detail)
+        match = re.search(r"orientation error (\d+\.\d) deg", result.detail)
+        self.assertIsNotNone(match, result.detail)
+        self.assertGreater(float(match.group(1)), 10.0)
+        # Independent pose measurement: rejection is orientation-only.
+        target = (0.15 + 30 / 100, -0.3 + 30 / 100, self.sim.table_z + 15 / 100 - 0.02)
+        self.assertLessEqual(math.dist(self._ee_position(self.sim), target) * 100, 2.0)
+
+    def test_position_failure_keeps_legacy_detail_without_orientation(self):
+        staged = self.sim.execute(Action("move", 30, 30, 25))
+        self.assertTrue(staged.accepted, staged.detail)
+        result = self.sim.execute(Action("move", 52, 52, 15))
+        self.assertFalse(result.accepted)
+        self.assertRegex(result.detail,
+                         r"^move failed: end-effector position error \d+\.\d cm exceeds 2\.0 cm$")
+        self.assertNotIn("orientation", result.detail)
 
     def test_catalog_scenarios_are_deterministic_and_camera_localizable(self):
         self.assertTrue({
@@ -365,6 +572,24 @@ class SimulationTests(unittest.TestCase):
         self.assertEqual([item.scenario for item in outcomes], list(scenario_names()[:2]))
         self.assertTrue(all(item.distance_cm is not None for item in outcomes))
         self.assertEqual(evaluate_scenario("occluded_pair", seed=1).scenario, "occluded_pair")
+
+
+class OrientationCheckTests(unittest.TestCase):
+    def test_orientation_error_deg_pure_cases(self):
+        identity = (0.0, 0.0, 0.0, 1.0)
+        self.assertAlmostEqual(_orientation_error_deg(identity, identity), 0.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg(identity, (0.0, 0.0, 0.0, -1.0)), 0.0, places=9)
+        sixty_about_z = (0.0, 0.0, math.sin(math.radians(30)), math.cos(math.radians(30)))
+        self.assertAlmostEqual(_orientation_error_deg(identity, sixty_about_z), 60.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg(identity, (0.0, 0.0, 1.0, 0.0)), 180.0, places=9)
+
+    def test_move_accepted_truth_table_and_boundaries(self):
+        tolerances = (0.02, 10.0)
+        self.assertTrue(_move_accepted(0.0, 0.0, *tolerances))
+        self.assertTrue(_move_accepted(0.02, 10.0, *tolerances))  # <= semantics at both bounds
+        self.assertFalse(_move_accepted(0.0, 10.1, *tolerances))
+        self.assertFalse(_move_accepted(0.021, 0.0, *tolerances))
+        self.assertFalse(_move_accepted(0.021, 10.1, *tolerances))
 
 
 class ModelTurnTests(unittest.TestCase):
