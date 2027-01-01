@@ -5,14 +5,13 @@ from dataclasses import dataclass
 import math
 import random
 
-from .constants import WORKSPACE_HEIGHT_CM, WORKSPACE_WIDTH_CM
+from .constants import CUBE_SIDE_CM, WORKSPACE_HEIGHT_CM, WORKSPACE_WIDTH_CM
 from .verification import CATALOG_PLACEMENT_TOLERANCE_CM, PLACEMENT_SETTLE_STEPS, verify_placement
 
 
 # Jitter-validity constants (spawn rules only; placement-success tolerances
 # such as evaluate_placement's 5 cm are different quantities).
 _TABLE_CENTRE_MARGIN_CM = 7.0
-_CUBE_SIDE_CM = 5.0
 _PAIR_CLEARANCE_CM = 0.5
 _GOAL_CLEARANCE_CM = 1.0
 _GOAL_XY_CM = (54.0, 8.0)
@@ -67,11 +66,11 @@ def _aabb_sep_cm(ax: float, ay: float, bx: float, by: float) -> float:
     """Edge-to-edge gap of two axis-aligned 5x5 cm footprints (negative = penetration)."""
     dx = abs(ax - bx)
     dy = abs(ay - by)
-    gx = max(dx - _CUBE_SIDE_CM, 0.0)
-    gy = max(dy - _CUBE_SIDE_CM, 0.0)
+    gx = max(dx - CUBE_SIDE_CM, 0.0)
+    gy = max(dy - CUBE_SIDE_CM, 0.0)
     if gx > 0 or gy > 0:
         return math.hypot(gx, gy)
-    return -min(_CUBE_SIDE_CM - dx, _CUBE_SIDE_CM - dy)
+    return -min(CUBE_SIDE_CM - dx, CUBE_SIDE_CM - dy)
 
 
 def _base_scenario(name: str) -> Scenario:
