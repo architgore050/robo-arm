@@ -6,10 +6,11 @@ body id.  At close approach the arm covers the primary view (target
 pixels collapse to a sliver or vanish) while the wrist view shows
 thousands of target pixels, so a degraded primary must not win over a
 healthy wrist estimate (#18).  Conversely, at healthy poses the
-top-down primary median is the reliable estimate: wrist views there
-are oblique side views whose median surface point is biased, even
-when they contain more pixels (measured 2027-01-01: initial-view
-wrist red height 2.74 cm vs true 8 cm).  Fusion rule, per body id:
+top-down primary is the reliable estimate: wrist views there are
+oblique side views whose visible surface is biased, even when they
+contain more pixels (measured 2027-01-01: initial-view wrist red
+median surface 2.74 cm, visible top 5.01 cm, vs true top 8 cm; the
+top is out of the wrist frame).  Fusion rule, per body id:
 
 * only one frame sees the object -> that estimate;
 * primary is healthy (>= 100 valid px, bbox aspect >= 0.5, depth
