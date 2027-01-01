@@ -119,7 +119,8 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
     rng = random.Random() if retry_rng is None else retry_rng
     frame = observation.frame
     details = [{"id": o.object_id, "color": o.color, "workspace_cm": [round(o.x_cm, 1), round(o.y_cm, 1)],
-        "height_cm": round(o.height_cm, 1), "width_cm": round(o.width_cm, 1), "depth_valid": o.depth_valid,
+        "height_cm": round(o.height_cm, 1), "grasp_z_cm": round(max(o.height_cm, o.height_cm / 2 + 3.1), 1),
+        "width_cm": round(o.width_cm, 1), "depth_valid": o.depth_valid,
         "segmentation_id": o.segmentation_id, "confidence": round(o.confidence, 2)} for o in observation.objects]
     camera = {"frame_id": frame.frame_id, "captured_at": frame.captured_at,
         "width_px": frame.camera.width, "height_px": frame.camera.height,
@@ -153,6 +154,14 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "Use one action when uncertain or when you need to inspect the result. ",
         "Use only the observed object and task. ",
         "Do not invent object coordinates: use metric estimates from the sensor summary. Keep all moves inside stated bounds. ",
+        "Grasp depth: fingertip tips sit about 3.1 cm below commanded z_cm, so descend to the object's grasp_z_cm "
+        "from the sensor summary (about height_cm, and at least height_cm/2+3.1 cm for short objects; "
+        "grasp_z_cm: descend to about this z_cm before closing) before closing, keeping tips below the object "
+        "top but above the table. Near grasp, descend and close as separate checked steps: do not close the "
+        "gripper from a hover z_cm above grasp_z_cm. If the target disappears or becomes a low-confidence "
+        "sliver at close approach, retain its last reliable x_cm/y_cm and grasp_z_cm from history or the "
+        "earlier summary and centre with the wrist image; do not chase sliver x_cm/y_cm/height_cm, and back "
+        "off and re-observe if it is lost. ",
         "Use the latest camera image and sensor summary as the source of truth; recent history can be stale. ",
         "If recent history contains a rejected action or completion claim, use its feedback to replan and do not ",
         "repeat that rejected action or claim unchanged. After a rejected action, return exactly one action, then wait ",
