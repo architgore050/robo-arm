@@ -98,21 +98,38 @@ episode record per model/task/seed. Store:
 - run configuration, UTC start, Git commit, Python/dependency versions,
   endpoint hostname, model ID, task, seed, scenario, variation, prompt version,
   call/action budget, and input modality;
-- each RGB frame as PNG and matching metric depth and segmentation arrays;
+- each observation as a compressed `.npz` bundle (`turn-NNN-<stage>.npz`:
+  `rgb` uint8, `depth_m` float32, `segmentation_ids` int32, plus
+  `auxiliary_<i>_*` equivalents for wrist views) with a sibling
+  `<stem>.json` sensor summary (open the array with
+  `numpy.load(path)["rgb"]`);
 - sensor summary and exact system/user text sent, excluding credentials,
-  authorization/session headers, and image base64 (the PNG is stored separately);
+  authorization/session headers, and image base64 (the RGB/depth/segmentation
+  arrays are stored in the `.npz` bundle, not as base64 or PNG);
 - raw model text, parsed action, request status, attempts, latency, and provider
   usage if returned;
 - simulator action result and IK error, plus final independent oracle checks;
 - error/termination reason and episode wall time.
 
+This is the live-benchmark layout written by `EpisodeArtifacts`
+(`benchmarks/live_evaluation.py`). It is distinct from single CLI `--model`
+runs, whose run logger (`roboarm/run_logging/`) additionally writes per-view
+PNGs under `images/` alongside `sensors/*.npz` (see `README.md` §Run logs and
+artifacts); the live matrix's default runner passes no `artifact_dir` to
+`run_episode`, so campaigns get the `.npz`+JSON layout above only.
+
 Input/output artifacts can contain prompts and provider responses. Keep them
 local and do not commit them. These trials use synthetic scenes and should not
 include personal data.
 
-## Current image-conditioned full-suite results
+## 2026-12-31 image-conditioned full-suite results (20 s/attempt policy)
 
-Run completed on 2026-12-31 with run ID `20261231T070005Z-ae6f4c5c`. It used `muse-ember-1.1`, RGB plus the metric sensor summary, seeds 0–2, 2 cm variation, and a 12-turn cap. All seven RoboArm scenarios were run once per seed (21 episodes), with a 20-second per-request timeout, three attempts, and exponential backoff. The fixed physics oracle determined success.
+This section is historical, not a current-policy score: no full-suite
+results under the current 60-second per-attempt policy exist yet, and a
+live re-run is required to produce them. See
+[failure analysis](BENCHMARK_FAILURE_ANALYSIS.md).
+
+Run completed on 2026-12-31 with run ID `20261231T070005Z-ae6f4c5c`. It used `muse-ember-1.1`, RGB plus the metric sensor summary, seeds 0–2, 2 cm variation, and a 12-turn cap. All seven RoboArm scenarios were run once per seed (21 episodes), with a 20-second per-attempt timeout, three attempts, and exponential backoff. The fixed physics oracle determined success.
 
 | Overall | Verified success | 95% Wilson interval | Model requests | Transport retries | Accepted actions | Mean episode time |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
