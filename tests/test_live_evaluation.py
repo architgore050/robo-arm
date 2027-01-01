@@ -9,6 +9,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from dataclasses import dataclass
+from http.client import HTTPException
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
@@ -857,6 +858,9 @@ class LiveMainDiscoveryTests(unittest.TestCase):
                                      "Service Unavailable", {}, None)),
             ("TimeoutError", TimeoutError("timed out")),
             ("JSONDecodeError", decode_error),
+            # #145: bare HTTPException is neither OSError nor ValueError;
+            # deleting it from main()'s tuple must fail these matrices.
+            ("HTTPException", HTTPException("malformed status line")),
         ]
 
     def test_discovery_failure_degrades_explicit_muse_runs(self):
