@@ -124,6 +124,90 @@ class SyntheticPerceptionTests(unittest.TestCase):
         self.assertIsNone(legacy.bbox_px)
         self.assertEqual(legacy.depth_valid_fraction, 1.0)
 
+    def _body5(self, frame):
+        estimates = [o for o in perceive(frame).objects if o.segmentation_id == 5]
+        self.assertEqual(len(estimates), 1)
+        return estimates[0]
+
+    def test_aspect_sliver_primary_loses_to_larger_wrist(self):
+        # 10x21=210 valid px, aspect 10/21<0.5, dvf=1.0: >=100px alone must not win.
+        wrist = _frame(((5, slice(0, 20), slice(0, 20), _BLUE),), frame_id=2)
+        fused = _frame(((5, slice(0, 10), slice(0, 21), _BLUE),), auxiliary_frames=(wrist,))
+        estimate = self._body5(fused)
+        self.assertEqual(estimate.source_frame, "wrist")
+        self.assertEqual(estimate.visible_px, 400)
+
+    def test_aspect_sliver_primary_beats_smaller_wrist(self):
+        # Same 210px sliver: unhealthy, but degraded branch keeps the larger count.
+        wrist = _frame(((5, slice(0, 8), slice(0, 8), _BLUE),), frame_id=2)
+        fused = _frame(((5, slice(0, 10), slice(0, 21), _BLUE),), auxiliary_frames=(wrist,))
+        estimate = self._body5(fused)
+        self.assertEqual(estimate.source_frame, "primary")
+        self.assertEqual(estimate.visible_px, 210)
+
+    def test_depth_invalid_primary_loses_to_larger_wrist(self):
+        # Segmented 20x20=400, valid 14x14=196 (dvf 0.49<0.5), valid-bbox aspect 1.0.
+        wrist = _frame(((5, slice(0, 20), slice(0, 20), _BLUE),), frame_id=2)
+        fused = _frame(((5, slice(0, 20), slice(0, 20), _BLUE),), auxiliary_frames=(wrist,))
+        fused.depth_m[14:20, :] = 2.0
+        fused.depth_m[0:14, 14:20] = 2.0
+        estimate = self._body5(fused)
+        self.assertEqual(estimate.source_frame, "wrist")
+        self.assertEqual(estimate.visible_px, 400)
+
+    def test_99px_primary_loses_to_larger_wrist(self):
+        # 9x11=99 valid px, aspect 9/11>=0.5, dvf=1.0: just below the 100px term.
+        wrist = _frame(((5, slice(0, 20), slice(0, 20), _BLUE),), frame_id=2)
+        fused = _frame(((5, slice(0, 9), slice(0, 11), _BLUE),), auxiliary_frames=(wrist,))
+        estimate = self._body5(fused)
+        self.assertEqual(estimate.source_frame, "wrist")
+        self.assertEqual(estimate.visible_px, 400)
+
+    def test_exactly_100px_primary_wins_over_larger_wrist(self):
+        # 10x10=100 valid px, aspect 1.0, dvf=1.0: the >=100 boundary itself.
+        wrist = _frame(((5, slice(0, 20), slice(0, 20), _BLUE),), frame_id=2)
+        fused = _frame(((5, slice(0, 10), slice(0, 10), _BLUE),), auxiliary_frames=(wrist,))
+        estimate = self._body5(fused)
+        self.assertEqual(estimate.source_frame, "primary")
+        self.assertEqual(estimate.visible_px, 100)
+
+    def test_aspect_exactly_half_primary_is_healthy(self):
+        # 10x20=200 valid px, aspect 10/20=0.5, dvf=1.0: >=0.5 boundary itself.
+        wrist = _frame(((5, slice(0, 20), slice(0, 20), _BLUE),), frame_id=2)
+        fused = _frame(((5, slice(0, 10), slice(0, 20), _BLUE),), auxiliary_frames=(wrist,))
+        estimate = self._body5(fused)
+        self.assertEqual(estimate.source_frame, "primary")
+        self.assertEqual(estimate.visible_px, 200)
+
+    def test_depth_valid_fraction_exactly_half_primary_is_healthy(self):
+        # Segmented 20x16=320, valid 10x16=160 (dvf 0.5), valid aspect 10/16>=0.5.
+        wrist = _frame(((5, slice(0, 20), slice(0, 20), _BLUE),), frame_id=2)
+        fused = _frame(((5, slice(0, 20), slice(0, 16), _BLUE),), auxiliary_frames=(wrist,))
+        fused.depth_m[10:20, :] = 2.0
+        estimate = self._body5(fused)
+        self.assertEqual(estimate.source_frame, "primary")
+        self.assertEqual(estimate.visible_px, 160)
+
+    def test_two_auxiliaries_pick_largest(self):
+        primary = _frame(((5, slice(0, 6), slice(0, 6), _BLUE),), auxiliary_frames=(
+            _frame(((5, slice(0, 8), slice(0, 8), _BLUE),), frame_id=2),
+            _frame(((5, slice(0, 20), slice(0, 20), _BLUE),), frame_id=3),
+        ))
+        estimate = self._body5(primary)
+        self.assertEqual(estimate.source_frame, "wrist")
+        self.assertEqual(estimate.visible_px, 400)
+
+    def test_two_auxiliaries_tie_picks_first(self):
+        # Both aux 64px; displaced second block makes the winner identifiable by bbox.
+        primary = _frame(((5, slice(0, 6), slice(0, 6), _BLUE),), auxiliary_frames=(
+            _frame(((5, slice(0, 8), slice(0, 8), _BLUE),), frame_id=2),
+            _frame(((5, slice(10, 18), slice(10, 18), _BLUE),), frame_id=3),
+        ))
+        estimate = self._body5(primary)
+        self.assertEqual(estimate.source_frame, "wrist")
+        self.assertEqual(estimate.visible_px, 64)
+        self.assertEqual(estimate.bbox_px, (0, 0, 7, 7))
+
 
 class CloseApproachFusionTests(unittest.TestCase):
     def setUp(self):
