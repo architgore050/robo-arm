@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from roboarm import cli, harness
+from roboarm.scenarios import Scenario
 from roboarm.types import Action, ActionResult
 from roboarm.verification import STRICT_PLACEMENT_TOLERANCE_CM, PlacementVerification
 from roboarm.settings import MODEL
@@ -290,6 +291,41 @@ class LiveCliTests(unittest.TestCase):
         self.assertEqual(len(action_results), 1)
         self.assertFalse(action_results[0][2].accepted)
         verify_placement.assert_called_once()
+
+    @patch.object(harness, "make_scenario")
+    @patch.object(harness, "verify_placement")
+    @patch.object(harness, "choose_actions")
+    @patch.object(harness, "perceive")
+    @patch.object(harness.TableSim, "from_scenario")
+    def test_done_claim_feedback_discloses_custom_scene_goal_not_native_goal(
+        self, from_scenario, perceive, choose_action, verify_placement, make_scenario
+    ):
+        from_scenario.return_value = self.sim
+        perceive.return_value = self.observation
+        make_scenario.return_value = Scenario(
+            "two_object_sort",
+            (("blue-cube", "blue", 28, 18, 5),),
+            "blue-cube",
+            (10.0, 20.0),
+        )
+        choose_action.side_effect = [
+            (Action("done", object_id="body-5", goal_xy_cm=(20, 20)),),
+            (Action("done", object_id="body-5", goal_xy_cm=(10, 20)),),
+        ]
+        verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
+
+        result = harness.run_episode("place the blue cube", max_turns=2)
+
+        self.assertTrue(result.success)
+        self.assertEqual(choose_action.call_count, 2)
+        feedback = choose_action.call_args_list[1].args[2][-1]
+        tol = f"{STRICT_PLACEMENT_TOLERANCE_CM:g}"
+        self.assertIn(f"outside the task's {tol} cm tolerance", feedback)
+        self.assertIn(f"expected goal (10, 20) cm within {tol} cm", feedback)
+        self.assertNotIn("(54, 8)", feedback)
+        self.assertNotIn("\n", feedback)
+        verify_placement.assert_called_once()
+        self.sim.close.assert_called_once()
 
     @patch.object(harness, "verify_placement")
     @patch.object(harness, "choose_actions")
