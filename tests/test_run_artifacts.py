@@ -450,6 +450,96 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(sanitize("https://a.b/" * 2000), "https://a.b/" * 2000)
             self.assertEqual(sanitize("author=1" * 5000), "author=1" * 5000)
 
+    def test_sanitize_redacts_overlong_url_userinfo_and_keys(self):
+        # Issue #133 (PR #119 round 2): the #124 perf bounds must not fail
+        # open. Over-64-char URL usernames (including email-shaped) and
+        # token-prefixed >64-char credential keys redact whole values,
+        # while narrative/empty/numeric long forms stay preserved.
+        planted = "planted-value-12345"
+        long_token_key = "token" + "a" * 60  # 65 chars, secret substring first
+        long_password_key = "password" + "b" * 70
+        user65 = "u" * 65
+        email_user = "u" * 64 + "%40corp.example.com"
+        forms = [
+            (f"https://{user65}:{planted}@h.test/p", planted),
+            (f"https://{email_user}:{planted}@h.test/p", planted),
+            (f"{long_token_key}={planted}", planted),
+            (f"{long_token_key}: {planted}", planted),
+            (f"{long_token_key}=" + "v" * 100, "v" * 100),
+            (f'"{long_password_key}": "{planted}"', planted),
+            (f"'{long_password_key}': '{planted}'", planted),
+            (r'{\"password' + "b" * 70 + r'\":\"' + planted + r'\"}', planted),
+            (f"{long_token_key} = {planted}", planted),
+            (f"{long_token_key} : {planted}", planted),
+            ("9" + f"{long_token_key}={planted}", planted),
+            ("a" * 100 + f"token={planted}", planted),  # suffix form pinned
+        ]
+        preserved = [
+            long_token_key + " is required",  # long secret key, no separator
+            long_token_key + "=",  # long secret key, empty unquoted value
+            "https://" + "u" * 100 + "@h.test/",  # long username, no password
+            "https://" + "u" * 100 + ":8080/path",  # long host:port, no @
+            long_token_key + ": expected a move action",  # colon narrative
+            long_token_key + ": abc",
+            "x" * 70 + "_tokens=" + "1" * 100,  # long token-count numeric
+            "a" * 70 + "=1",  # long benign key
+            f'"{long_token_key}": ""',  # empty quoted value
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, secret_value in forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertNotIn(secret_value, cleaned)
+                    self.assertIn("[REDACTED]", cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text in preserved:
+                with self.subTest(text=text):
+                    self.assertEqual(sanitize(text), text)
+
+    def test_sanitize_overlong_probes_are_linear(self):
+        # Issue #133 timing: dropping the username bound and rescuing long
+        # keys must not reintroduce quadratic scans. Each case is far past
+        # the old 64-char bounds yet must finish well under a second.
+        planted = "planted-value-12345"
+        long_token_key = "token" + "a" * 60
+        cases = [
+            "https://" + "u" * 100000,  # no-colon username run, preserved
+            "https://user:" + "p" * 100000,  # no-@ password run, preserved
+            (f"{long_token_key}={planted} ") * 1000,
+            "a" * 100000 + f" token={planted}",
+            ("https://" + "u" * 64 + "%40corp.example.com:"
+             + planted + "@h.test/p ") * 500,
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            cleaned_cases = []
+            for index, text in enumerate(cases):
+                with self.subTest(case=index, length=len(text)):
+                    start = time.perf_counter()
+                    cleaned = sanitize(text)
+                    elapsed = time.perf_counter() - start
+                    self.assertLess(elapsed, 1.0)
+                    self.assertNotIn(planted, cleaned)
+                    cleaned_cases.append(cleaned)
+            self.assertEqual(cleaned_cases[0], cases[0])
+            self.assertEqual(cleaned_cases[1], cases[1])
+            self.assertEqual(
+                cleaned_cases[2],
+                (f"{long_token_key}=[REDACTED] ") * 1000)
+
+    def test_sanitize_derives_key_env_name_from_settings(self):
+        # Issue #117: env-name-derived scrubbing follows
+        # settings.API_KEY_ENV at use time, even when the renamed value's
+        # env name contains no credential hint substring.
+        planted = "hintless-provider-value-777"
+        with patch.object(settings, "API_KEY_ENV", "MY_PROVIDER_KEY"), \
+                patch.dict(os.environ, {"MY_PROVIDER_KEY": planted}, clear=True):
+            self.assertEqual(
+                sanitize(f"leaked {planted} end"), "leaked [REDACTED] end")
+            dumped = json.dumps(
+                sanitize({"raw_response": f"leaked {planted} end"}))
+            self.assertNotIn(planted, dumped)
+            self.assertIn("[REDACTED]", dumped)
+
     def test_sanitize_preserves_usage_detail_breakdowns(self):
         # Issue #33 (T1): triage probe dict — breakdowns now preserved
         # verbatim instead of wholesale "[REDACTED]".
