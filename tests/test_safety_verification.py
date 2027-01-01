@@ -31,7 +31,7 @@ class SafetyVerificationTests(unittest.TestCase):
 
     def test_verifier_uses_physics_state_for_release_and_placement(self):
         obj = self.sim.objects[0]
-        initial = verify_placement(self.sim, obj.object_id, (obj.x_cm, obj.y_cm))
+        initial = verify_placement(self.sim, obj.object_id, (obj.spawn_x_cm, obj.spawn_y_cm))
         self.assertTrue(initial.success, initial.detail)
         self.assertTrue(initial.released)
         misplaced = verify_placement(self.sim, obj.object_id, (5, 55))
@@ -41,7 +41,7 @@ class SafetyVerificationTests(unittest.TestCase):
     def test_verifier_rejects_object_that_is_still_held(self):
         obj = self.sim.objects[0]
         self.sim.held = obj
-        outcome = verify_placement(self.sim, obj.object_id, (obj.x_cm, obj.y_cm))
+        outcome = verify_placement(self.sim, obj.object_id, (obj.spawn_x_cm, obj.spawn_y_cm))
         self.assertFalse(outcome.success)
         self.assertFalse(outcome.released)
 

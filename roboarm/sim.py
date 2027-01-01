@@ -21,9 +21,9 @@ class SimObject:
     object_id: str
     color: str
     body_id: int
-    x_cm: float
-    y_cm: float
-    height_cm: float
+    spawn_x_cm: float   # workspace cm at spawn; NEVER updated as the body moves —
+    spawn_y_cm: float   # live pose comes from Bullet state / perception estimates
+    height_cm: float    # static body dimension
 
 
 class TableSim:
@@ -58,9 +58,10 @@ class TableSim:
         self.arm_joints = [0, 1, 2, 3, 4, 5, 6]
         self.gripper_joints = [9, 10]
         self.objects: list[SimObject] = []
-        defaults = objects or [("blue-cube", "blue", 35, 16, 5), ("red-cube", "red", 42, 42, 8)]
+        scene_objects = objects if objects is not None else [
+            ("blue-cube", "blue", 35, 16, 5), ("red-cube", "red", 42, 42, 8)]
         self.body_colors: dict[int, str] = {}
-        for name, color, x_cm, y_cm, height_cm in defaults:
+        for name, color, x_cm, y_cm, height_cm in scene_objects:
             bid = self._make_box(color, x_cm, y_cm, height_cm)
             self.objects.append(SimObject(name, color, bid, float(x_cm), float(y_cm), float(height_cm)))
             self.body_colors[bid] = color

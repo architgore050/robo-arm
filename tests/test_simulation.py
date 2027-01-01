@@ -8,7 +8,7 @@ import numpy as np
 from roboarm import intent
 from roboarm.perception import perceive
 from roboarm.sim import TableSim
-from roboarm.scenarios import evaluate_placement, make_scenario, scenario_names
+from roboarm.scenarios import Scenario, evaluate_placement, make_scenario, scenario_names
 from roboarm.evaluation import evaluate_scenario, run_catalog
 from roboarm.types import Action
 
@@ -138,13 +138,53 @@ class SimulationTests(unittest.TestCase):
 
     def test_placement_evaluator_scores_physics_state(self):
         obj = self.sim.objects[0]
-        initial = evaluate_placement(self.sim, obj.object_id, (obj.x_cm, obj.y_cm))
+        initial = evaluate_placement(self.sim, obj.object_id, (obj.spawn_x_cm, obj.spawn_y_cm))
         self.assertTrue(initial.success)
         self.assertLess(initial.distance_cm, 1)
         failed = evaluate_placement(self.sim, obj.object_id, (54, 8), tolerance_cm=5)
         self.assertFalse(failed.success)
         with self.assertRaises(ValueError):
             make_scenario("missing")
+
+    def test_empty_objects_list_and_tuple_construct_empty_scene(self):
+        for empty in ([], ()):
+            with self.subTest(objects=empty):
+                sim = TableSim(objects=empty)
+                try:
+                    self.assertEqual(sim.objects, [])
+                    self.assertEqual(sim.body_colors, {})
+                    self.assertEqual(perceive(sim.capture()).objects, ())
+                    result = sim.execute(Action("gripper", state="closed"))
+                    self.assertFalse(result.accepted)
+                    self.assertIn("grasp failed", result.detail)
+                    self.assertIsNone(sim.held)
+                finally:
+                    sim.close()
+
+    def test_none_objects_uses_default_scene(self):
+        sim = TableSim(objects=None)
+        try:
+            self.assertEqual(
+                [(obj.object_id, obj.color, obj.spawn_x_cm, obj.spawn_y_cm, obj.height_cm)
+                 for obj in sim.objects],
+                [("blue-cube", "blue", 35.0, 16.0, 5.0),
+                 ("red-cube", "red", 42.0, 42.0, 8.0)],
+            )
+        finally:
+            sim.close()
+
+    def test_from_scenario_empty_scene_constructs_captures_and_moves(self):
+        sim = TableSim.from_scenario(Scenario("empty", (), "unused", (54.0, 8.0)))
+        try:
+            self.assertEqual(sim.objects, [])
+            self.assertEqual(sim.body_colors, {})
+            frame = sim.capture()
+            self.assertEqual(frame.rgb.shape, (240, 320, 3))
+            self.assertEqual(perceive(frame).objects, ())
+            result = sim.execute(Action("move", 30, 30, 15))
+            self.assertTrue(result.accepted, result.detail)
+        finally:
+            sim.close()
 
     def test_offline_evaluation_is_bounded_and_cycles_catalog(self):
         outcomes = run_catalog(seed=9, variation_cm=1, max_tasks=2)

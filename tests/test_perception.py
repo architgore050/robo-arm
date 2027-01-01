@@ -165,8 +165,8 @@ class CloseApproachFusionTests(unittest.TestCase):
         estimate = self._object(perceive(frame), blue.body_id)
         self.assertEqual(estimate.source_frame, "wrist")
         self.assertGreater(estimate.visible_px, 1000)
-        self.assertAlmostEqual(estimate.x_cm, blue.x_cm, delta=1.0)
-        self.assertAlmostEqual(estimate.y_cm, blue.y_cm, delta=1.0)
+        self.assertAlmostEqual(estimate.x_cm, blue.spawn_x_cm, delta=1.0)
+        self.assertAlmostEqual(estimate.y_cm, blue.spawn_y_cm, delta=1.0)
         self.assertAlmostEqual(estimate.height_cm, blue.height_cm, delta=1.0)
 
         self._move(35, 16, 5)
@@ -176,8 +176,8 @@ class CloseApproachFusionTests(unittest.TestCase):
         estimate = self._object(perceive(frame), blue.body_id)
         self.assertEqual(estimate.source_frame, "wrist")
         self.assertGreater(estimate.visible_px, 1000)
-        self.assertAlmostEqual(estimate.x_cm, blue.x_cm, delta=2.0)
-        self.assertAlmostEqual(estimate.y_cm, blue.y_cm, delta=1.0)
+        self.assertAlmostEqual(estimate.x_cm, blue.spawn_x_cm, delta=2.0)
+        self.assertAlmostEqual(estimate.y_cm, blue.spawn_y_cm, delta=1.0)
         self.assertAlmostEqual(estimate.height_cm, blue.height_cm, delta=1.0)
 
     def test_red_hover_uses_wrist_when_primary_is_occluded(self):
@@ -191,8 +191,8 @@ class CloseApproachFusionTests(unittest.TestCase):
         estimate = self._object(perceive(frame), red.body_id)
         self.assertEqual(estimate.source_frame, "wrist")
         self.assertGreater(estimate.visible_px, 1000)
-        self.assertAlmostEqual(estimate.x_cm, red.x_cm, delta=1.0)
-        self.assertAlmostEqual(estimate.y_cm, red.y_cm, delta=1.0)
+        self.assertAlmostEqual(estimate.x_cm, red.spawn_x_cm, delta=1.0)
+        self.assertAlmostEqual(estimate.y_cm, red.spawn_y_cm, delta=1.0)
         self.assertAlmostEqual(estimate.height_cm, red.height_cm, delta=1.0)
 
 
