@@ -8,9 +8,12 @@ from __future__ import annotations
 import argparse
 import time
 from collections.abc import Callable
+from dataclasses import asdict
+from pathlib import Path
 
-from .intent import choose_actions
+from .intent import PROMPT_VERSION, choose_actions
 from .perception import perceive
+from .run_artifacts import capture_diagnostic_ground_truth, create_run_recorder, default_run_dir
 from .scenarios import make_scenario, scenario_names
 from .settings import (
     MODEL,
@@ -40,12 +43,21 @@ def run_episode(
     on_request: Callable | None = None,
     on_observation: Callable | None = None,
     on_action_result: Callable | None = None,
+    artifact_dir: str | Path | None = None,
+    run_recorder=None,
 ):
     """Run one LLM-controlled episode and return the independent placement result.
 
     Model IDs can be overridden for a paired evaluation, while the default ID,
     modality policy, and provider settings come from ``roboarm.settings``.
     Catalog-driven callers pass that candidate's modality metadata explicitly.
+
+    ``artifact_dir`` optionally enables per-run artifact logging (manifest,
+    ``events.jsonl`` timeline, per-turn images, diagnostic ground truth --
+    see ``roboarm.run_artifacts``); ``run_recorder`` may supply a prepared
+    recorder instead. Logging never alters the model-visible prompt or
+    history, and a logging failure warns once and disables the recorder
+    rather than failing the episode.
     """
     selected_model = model_id or MODEL
     image_enabled = (
@@ -63,34 +75,129 @@ def run_episode(
     if not 0 <= variation_cm <= 6:
         raise ValueError("variation_cm must be between 0 and 6")
 
+    episode_started = time.perf_counter()
     scene = make_scenario(scenario, seed, variation_cm)
-    sim = TableSim.from_scenario(scene, gui=gui)
+
+    recorder = run_recorder
+    if recorder is None and artifact_dir is not None:
+        try:
+            recorder = create_run_recorder(
+                Path(artifact_dir),
+                task=task,
+                model_id=selected_model,
+                modalities=model_modalities,
+                image_enabled=image_enabled,
+                structured_output=selected_structured_output,
+                scenario=scenario,
+                seed=seed,
+                variation_cm=variation_cm,
+                max_turns=max_turns,
+                gui=gui,
+                prompt_version=PROMPT_VERSION,
+                target_id=scene.target_id,
+                goal_xy_cm=scene.goal_xy_cm,
+            )
+        except Exception as exc:
+            print(f"warning: run artifact logging disabled for {artifact_dir}: {exc}")
+            recorder = None
+    recorder_directory = getattr(recorder, "directory", None) if recorder is not None else None
+    if recorder_directory is not None:
+        print(f"run_artifacts={recorder_directory}")
+
+    recorder_failed = False
+
+    def _log_call(method: str, *args, **kwargs):
+        nonlocal recorder, recorder_failed
+        if recorder is None or recorder_failed:
+            return None
+        try:
+            return getattr(recorder, method)(*args, **kwargs)
+        except Exception as exc:
+            recorder_failed = True
+            print(f"warning: run artifact logging failed: {exc}")
+            return None
+
+    def _timings(perception_s: float, inference_s: float, simulation_s: float) -> dict:
+        return {
+            "perception_s": round(perception_s, 6),
+            "inference_s": round(inference_s, 6),
+            "simulation_s": round(simulation_s, 6),
+        }
+
+    sim = None
+    perception_total_s = 0.0
+    inference_total_s = 0.0
+    simulation_total_s = 0.0
     try:
+        sim = TableSim.from_scenario(scene, gui=gui)
         print("Simulation: PyBullet DIRECT" if not gui else "Simulation: PyBullet GUI")
         history: list[str] = []
         last_recovery_feedback: str | None = None
         force_single_next = False
+        recorded_model_turns: set[int] = set()
+
+        def _recorder_on_request(turn: int):
+            def _callback(trace) -> None:
+                recorded_model_turns.add(turn)
+                _log_call("record_model_event", turn, trace)
+                if on_request is not None:
+                    on_request(trace)
+            return _callback
+
+        def _synthesized_model_event(turn: int, observation, actions=(), error=None) -> None:
+            _log_call(
+                "record_model_event", turn,
+                {
+                    "model": selected_model,
+                    "frame_id": getattr(getattr(observation, "frame", None), "frame_id", None),
+                    "prompt_version": PROMPT_VERSION,
+                    "input_mode": "rgb_plus_sensor_summary" if image_enabled else "sensor_summary_only",
+                    "view_count": 0,
+                    "structured_output": selected_structured_output,
+                    "attempts": 0,
+                    "attempt_errors": [],
+                    "retry_count": 0,
+                    "latency_seconds": None,
+                    "raw_response": None,
+                    "parsed_actions": [asdict(a) for a in actions],
+                    "status_code": None,
+                    "usage": None,
+                    "error": error,
+                    "synthesized_by_harness": True,
+                },
+            )
 
         def reject_turn(turn: int, action, reason: str) -> None:
             """Record rejected decisions and give the agent feedback next turn."""
             nonlocal history, last_recovery_feedback
             last_recovery_feedback = reason
-            if on_action_result is not None:
-                on_action_result(turn, action, ActionResult(False, reason))
-            history.append(
+            feedback = (
                 f"turn {turn}: action={action}; rejected={reason}; "
                 f"visible_objects={objects or 'none'}"
             )
+            if on_action_result is not None:
+                on_action_result(turn, action, ActionResult(False, reason))
+            history.append(feedback)
             history = history[-6:]
             print(f"turn={turn} decision_rejected={reason}; asking model to replan")
+            _log_call(
+                "record_rejection", turn, action, reason,
+                feedback=feedback,
+                diagnostic=capture_diagnostic_ground_truth(sim, action),
+            )
 
         for turn in range(1, max_turns + 1):
             started = time.perf_counter()
             phase = time.perf_counter()
             observation = perceive(sim.capture())
+            _log_call(
+                "record_observation", turn, observation,
+                diagnostic=capture_diagnostic_ground_truth(sim),
+            )
             if on_observation is not None:
                 on_observation(turn, observation)
             perception_s = time.perf_counter() - phase
+            perception_total_s += perception_s
             objects = ", ".join(
                 f"{obj.color} id={obj.segmentation_id}@({obj.x_cm:.1f},{obj.y_cm:.1f},{obj.height_cm:.1f}cm)"
                 for obj in observation.objects
@@ -106,17 +213,22 @@ def run_episode(
                     include_image=image_enabled,
                     structured_output=selected_structured_output,
                     session_id=session_id,
-                    on_request=on_request,
+                    on_request=_recorder_on_request(turn),
                     force_single=force_single_next,
                 )
             except RuntimeError as exc:
                 message = str(exc)
+                if turn not in recorded_model_turns:
+                    _synthesized_model_event(turn, observation, error=message)
                 if not message.startswith("model returned an invalid action:"):
                     raise
                 reject_turn(turn, None, message)
                 force_single_next = True
                 continue
+            if turn not in recorded_model_turns:
+                _synthesized_model_event(turn, observation, actions=actions)
             inference_s = time.perf_counter() - phase
+            inference_total_s += inference_s
             force_single_next = False
             print(f"turn={turn} planned_actions={len(actions)}")
             replan = False
@@ -148,6 +260,10 @@ def run_episode(
                         replan = True
                         break
                     verification = verify_placement(sim, scene.target_id, scene.goal_xy_cm)
+                    _log_call(
+                        "record_verification", turn, action, verification,
+                        diagnostic=capture_diagnostic_ground_truth(sim, action),
+                    )
                     print(
                         f"turn={turn} action={action} verified={verification.success} detail={verification.detail} "
                         f"distance_cm={verification.distance_cm:.2f} perception_s={perception_s:.3f} "
@@ -158,11 +274,24 @@ def run_episode(
                         force_single_next = True
                         replan = True
                         break
+                    _log_call(
+                        "finish", success=True, outcome_kind="verified_success",
+                        verification=verification,
+                        wall_seconds=time.perf_counter() - episode_started,
+                        timings=_timings(perception_total_s, inference_total_s, simulation_total_s),
+                    )
                     return verification
 
                 phase = time.perf_counter()
                 result = sim.execute(action)
                 simulation_s = time.perf_counter() - phase
+                simulation_total_s += simulation_s
+                _log_call(
+                    "record_action_result", turn, action, result,
+                    batch_index=index, batch_size=len(actions),
+                    diagnostic=capture_diagnostic_ground_truth(sim, action),
+                    simulation_s=simulation_s,
+                )
                 print(
                     f"turn={turn} batch_action={index}/{len(actions)} action={action} accepted={result.accepted} "
                     f"detail={result.detail} perception_s={perception_s:.3f} inference_s={inference_s:.3f} "
@@ -188,8 +317,28 @@ def run_episode(
         if last_recovery_feedback:
             reason += f"; last rejected decision: {last_recovery_feedback}"
         raise RuntimeError(reason)
+    except BaseException as exc:
+        outcome_kind = (
+            "max_turns_exhausted"
+            if isinstance(exc, RuntimeError) and str(exc).startswith("model did not complete within")
+            else "terminal_error"
+        )
+        _log_call(
+            "finish", success=False, outcome_kind=outcome_kind, error=exc,
+            wall_seconds=time.perf_counter() - episode_started,
+            timings=_timings(perception_total_s, inference_total_s, simulation_total_s),
+        )
+        raise
     finally:
-        sim.close()
+        if sim is not None:
+            sim.close()
+        if recorder is not None:
+            try:
+                recorder.close()
+            except Exception as exc:
+                print(f"warning: run artifact close failed: {exc}")
+        if recorder_directory is not None:
+            print(f"run_artifacts={recorder_directory}")
 
 
 def main() -> None:
@@ -202,12 +351,20 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--variation-cm", type=float, default=0.0)
     parser.add_argument("--model", default=MODEL)
+    parser.add_argument("--artifact-dir", "--run-artifact-dir", dest="artifact_dir", type=Path, default=None,
+                        help="directory for per-run artifacts (default: artifacts/runs/<timestamp>-<task-slug>/)")
+    parser.add_argument("--no-run-logging", "--disable-run-logging", "--no-artifacts",
+                        dest="disable_run_artifacts", action="store_true",
+                        help="disable automatic per-run artifact logging")
     args = parser.parse_args()
     if args.max_turns < 1 or not 0 <= args.variation_cm <= 6:
         parser.error("max-turns must be positive and variation-cm must be between 0 and 6")
     scene = make_scenario(args.scenario, args.seed, args.variation_cm)
     target = next(obj for obj in scene.objects if obj[0] == scene.target_id)
     print(f"model={args.model} modalities={sorted(MODEL_INPUT_MODALITIES)} target={target[0]}")
+    artifact_dir = None
+    if not args.disable_run_artifacts:
+        artifact_dir = args.artifact_dir if args.artifact_dir is not None else default_run_dir(args.task)
     result = run_episode(
         args.task,
         gui=args.gui,
@@ -216,6 +373,7 @@ def main() -> None:
         seed=args.seed,
         variation_cm=args.variation_cm,
         model_id=args.model,
+        artifact_dir=artifact_dir,
     )
     print(f"success={result.success} detail={result.detail}")
 

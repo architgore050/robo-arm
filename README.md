@@ -28,6 +28,37 @@ Run the full live model matrix with `.venv/bin/python -m benchmarks.live_evaluat
 
 `roboarm.harness.run_episode` is the shared model/simulator episode interface. The standalone harness module, CLI, and benchmark adapters all delegate to it; model ID and modality defaults live in `roboarm/settings.py`.
 
+## Run logs and artifacts
+
+Every `--model` CLI run (headless or `--gui`) automatically writes a timestamped run directory and prints its path (`run_artifacts=...`) at start and end:
+
+```sh
+.venv/bin/python -m roboarm.cli --model --gui "pick up the blue block and place it in the center of your workspace limits on the ground"
+# Override the directory, or turn logging off entirely:
+.venv/bin/python -m roboarm.cli --model --artifact-dir artifacts/runs/my-run "pick up the blue block"
+.venv/bin/python -m roboarm.cli --model --no-run-logging "pick up the blue block"
+```
+
+Layout (`artifacts/runs/<timestamp>-<task-slug>-<rand6>/` by default):
+
+```
+manifest.json   settings snapshot: verbatim task prompt, model id + modalities,
+                structured output, scenario/seed/variation, git revision, start time
+summary.json    final outcome (verified success + distance, max-turns failure, or
+                terminal error type/message), turn/request/action/retry counts, timings
+summary.md      the same summary in human/agent-readable form -- start here
+events.jsonl    append-only per-turn timeline (flushed per event, so even a crashed
+                or timed-out run leaves a readable log): observation -> model_request
+                (attempts, latency, raw response, parsed actions) -> action_result /
+                rejection (with the exact feedback string fed back to the model) /
+                verification -> episode_end
+images/         per-turn RGB PNGs for the workspace and wrist cameras
+                (turn-NNN-<stage>-frameNNNN-<view>.png); sensors/ holds matching
+                RGB/depth/segmentation .npz arrays
+```
+
+Events may also carry a `diagnostic_ground_truth` section (labelled `not_model_visible`): simulator truth for offline diagnosis -- commanded vs achieved end-effector pose (workspace cm, height above table), fingertip heights, true object poses vs perceived estimates, and held/contact state at gripper close. It is never included in the model prompt or sensor summary. Credential values and request/session headers are redacted before anything is written. Scripted (non-`--model`) runs are not logged; they have no model loop and already report through the evaluation path. Benchmark runs keep their existing `artifacts/live-evaluation/` format.
+
 ## Simulation and sensor contract
 
 - `roboarm/sim.py` loads `franka_panda/panda.urdf` from the installed `pybullet_data` package, creates the tabletop and rigid objects, steps the PyBullet physics engine, and exposes bounded joint-space IK motion and gripper control.
