@@ -687,6 +687,7 @@ def run_episode(
                     _synthesized_model_event(turn, observation, error=message)
                 if not message.startswith("model returned an invalid action:"):
                     raise
+                inference_total_s += time.perf_counter() - phase
                 reject_turn(turn, None, message)
                 force_single_next = True
                 continue

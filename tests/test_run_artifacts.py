@@ -8,6 +8,7 @@ import platform
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import asdict
@@ -151,10 +152,12 @@ class FakeSim:
         self.closed = True
 
 
-def make_choose(plans, calls, trace_mutator=None):
+def make_choose(plans, calls, trace_mutator=None, call_delay_s: float = 0.0):
     def fake_choose(task, observation, history, **kwargs):
         calls.append(SimpleNamespace(task=task, history=list(history), kwargs=dict(kwargs),
                                      observation=observation))
+        if call_delay_s:
+            time.sleep(call_delay_s)
         plan = plans[len(calls) - 1]
         raw = json.dumps({"plan": str(plan)})
         trace = {
@@ -195,7 +198,7 @@ def make_choose(plans, calls, trace_mutator=None):
 
 
 @contextmanager
-def fake_episode(plans, execute_results=(), trace_mutator=None):
+def fake_episode(plans, execute_results=(), trace_mutator=None, call_delay_s: float = 0.0):
     sim = FakeSim()
     sim.execute_results = list(execute_results)
     calls = []
@@ -208,7 +211,7 @@ def fake_episode(plans, execute_results=(), trace_mutator=None):
     with patch.object(harness.TableSim, "from_scenario", return_value=sim), \
             patch.object(harness, "perceive", side_effect=fake_perceive), \
             patch.object(harness, "choose_actions",
-                         side_effect=make_choose(plans, calls, trace_mutator)), \
+                         side_effect=make_choose(plans, calls, trace_mutator, call_delay_s)), \
             patch.object(harness, "verify_placement",
                          return_value=PlacementVerification(
                              True, True, True, True, True, 0.0, "placement verified")) as verify:
@@ -1020,6 +1023,38 @@ class RunArtifactsTests(unittest.TestCase):
             model_event = next(e for e in events if e["kind"] == "model_request")
             self.assertEqual(model_event["error"], "timed out")
             self.assertEqual(model_event["callback_error"], "CallbackBoom: caller callback exploded")
+
+    def test_invalid_action_turn_counts_toward_summary_inference_s(self):
+        plans = [RuntimeError("model returned an invalid action: unsupported action"), DONE]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans, call_delay_s=0.06):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    result = harness.run_episode(
+                        "pick blue", max_turns=2, artifact_dir=directory)
+            self.assertTrue(result.success)
+            summary = json.loads((directory / "summary.json").read_text())
+            timings = summary["timings"]
+            self.assertGreaterEqual(timings["inference_s"], 0.11)
+            self.assertLess(timings["inference_s"], timings["wall_seconds"])
+            self.assertEqual(summary["counts"]["model_requests"], 2)
+            self.assertEqual(timings["total_model_latency_s"], 0.02)
+            self.assertIn(
+                "decision_rejected=model returned an invalid action: unsupported action",
+                out.getvalue())
+
+    def test_invalid_action_turn_counts_toward_exhausted_summary_inference_s(self):
+        plans = [RuntimeError("model returned an invalid action: unsupported action")]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans, call_delay_s=0.06):
+                with redirect_stdout(io.StringIO()), \
+                        self.assertRaisesRegex(RuntimeError, "did not complete within 1"):
+                    harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "max_turns_exhausted")
+            self.assertGreaterEqual(summary["timings"]["inference_s"], 0.05)
 
     def test_unwritable_artifact_dir_warns_and_episode_succeeds(self):
         with fake_episode([DONE]):
