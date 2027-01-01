@@ -1,0 +1,200 @@
+"""Wrist-fusion and estimate-semantics tests for roboarm.perception (#18/#19)."""
+import unittest
+
+import numpy as np
+
+from roboarm.perception import BACKGROUND_SEGMENTATION_ID, perceive
+from roboarm.sim import TableSim
+from roboarm.types import Action, CameraFrame, CameraInfo, ObjectEstimate
+
+_BLUE = (30, 80, 235)
+_GREY = (128, 128, 128)
+
+
+def _camera(width=40, height=40):
+    identity = tuple(np.eye(4).flatten(order="F").tolist())
+    return CameraInfo(
+        width, height, 0.01, 2.0, identity, identity,
+        (0.0, 0.0, 1.0), (0.0, 0.0, 0.0), 60.0, 0.0, (0.0, 0.0),
+    )
+
+
+def _frame(blocks=(), *, size=40, auxiliary_frames=(), frame_id=1):
+    """Synthetic frame: grey background, identity camera, depth 0.5 m.
+
+    Blocks are ``(body_id, row_slice, col_slice, rgb)`` rectangles.
+    """
+    rgb = np.full((size, size, 3), _GREY, dtype=np.uint8)
+    depth = np.full((size, size), 0.5, dtype=np.float32)
+    seg = np.zeros((size, size), dtype=np.int32)
+    for body_id, rows, cols, color in blocks:
+        seg[rows, cols] = body_id
+        rgb[rows, cols] = color
+    frame = CameraFrame(
+        frame_id, 1.0, rgb, depth, seg, _camera(size, size),
+        auxiliary_frames=tuple(auxiliary_frames),
+    )
+    return frame
+
+
+def _seg_px(frame, body_id):
+    return int(np.sum((frame.segmentation_ids & ((1 << 24) - 1)) == body_id))
+
+
+class SyntheticPerceptionTests(unittest.TestCase):
+    def test_healthy_primary_wins_even_when_wrist_has_more_pixels(self):
+        wrist = _frame(((5, slice(0, 20), slice(0, 20), _BLUE),), frame_id=2)
+        fused = _frame(((5, slice(2, 14), slice(2, 14), _BLUE),), auxiliary_frames=(wrist,))
+        estimates = [o for o in perceive(fused).objects if o.segmentation_id == 5]
+        self.assertEqual(len(estimates), 1)
+        self.assertEqual(estimates[0].source_frame, "primary")
+        self.assertEqual(estimates[0].visible_px, 144)
+
+    def test_degraded_primary_loses_to_wrist_with_more_valid_pixels(self):
+        wrist = _frame(((5, slice(0, 8), slice(0, 8), _BLUE),), frame_id=2)
+        fused = _frame(((5, slice(0, 3), slice(0, 3), _BLUE),), auxiliary_frames=(wrist,))
+        estimates = [o for o in perceive(fused).objects if o.segmentation_id == 5]
+        self.assertEqual(len(estimates), 1)
+        self.assertEqual(estimates[0].source_frame, "wrist")
+        self.assertEqual(estimates[0].visible_px, 64)
+
+    def test_primary_wins_tie_when_both_degraded(self):
+        block = (5, slice(0, 6), slice(0, 6), _BLUE)
+        fused = _frame((block,), auxiliary_frames=(_frame((block,), frame_id=2),))
+        estimates = [o for o in perceive(fused).objects if o.segmentation_id == 5]
+        self.assertEqual(len(estimates), 1)
+        self.assertEqual(estimates[0].source_frame, "primary")
+        self.assertEqual(estimates[0].visible_px, 36)
+
+    def test_wrist_only_object_is_emitted_and_primary_only_object_kept(self):
+        wrist = _frame(((7, slice(0, 8), slice(0, 8), _BLUE),), frame_id=2)
+        fused = _frame(((5, slice(0, 6), slice(0, 6), _BLUE),), auxiliary_frames=(wrist,))
+        by_id = {o.segmentation_id: o for o in perceive(fused).objects}
+        self.assertEqual(by_id[5].source_frame, "primary")
+        self.assertEqual(by_id[7].source_frame, "wrist")
+        self.assertEqual(by_id[7].visible_px, 64)
+
+    def test_background_segmentation_id_is_skipped(self):
+        # Real renderer background is -1, which masks to (1<<24)-1; also
+        # paint the masked value directly. Both carry object-blue pixels
+        # and valid depth, so only the explicit background skip rejects them.
+        fused = _frame((
+            (5, slice(0, 6), slice(0, 6), _BLUE),
+            (-1, slice(10, 20), slice(0, 10), _BLUE),
+            (BACKGROUND_SEGMENTATION_ID, slice(10, 20), slice(10, 20), _BLUE),
+        ))
+        estimates = perceive(fused).objects
+        self.assertEqual([o.segmentation_id for o in estimates], [5])
+
+    def test_confidence_and_depth_validity_reflect_valid_pixel_fraction(self):
+        # 100 segmented px, only a 5x6 corner has usable depth; the rest
+        # sit at the far plane (clamped) and must not count as valid.
+        frame = _frame(((5, slice(0, 10), slice(0, 10), _BLUE),))
+        frame.depth_m[5:10, :] = 2.0
+        frame.depth_m[0:5, 6:10] = 2.0
+        estimate = next(o for o in perceive(frame).objects if o.segmentation_id == 5)
+        self.assertEqual(estimate.visible_px, 30)
+        self.assertAlmostEqual(estimate.depth_valid_fraction, 0.3)
+        self.assertFalse(estimate.depth_valid)
+        # min(1, 30/100) * 0.3 * min(1, aspect/0.5) with aspect 5/6 -> 0.09.
+        self.assertAlmostEqual(estimate.confidence, 0.09, places=6)
+
+    def test_sliver_bbox_penalises_confidence(self):
+        frame = _frame(((5, slice(0, 10), slice(0, 2), _BLUE),))
+        estimate = next(o for o in perceive(frame).objects if o.segmentation_id == 5)
+        self.assertEqual(estimate.visible_px, 20)
+        self.assertEqual(estimate.bbox_px, (0, 0, 1, 9))
+        self.assertTrue(estimate.depth_valid)
+        # min(1, 20/100) * 1.0 * min(1, 0.2/0.5) = 0.08.
+        self.assertAlmostEqual(estimate.confidence, 0.08, places=6)
+
+    def test_healthy_estimate_diagnostics_and_legacy_constructor_defaults(self):
+        frame = _frame(((5, slice(2, 14), slice(2, 14), _BLUE),))
+        estimate = next(o for o in perceive(frame).objects if o.segmentation_id == 5)
+        self.assertEqual(estimate.visible_px, 144)
+        self.assertEqual(estimate.source_frame, "primary")
+        self.assertEqual(estimate.bbox_px, (2, 2, 13, 13))
+        self.assertEqual(estimate.depth_valid_fraction, 1.0)
+        self.assertTrue(estimate.depth_valid)
+        self.assertAlmostEqual(estimate.confidence, 1.0)
+
+        legacy = ObjectEstimate("body-5", "blue", 1, 2, 3, 4, 0.5, True, 5)
+        self.assertEqual(legacy.visible_px, 0)
+        self.assertEqual(legacy.source_frame, "primary")
+        self.assertIsNone(legacy.bbox_px)
+        self.assertEqual(legacy.depth_valid_fraction, 1.0)
+
+
+class CloseApproachFusionTests(unittest.TestCase):
+    def setUp(self):
+        self.sim = TableSim()
+
+    def tearDown(self):
+        self.sim.close()
+
+    def _move(self, *pose):
+        result = self.sim.execute(Action("move", *pose))
+        self.assertTrue(result.accepted, result.detail)
+
+    def _object(self, observation, body_id):
+        return next(o for o in observation.objects if o.segmentation_id == body_id)
+
+    def test_healthy_initial_pose_keeps_primary_estimates(self):
+        frame = self.sim.capture()
+        observation = perceive(frame)
+        blue = self._object(observation, self.sim.objects[0].body_id)
+        red = self._object(observation, self.sim.objects[1].body_id)
+        self.assertEqual(blue.source_frame, "primary")
+        self.assertEqual(red.source_frame, "primary")
+        self.assertGreaterEqual(blue.visible_px, 100)
+        self.assertIsNotNone(blue.bbox_px)
+        # Pre-fusion values measured on this scene at master 06ec9e1.
+        self.assertAlmostEqual(blue.x_cm, 35.17, delta=0.25)
+        self.assertAlmostEqual(blue.y_cm, 16.39, delta=0.25)
+        self.assertAlmostEqual(blue.height_cm, 5.0, delta=0.25)
+        self.assertAlmostEqual(red.x_cm, 41.65, delta=0.25)
+        self.assertAlmostEqual(red.y_cm, 41.65, delta=0.25)
+        self.assertAlmostEqual(red.height_cm, 8.0, delta=0.25)
+
+    def test_blue_close_approach_uses_wrist_when_primary_collapses(self):
+        blue, _red = self.sim.objects
+
+        self._move(35, 16, 15)
+        frame = self.sim.capture()
+        self.assertLessEqual(_seg_px(frame, blue.body_id), 40)
+        estimate = self._object(perceive(frame), blue.body_id)
+        self.assertEqual(estimate.source_frame, "wrist")
+        self.assertGreater(estimate.visible_px, 1000)
+        self.assertAlmostEqual(estimate.x_cm, blue.x_cm, delta=1.0)
+        self.assertAlmostEqual(estimate.y_cm, blue.y_cm, delta=1.0)
+        self.assertAlmostEqual(estimate.height_cm, blue.height_cm, delta=1.0)
+
+        self._move(35, 16, 5)
+        frame = self.sim.capture()
+        self.assertLessEqual(_seg_px(frame, blue.body_id), 10)
+        self.assertGreater(_seg_px(frame.auxiliary_frames[0], blue.body_id), 1000)
+        estimate = self._object(perceive(frame), blue.body_id)
+        self.assertEqual(estimate.source_frame, "wrist")
+        self.assertGreater(estimate.visible_px, 1000)
+        self.assertAlmostEqual(estimate.x_cm, blue.x_cm, delta=2.0)
+        self.assertAlmostEqual(estimate.y_cm, blue.y_cm, delta=1.0)
+        self.assertAlmostEqual(estimate.height_cm, blue.height_cm, delta=1.0)
+
+    def test_red_hover_uses_wrist_when_primary_is_occluded(self):
+        _blue, red = self.sim.objects
+        self._move(30, 30, 25)
+        self._move(42, 42, 15)
+        frame = self.sim.capture()
+        self.assertEqual(_seg_px(frame, red.body_id), 0)
+        self.assertGreater(_seg_px(frame.auxiliary_frames[0], red.body_id), 1000)
+        # Previously absent from the fused observation entirely.
+        estimate = self._object(perceive(frame), red.body_id)
+        self.assertEqual(estimate.source_frame, "wrist")
+        self.assertGreater(estimate.visible_px, 1000)
+        self.assertAlmostEqual(estimate.x_cm, red.x_cm, delta=1.0)
+        self.assertAlmostEqual(estimate.y_cm, red.y_cm, delta=1.0)
+        self.assertAlmostEqual(estimate.height_cm, red.height_cm, delta=1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -34,6 +34,22 @@ class CameraFrame:
 
 @dataclass(frozen=True)
 class ObjectEstimate:
+    """One colour-matched segmented object in a single frame.
+
+    Semantics (audit #19): ``x_cm``/``y_cm``/``height_cm`` are the median
+    unprojected point of the object's valid-depth pixels in the source
+    frame, expressed in workspace cm / above-table cm.  ``height_cm`` is
+    therefore the median visible-surface height: it equals the object's
+    top height when the top face dominates (top-down primary and
+    close-approach wrist views), but can sit below the top for oblique
+    side views.  ``width_cm`` is the visible pixel-bbox width at median
+    depth, not a measured footprint.  ``visible_px`` is the valid-depth
+    pixel count in ``source_frame`` ("primary" or "wrist"), ``bbox_px``
+    is the inclusive ``(min_col, min_row, max_col, max_row)`` of those
+    pixels in the source frame, and ``depth_valid_fraction`` is the
+    fraction of the object's segmented pixels with usable depth.
+    """
+
     object_id: str
     color: Color
     x_cm: float
@@ -43,6 +59,12 @@ class ObjectEstimate:
     confidence: float
     depth_valid: bool
     segmentation_id: int
+    # Diagnostics added for close-approach wrist fusion (#18/#19).  Defaults
+    # keep existing 9-field constructors (tests, benchmark fakes) valid.
+    visible_px: int = 0
+    source_frame: Literal["primary", "wrist"] = "primary"
+    bbox_px: tuple[int, int, int, int] | None = None
+    depth_valid_fraction: float = 1.0
 
 
 @dataclass(frozen=True)
