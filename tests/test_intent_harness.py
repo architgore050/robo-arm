@@ -296,6 +296,39 @@ class IntentHarnessTests(unittest.TestCase):
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent.urllib.request, "urlopen")
+    def test_prompt_states_grasp_depth_contract_and_summary_grasp_z(self, urlopen):
+        urlopen.return_value = response({"kind": "gripper", "state": "open"})
+        objects = (
+            ObjectEstimate("body-5", "blue", 40, 42, 5, 5, .95, True, 5),
+            ObjectEstimate("body-6", "red", 20, 20, 8, 5, .9, True, 6),
+            ObjectEstimate("body-7", "green", 20, 40, 3, 5, .9, True, 7),
+        )
+        events = []
+        intent.choose_action("pick up the blue cube", observation(objects), on_request=events.append)
+        prompt = events[0]["system_prompt"]
+        self.assertIn("fingertip tips sit about 3.1 cm below commanded z_cm", prompt)
+        self.assertIn("grasp_z_cm: descend to about this z_cm before closing", prompt)
+        self.assertIn("height_cm/2+3.1", prompt)
+        self.assertIn("descend and close as separate checked steps", prompt)
+        self.assertIn("do not close the gripper from a hover z_cm above grasp_z_cm", prompt)
+        self.assertIn("retain its last reliable x_cm/y_cm and grasp_z_cm", prompt)
+        self.assertIn("centre with the wrist image", prompt)
+        self.assertIn("do not chase sliver x_cm/y_cm/height_cm", prompt)
+        self.assertIn("back off and re-observe if it is lost", prompt)
+        # grasp_z_cm = round(max(height_cm, height_cm/2 + 3.1), 1): 5 -> 5.6, 8 -> 8.0, 3 -> 4.6.
+        by_id = {item["id"]: item for item in events[0]["sensor_summary"]["objects_from_rgbd_segmentation"]}
+        self.assertEqual(by_id["body-5"]["grasp_z_cm"], 5.6)
+        self.assertEqual(by_id["body-6"]["grasp_z_cm"], 8.0)
+        self.assertEqual(by_id["body-7"]["grasp_z_cm"], 4.6)
+        payload = json.loads(urlopen.call_args.args[0].data)
+        self.assertIn("grasp_z_cm: descend to about this z_cm before closing", payload["messages"][0]["content"])
+        sent_summary = json.loads(payload["messages"][1]["content"][0]["text"])
+        sent_by_id = {item["id"]: item for item in sent_summary["objects_from_rgbd_segmentation"]}
+        self.assertEqual(sent_by_id["body-5"]["grasp_z_cm"], 5.6)
+        self.assertEqual(payload["response_format"], {"type": "json_object"})
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
     def test_multiview_payload_sends_primary_and_auxiliary_rgb(self, urlopen):
         urlopen.return_value = response({"kind": "gripper", "state": "open"})
         primary = observation().frame
