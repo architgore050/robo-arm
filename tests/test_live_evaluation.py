@@ -125,8 +125,12 @@ class LiveEvaluationTests(unittest.TestCase):
             ("absent", {"raw_response": "{}"}, (False, None, False)),
             ("trace-flag only present spelling",
              {"reasoning_present": True}, (True, None, False)),
+            # #139: session/chat ignore the response_ spelling entirely.
             ("trace-flag only response spelling",
-             {"response_reasoning_present": True}, (True, None, False)),
+             {"response_reasoning_present": True}, (False, None, False)),
+            ("contradictory response spelling flags",
+             {"reasoning_present": False, "response_reasoning_present": True},
+             (False, None, False)),
             ("multi-key precedence",
              {"response_message": {
                  "reasoning_details": [{"type": "reasoning.encrypted", "data": blob}],

@@ -241,6 +241,9 @@ class EpisodeArtifacts:
         before ``_append_event`` sanitizes the payload (labels included). The
         reasoning payload itself is not replaced by a reference (single copy
         in this artifact layout); only its classification is added.
+        ``reasoning_present`` mirrors chat/session exactly (#139): the trace
+        ``reasoning_present`` flag OR the message-derived label; the
+        ``response_reasoning_present`` spelling is not consulted.
         """
         self.model_requests += 1
         self.request_retries += max(0, int(event.get("retry_count", max(0, int(event.get("attempts", 1)) - 1))))
@@ -254,7 +257,7 @@ class EpisodeArtifacts:
         payload = dict(event)
         response_message = event.get("response_message")
         payload["reasoning_present"] = bool(
-            event.get("reasoning_present") or event.get("response_reasoning_present")
+            event.get("reasoning_present")
         ) or reasoning_present(response_message)
         payload["reasoning_format"] = reasoning_format(response_message)
         payload["reasoning_readable"] = reasoning_readable(response_message)
