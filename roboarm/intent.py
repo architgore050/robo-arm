@@ -3,31 +3,50 @@ import base64
 import json
 import http.client
 import os
+import random
 import struct
 import urllib.error
 import urllib.request
 import uuid
 import zlib
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 from .settings import (
     API_KEY_ENV,
     BASE_URL,
     MODEL,
     MODEL_INPUT_MODALITIES,
+    MODEL_REQUEST_MAX_ATTEMPTS,
+    MODEL_REQUEST_TIMEOUT_SECONDS,
     MODEL_STRUCTURED_OUTPUT,
     REQUIRE_IMAGE_INPUT,
     load_local_env,
+    model_request_policy,
 )
 from .types import Action, Observation
 
 load_local_env()
 _SESSION_ID = os.getenv("OPENCODE_SESSION_ID", "").strip() or str(uuid.uuid4())
-REQUEST_TIMEOUT_SECONDS = 20
-MAX_REQUEST_ATTEMPTS = 3
+# Backwards-compatible aliases; the canonical policy lives in roboarm.settings
+# (60 s per attempt, 3 attempts, jittered exponential backoff; ~183 s/turn worst).
+REQUEST_TIMEOUT_SECONDS = MODEL_REQUEST_TIMEOUT_SECONDS
+MAX_REQUEST_ATTEMPTS = MODEL_REQUEST_MAX_ATTEMPTS
 PROMPT_VERSION = "bounded-rgbd-next-action-v2"
 MAX_BATCH_ACTIONS = 5
+
+
+def _backoff_delay(policy, attempt: int, rng) -> float:
+    """Jittered exponential backoff: half to all of the deterministic ceiling."""
+    return policy.backoff_ceiling(attempt) * (0.5 + 0.5 * rng.random())
+
+
+def _is_timeout_error(exc) -> bool:
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, TimeoutError):
+        return True
+    text = str(reason).lower()
+    return "timed out" in text or "timeout" in text
 
 
 def _png_bytes(rgb) -> bytes:
@@ -66,7 +85,8 @@ def _parse_action(result: dict, observation: Observation) -> Action:
 def choose_actions(task: str, observation: Observation, history=(), *, model_id: str | None = None,
                    include_image: bool | None = None, structured_output: bool | None = None,
                    session_id: str | None = None, on_request=None,
-                   force_single: bool = False) -> tuple[Action, ...]:
+                   force_single: bool = False, request_timeout_seconds: float | None = None,
+                   max_request_attempts: int | None = None, sleep=None, retry_rng=None) -> tuple[Action, ...]:
     """Ask for one action or a short sequential plan grounded in this observation."""
     model_id = model_id or MODEL
     if include_image is None:
@@ -79,6 +99,16 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
     key = os.getenv(API_KEY_ENV, "").strip()
     if not key:
         raise RuntimeError(f"{API_KEY_ENV} is not set; configure it in the environment or .env")
+    policy = model_request_policy()
+    if request_timeout_seconds is not None or max_request_attempts is not None:
+        policy = replace(
+            policy,
+            timeout_seconds=policy.timeout_seconds if request_timeout_seconds is None else request_timeout_seconds,
+            max_attempts=policy.max_attempts if max_request_attempts is None else max_request_attempts,
+        )
+    # Resolved at call time so tests can patch intent.time.sleep; injectable for unit tests.
+    sleep_between_attempts = time.sleep if sleep is None else sleep
+    rng = random.Random() if retry_rng is None else retry_rng
     frame = observation.frame
     details = [{"id": o.object_id, "color": o.color, "workspace_cm": [round(o.x_cm, 1), round(o.y_cm, 1)],
         "height_cm": round(o.height_cm, 1), "width_cm": round(o.width_cm, 1), "depth_valid": o.depth_valid,
@@ -155,6 +185,11 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "attempts": 0,
         "attempt_errors": [],
         "retry_count": 0,
+        "request_timeout_seconds": policy.timeout_seconds,
+        "max_attempts": policy.max_attempts,
+        "backoff_base_seconds": policy.backoff_base_seconds,
+        "backoff_max_seconds": policy.backoff_max_seconds,
+        "worst_case_seconds": policy.worst_case_seconds,
         "latency_seconds": None,
         "usage": None,
         "error": None,
@@ -166,10 +201,10 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
     try:
         body = None
         last_error = None
-        for attempt in range(MAX_REQUEST_ATTEMPTS):
+        for attempt in range(policy.max_attempts):
             request_trace["attempts"] += 1
             try:
-                with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                with urllib.request.urlopen(request, timeout=policy.timeout_seconds) as response:
                     status = getattr(response, "status", 200)
                     request_trace["status_code"] = status if isinstance(status, int) else 200
                     body = json.loads(response.read())
@@ -178,22 +213,28 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                 request_trace["status_code"] = exc.code
                 last_error = exc
                 request_trace["attempt_errors"].append(f"HTTP {exc.code}: {exc.reason}")
-                if exc.code not in (429, 500, 502, 503, 504) or attempt + 1 == MAX_REQUEST_ATTEMPTS:
+                if exc.code not in (429, 500, 502, 503, 504) or attempt + 1 == policy.max_attempts:
                     break
             except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
                 last_error = exc
                 reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
                 request_trace["attempt_errors"].append(f"{type(reason).__name__}: {reason}")
-                if attempt + 1 == MAX_REQUEST_ATTEMPTS:
+                if attempt + 1 == policy.max_attempts:
                     break
             request_trace["retry_count"] += 1
-            time.sleep(min(2.0, 0.5 * (2 ** attempt)))
+            sleep_between_attempts(_backoff_delay(policy, attempt, rng))
         request_trace["latency_seconds"] = time.perf_counter() - request_started
         if body is None:
             request_trace["error"] = str(last_error)
+            budget = (
+                f"after {request_trace['attempts']} attempts "
+                f"(per-attempt timeout {policy.timeout_seconds:g}s, "
+                f"worst-case turn budget {policy.worst_case_seconds:g}s)"
+            )
             if isinstance(last_error, urllib.error.HTTPError):
-                raise RuntimeError(f"OpenCode Go vision request failed (HTTP {last_error.code})") from last_error
-            raise RuntimeError(f"OpenCode vision action request failed after {request_trace['attempts']} attempts: {last_error}") from last_error
+                raise RuntimeError(f"OpenCode Go vision request failed (HTTP {last_error.code}) {budget}") from last_error
+            verb = "timed out" if _is_timeout_error(last_error) else "failed"
+            raise RuntimeError(f"OpenCode vision action request {verb} {budget}: {last_error}") from last_error
         request_trace["usage"] = body.get("usage")
         message = body["choices"][0]["message"]["content"]
         request_trace["raw_response"] = message

@@ -1,4 +1,6 @@
+import math
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 # Central model/provider policy for the CLI and every benchmark runner.
@@ -12,6 +14,101 @@ MODEL_STRUCTURED_OUTPUT = True
 MODEL_INPUT_PRICE = 0.07
 MODEL_OUTPUT_PRICE = 0.35
 REQUIRE_IMAGE_INPUT = True
+
+# Model-request transport policy (consumed by roboarm.intent).
+# Recalibrated from live traces: the 2026-12-31 benchmark run recorded a
+# median request latency of 8.9 s but p95 of 61.9 s, 56 per-attempt read
+# timeouts at the old 20 s cap, and 16 requests that only succeeded after a
+# timed-out attempt was retried (docs/BENCHMARK_FAILURE_ANALYSIS.md). The
+# 60 s per-attempt default covers that p95 instead of cutting legitimate
+# slow inferences off at 20 s. Attempt count stays at three.
+# Default worst case per turn: 3 * 60 s + backoff ceilings (1 s + 2 s) = 183 s.
+# urllib applies the timeout per socket operation (connect/read), not as a
+# total deadline, so a slow-dripping response can exceed this nominal budget.
+MODEL_REQUEST_TIMEOUT_SECONDS = 60.0
+MODEL_REQUEST_MAX_ATTEMPTS = 3
+MODEL_REQUEST_BACKOFF_BASE_SECONDS = 1.0
+MODEL_REQUEST_BACKOFF_MAX_SECONDS = 8.0
+MODEL_REQUEST_TIMEOUT_ENV = "ROBOARM_MODEL_TIMEOUT_SECONDS"
+MODEL_REQUEST_MAX_ATTEMPTS_ENV = "ROBOARM_MODEL_MAX_ATTEMPTS"
+MODEL_REQUEST_BACKOFF_BASE_ENV = "ROBOARM_MODEL_BACKOFF_BASE_SECONDS"
+MODEL_REQUEST_BACKOFF_MAX_ENV = "ROBOARM_MODEL_BACKOFF_MAX_SECONDS"
+
+
+@dataclass(frozen=True)
+class ModelRequestPolicy:
+    """Per-attempt timeout, attempt count, and backoff bounds for one model turn."""
+
+    timeout_seconds: float = MODEL_REQUEST_TIMEOUT_SECONDS
+    max_attempts: int = MODEL_REQUEST_MAX_ATTEMPTS
+    backoff_base_seconds: float = MODEL_REQUEST_BACKOFF_BASE_SECONDS
+    backoff_max_seconds: float = MODEL_REQUEST_BACKOFF_MAX_SECONDS
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
+            raise ValueError(f"model request timeout must be positive, got {self.timeout_seconds!r}")
+        if isinstance(self.max_attempts, bool) or not isinstance(self.max_attempts, int) or self.max_attempts < 1:
+            raise ValueError(f"model request max attempts must be a positive integer, got {self.max_attempts!r}")
+        for name, value in (
+            ("backoff base", self.backoff_base_seconds),
+            ("backoff max", self.backoff_max_seconds),
+        ):
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"model request {name} must be finite and >= 0, got {value!r}")
+
+    def backoff_ceiling(self, attempt: int) -> float:
+        """Deterministic ceiling for the delay after zero-based ``attempt`` (before jitter)."""
+        return min(self.backoff_max_seconds, self.backoff_base_seconds * (2 ** attempt))
+
+    @property
+    def worst_case_seconds(self) -> float:
+        """Nominal per-turn budget: every attempt times out, at backoff ceilings."""
+        backoff = sum(self.backoff_ceiling(attempt) for attempt in range(self.max_attempts - 1))
+        return self.max_attempts * self.timeout_seconds + backoff
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number, got {raw!r}") from None
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from None
+
+
+def model_request_policy() -> ModelRequestPolicy:
+    """Resolve the model-request policy, honouring ROBOARM_MODEL_* env overrides."""
+    load_local_env()
+    try:
+        return ModelRequestPolicy(
+            timeout_seconds=_env_float(MODEL_REQUEST_TIMEOUT_ENV, MODEL_REQUEST_TIMEOUT_SECONDS),
+            max_attempts=_env_int(MODEL_REQUEST_MAX_ATTEMPTS_ENV, MODEL_REQUEST_MAX_ATTEMPTS),
+            backoff_base_seconds=_env_float(MODEL_REQUEST_BACKOFF_BASE_ENV, MODEL_REQUEST_BACKOFF_BASE_SECONDS),
+            backoff_max_seconds=_env_float(MODEL_REQUEST_BACKOFF_MAX_ENV, MODEL_REQUEST_BACKOFF_MAX_SECONDS),
+        )
+    except ValueError as exc:
+        # Re-raise with the offending variable named where validation failed.
+        names = {
+            "timeout": MODEL_REQUEST_TIMEOUT_ENV,
+            "max attempts": MODEL_REQUEST_MAX_ATTEMPTS_ENV,
+            "backoff base": MODEL_REQUEST_BACKOFF_BASE_ENV,
+            "backoff max": MODEL_REQUEST_BACKOFF_MAX_ENV,
+        }
+        for label, env_name in names.items():
+            if label in str(exc):
+                raise ValueError(f"{env_name}: {exc}") from exc
+        raise
 
 
 def supports_image(model_id: str, modalities=None) -> bool:

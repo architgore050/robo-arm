@@ -22,7 +22,9 @@ Use repeated `--scenario` arguments and `--repeats` for a smaller diagnostic
 pilot. A call limit is reported as truncation/failure; transport retries are
 recorded separately and do not increase the policy's action budget. Connection,
 read-timeout, rate-limit, and selected server failures get three bounded
-attempts with exponential backoff; every attempt and retry count is preserved.
+attempts (60-second per-attempt timeout by default, overridable via the
+`ROBOARM_MODEL_*` environment variables in `roboarm/settings.py`) with
+jittered exponential backoff; every attempt and retry count is preserved.
 
 VLA evaluation requires RGB image input. On 2026-12-31 the public free catalog
 listed `beam-contributor` and `iceman-contributor-free`; both are text-only and

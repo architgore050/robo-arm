@@ -5,8 +5,18 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from roboarm import intent
+from roboarm import intent, settings
 from roboarm.types import CameraFrame, CameraInfo, ObjectEstimate, Observation
+
+
+class StubRng:
+    """Deterministic rng stand-in: yields queued values, then 0.0."""
+
+    def __init__(self, values=()):
+        self._values = iter(values)
+
+    def random(self):
+        return next(self._values, 0.0)
 
 
 def observation(objects=()):
@@ -53,7 +63,7 @@ class IntentHarnessTests(unittest.TestCase):
         urlopen.side_effect = [urllib.error.HTTPError("url", 503, "busy", {}, None), response({"kind": "gripper", "state": "open"})]
         action = intent.choose_action(
             "sort", observation(), [f"turn {i}" for i in range(8)],
-            model_id="muse-ember-1.1", include_image=True,
+            model_id="muse-ember-1.1", include_image=True, retry_rng=StubRng(),
         )
         self.assertEqual(action.kind, "gripper")
         self.assertEqual(urlopen.call_count, 2)
@@ -68,10 +78,10 @@ class IntentHarnessTests(unittest.TestCase):
     @patch.object(intent, "time")
     @patch.object(intent.urllib.request, "urlopen", side_effect=TimeoutError("slow"))
     def test_transport_failure_is_bounded(self, urlopen, clock):
-        with self.assertRaisesRegex(RuntimeError, "after 3 attempts"):
-            intent.choose_action("sort", observation())
+        with self.assertRaisesRegex(RuntimeError, "timed out after 3 attempts"):
+            intent.choose_action("sort", observation(), retry_rng=StubRng())
         self.assertEqual(urlopen.call_count, intent.MAX_REQUEST_ATTEMPTS)
-        self.assertEqual(clock.sleep.call_count, 2)
+        self.assertEqual([call.args[0] for call in clock.sleep.call_args_list], [.5, 1.0])
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent, "time")
@@ -79,7 +89,7 @@ class IntentHarnessTests(unittest.TestCase):
     def test_timeout_is_retried_and_recovery_is_reported(self, urlopen, clock):
         urlopen.side_effect = [TimeoutError("slow first response"), response({"kind": "gripper", "state": "open"})]
         events = []
-        action = intent.choose_action("sort", observation(), on_request=events.append)
+        action = intent.choose_action("sort", observation(), on_request=events.append, retry_rng=StubRng())
         self.assertEqual(action.kind, "gripper")
         self.assertEqual(urlopen.call_count, 2)
         self.assertEqual(events[0]["attempts"], 2)
@@ -87,6 +97,84 @@ class IntentHarnessTests(unittest.TestCase):
         self.assertEqual(events[0]["attempt_errors"], ["TimeoutError: slow first response"])
         clock.sleep.assert_called_once_with(.5)
 
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen", side_effect=TimeoutError("read timed out"))
+    def test_all_attempts_timeout_names_timeout_attempts_and_budget(self, urlopen):
+        sleeps, events = [], []
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"timed out after 3 attempts \(per-attempt timeout 60s, worst-case turn budget 183s\)",
+        ):
+            intent.choose_action("sort", observation(), on_request=events.append,
+                                 sleep=sleeps.append, retry_rng=StubRng())
+        self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual(sleeps, [.5, 1.0])
+        self.assertEqual(events[0]["attempts"], 3)
+        self.assertEqual(events[0]["request_timeout_seconds"], 60.0)
+        self.assertEqual(events[0]["worst_case_seconds"], 183.0)
+        self.assertEqual(events[0]["attempt_errors"], ["TimeoutError: read timed out"] * 3)
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen", side_effect=TimeoutError("read timed out"))
+    def test_backoff_ceiling_and_jitter_follow_policy(self, urlopen):
+        sleeps = []
+        env = {
+            "ROBOARM_MODEL_TIMEOUT_SECONDS": "5",
+            "ROBOARM_MODEL_BACKOFF_BASE_SECONDS": "100",
+            "ROBOARM_MODEL_BACKOFF_MAX_SECONDS": "8",
+        }
+        with patch.dict("os.environ", env):
+            with self.assertRaisesRegex(RuntimeError, "timed out after 3 attempts"):
+                intent.choose_action("sort", observation(), sleep=sleeps.append,
+                                     retry_rng=StubRng([0.0, 1.0]))
+        # Ceilings cap at 8s: 8 * (0.5 + 0.5*0.0) = 4, then 8 * (0.5 + 0.5*1.0) = 8.
+        self.assertEqual(sleeps, [4.0, 8.0])
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 5.0)
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen", side_effect=TimeoutError("read timed out"))
+    def test_explicit_timeout_and_attempt_overrides(self, urlopen):
+        with self.assertRaisesRegex(RuntimeError, "timed out after 2 attempts"):
+            intent.choose_action("sort", observation(), request_timeout_seconds=5,
+                                 max_request_attempts=2, sleep=lambda _: None, retry_rng=StubRng())
+        self.assertEqual(urlopen.call_count, 2)
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 5)
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test", "ROBOARM_MODEL_TIMEOUT_SECONDS": "7.5"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_env_timeout_override_is_used_and_traced(self, urlopen):
+        urlopen.return_value = response({"kind": "gripper", "state": "open"})
+        events = []
+        intent.choose_action("sort", observation(), on_request=events.append)
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 7.5)
+        self.assertEqual(events[0]["request_timeout_seconds"], 7.5)
+        # Payload shape is unchanged by the timing policy.
+        payload = json.loads(urlopen.call_args.args[0].data)
+        self.assertEqual(payload["response_format"], {"type": "json_object"})
+
+    def test_settings_policy_defaults_env_and_validation(self):
+        policy = settings.model_request_policy()
+        self.assertEqual(policy.timeout_seconds, 60.0)
+        self.assertEqual(policy.max_attempts, 3)
+        self.assertEqual(policy.worst_case_seconds, 183.0)
+        env = {
+            "ROBOARM_MODEL_TIMEOUT_SECONDS": "7.5",
+            "ROBOARM_MODEL_MAX_ATTEMPTS": "2",
+            "ROBOARM_MODEL_BACKOFF_BASE_SECONDS": "0.25",
+            "ROBOARM_MODEL_BACKOFF_MAX_SECONDS": "4",
+        }
+        with patch.dict("os.environ", env):
+            overridden = settings.model_request_policy()
+        self.assertEqual(overridden.timeout_seconds, 7.5)
+        self.assertEqual(overridden.max_attempts, 2)
+        self.assertEqual(overridden.worst_case_seconds, 15.25)
+        with patch.dict("os.environ", {"ROBOARM_MODEL_TIMEOUT_SECONDS": "soon"}):
+            with self.assertRaisesRegex(ValueError, "ROBOARM_MODEL_TIMEOUT_SECONDS"):
+                settings.model_request_policy()
+        with patch.dict("os.environ", {"ROBOARM_MODEL_MAX_ATTEMPTS": "0"}):
+            with self.assertRaisesRegex(ValueError, "ROBOARM_MODEL_MAX_ATTEMPTS"):
+                settings.model_request_policy()
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent.urllib.request, "urlopen")
