@@ -320,6 +320,68 @@ class LiveCliTests(unittest.TestCase):
     @patch.object(harness, "choose_actions")
     @patch.object(harness, "perceive")
     @patch.object(harness.TableSim, "from_scenario")
+    def test_wrong_object_completion_claim_with_occluded_target_does_not_name_it(
+        self, from_scenario, perceive, choose_action, verify_placement
+    ):
+        from_scenario.return_value = self.sim
+        obs_without_target = SimpleNamespace(
+            frame=SimpleNamespace(frame_id=4),
+            objects=(SimpleNamespace(color="red", segmentation_id=6, x_cm=30., y_cm=30., height_cm=5.),),
+        )
+        perceive.side_effect = [obs_without_target, self.observation]
+        choose_action.side_effect = [
+            (Action("done", object_id="body-6", goal_xy_cm=(54, 8)),),
+            (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),),
+        ]
+        verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
+
+        result = harness.run_episode("place the blue cube", max_turns=2)
+
+        self.assertTrue(result.success)
+        feedback = choose_action.call_args_list[1].args[2][-1]
+        self.assertIn("completion claim named body-6", feedback)
+        self.assertIn(
+            "target is not currently visible — re-observe/re-identify from camera views", feedback)
+        self.assertIn("expected goal (54, 8) cm within 3 cm", feedback)
+        self.assertNotIn("task target is", feedback)
+        self.assertNotIn("body-5", feedback)
+        self.assertNotIn("\n", feedback)
+        verify_placement.assert_called_once()
+
+    @patch.object(harness, "verify_placement")
+    @patch.object(harness, "choose_actions")
+    @patch.object(harness, "perceive")
+    @patch.object(harness.TableSim, "from_scenario")
+    def test_wrong_object_claim_names_depth_invalid_but_perceived_target(
+        self, from_scenario, perceive, choose_action, verify_placement
+    ):
+        from_scenario.return_value = self.sim
+        obs_with_depth_invalid_target = SimpleNamespace(
+            frame=SimpleNamespace(frame_id=4),
+            objects=(
+                SimpleNamespace(color="red", segmentation_id=6, x_cm=30., y_cm=30., height_cm=5., depth_valid=True),
+                SimpleNamespace(color="blue", segmentation_id=5, x_cm=20., y_cm=20., height_cm=5., depth_valid=False),
+            ),
+        )
+        perceive.side_effect = [obs_with_depth_invalid_target, self.observation]
+        choose_action.side_effect = [
+            (Action("done", object_id="body-6", goal_xy_cm=(54, 8)),),
+            (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),),
+        ]
+        verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
+
+        result = harness.run_episode("place the blue cube", max_turns=2)
+
+        self.assertTrue(result.success)
+        feedback = choose_action.call_args_list[1].args[2][-1]
+        self.assertIn("task target is body-5", feedback)
+        self.assertIn("expected goal (54, 8) cm within 3 cm", feedback)
+        verify_placement.assert_called_once()
+
+    @patch.object(harness, "verify_placement")
+    @patch.object(harness, "choose_actions")
+    @patch.object(harness, "perceive")
+    @patch.object(harness.TableSim, "from_scenario")
     def test_completion_claim_without_object_or_goal_discloses_expected_goal(
         self, from_scenario, perceive, choose_action, verify_placement
     ):

@@ -715,10 +715,17 @@ def run_episode(
                     target = next(item for item in sim.objects if item.object_id == scene.target_id)
                     expected_visible_id = f"body-{target.body_id}"
                     if action.object_id != expected_visible_id:
-                        reject_turn(
-                            turn, action,
-                            f"completion claim named {action.object_id}; task target is {expected_visible_id}; {expected_goal}",
-                        )
+                        if target.body_id in {o.segmentation_id for o in observation.objects}:
+                            reason = (
+                                f"completion claim named {action.object_id}; "
+                                f"task target is {expected_visible_id}; {expected_goal}"
+                            )
+                        else:
+                            reason = (
+                                f"completion claim named {action.object_id}; "
+                                f"target is not currently visible — re-observe/re-identify from camera views; {expected_goal}"
+                            )
+                        reject_turn(turn, action, reason)
                         force_single_next = True
                         replan = True
                         break
