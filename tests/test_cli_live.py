@@ -33,7 +33,7 @@ class LiveCliTests(unittest.TestCase):
         choose_action.return_value = (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),)
         verify_placement.return_value = PlacementVerification(True, True, True, True, True, 0., "placement verified")
 
-        result = cli.run("place blue at drop zone", model=True)
+        result = cli.run("place blue at drop zone", model=True, disable_run_artifacts=True)
 
         self.assertTrue(result.success)
         verify_placement.assert_called_once_with(
@@ -55,7 +55,7 @@ class LiveCliTests(unittest.TestCase):
         choose_action.return_value = (Action("done", object_id="body-5", goal_xy_cm=(20, 20)),)
 
         with self.assertRaisesRegex(RuntimeError, "outside the task's 3 cm tolerance"):
-            cli.run("place blue at drop zone", model=True, max_turns=2)
+            cli.run("place blue at drop zone", model=True, max_turns=2, disable_run_artifacts=True)
 
         verify_placement.assert_not_called()
         self.assertEqual(choose_action.call_count, 2)
