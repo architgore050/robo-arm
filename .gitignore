@@ -8,8 +8,8 @@ __pycache__/
 .nox/
 *.egg-info/
 .eggs/
-build/
-dist/
+/build/
+/dist/
 
 # Coverage outputs (coverage.py is installed CI-only; see .github/workflows/ci.yml)
 .coverage
@@ -31,7 +31,9 @@ venv/
 .vscode/
 .idea/
 *.swp
+*.swp.backup
 *.swo
+*.swo.backup
 *~
 .DS_Store
 Thumbs.db
