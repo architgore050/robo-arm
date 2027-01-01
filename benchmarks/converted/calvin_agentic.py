@@ -18,6 +18,7 @@ from benchmarks.converted.common import validate_image_model, write_golden_sidec
 from benchmarks.live_evaluation import IMAGE_INPUT_MODALITY, LiveMatrixReport, run_live_matrix
 from roboarm.settings import MODEL
 from roboarm.scenarios import make_scenario
+from roboarm.verification import STRICT_PLACEMENT_TOLERANCE_CM
 
 
 @dataclass(frozen=True)
@@ -91,8 +92,8 @@ def harness_gold(case_id: str) -> dict[str, object]:
         "source_case": case.case_id,
         "source_success_rule": case.source_success_rule,
         "adapted_success_rule": (
-            "RoboArm verifier confirms target object released within 3 cm of the "
-            "drop zone, supported by the table, and stationary."
+            "RoboArm verifier confirms target object released within "
+            f"{STRICT_PLACEMENT_TOLERANCE_CM:g} cm of the drop zone, supported by the table, and stationary."
         ),
         "target_object_id": scene.target_id,
         "goal_xy_cm": scene.goal_xy_cm,
