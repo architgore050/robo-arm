@@ -28,6 +28,8 @@ Tests use Python's built-in `unittest` framework and are named `test_*.py`; test
 
 Recent commits use short, imperative summaries (for example, “Harden action loop and expand evaluation”). Keep commits focused and describe the user-visible or evaluation change. In pull requests, include the purpose, key behavior changes, and the test command/results. For CLI or report changes, include a representative command or output when useful; link related issues if available.
 
+Every change lands through a pull request; do not push directly to `master`. Each PR gets at least one round of independent review by a reviewer who did not write the change (a different subagent/agent). The author addresses the findings and re-review repeats until the review is clean — only minor nits or documented residuals remain — and only then is the PR merged (squash). Keep local and upstream synced throughout: fetch/pull before starting work and after every merge, and push branches and PR updates promptly.
+
 ## Configuration and Scope
 
 RoboArm is a software-only PyBullet simulation; changes should not imply real-robot control or sensor-grade camera behavior. Keep `.env`, generated artifacts, and local upstream checkouts out of commits.
