@@ -429,6 +429,12 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
         gt["contact_points_cap"] = _DIAGNOSTIC_CONTACT_POINT_CAP
         gt["contact_points_truncated"] = truncated
     except Exception as exc:
+        gt["contact_points"] = []
+        gt["contacting_body_ids"] = []
+        gt["contacting_object_ids"] = []
+        gt["contact_points_cap"] = _DIAGNOSTIC_CONTACT_POINT_CAP
+        gt["contact_points_truncated"] = False
+        gt["contacts_error"] = f"{type(exc).__name__}: {exc}"
         errors.append(f"contacts: {type(exc).__name__}: {exc}")
 
     if errors:

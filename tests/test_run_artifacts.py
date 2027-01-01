@@ -2004,6 +2004,105 @@ class RunArtifactsTests(unittest.TestCase):
                             "pick blue", max_turns=1, artifact_dir=directory)
                 self.assertTrue(result.success)
 
+    def test_diagnostic_capture_degrades_without_get_contact_points(self):
+        sim = FakeSim()
+        with patch.object(FakeP, "getContactPoints", side_effect=AttributeError("no gcp")):
+            gt = capture_diagnostic_ground_truth(sim)
+            self.assertTrue(gt["available"], gt.get("errors"))
+            self.assertEqual(gt["contact_points"], [])
+            self.assertEqual(gt["contacting_body_ids"], [])
+            self.assertEqual(gt["contacting_object_ids"], [])
+            self.assertEqual(gt["contact_points_cap"], 32)
+            self.assertIs(gt["contact_points_truncated"], False)
+            self.assertEqual(gt["contacts_error"], "AttributeError: no gcp")
+            self.assertIn("contacts: AttributeError: no gcp", gt["errors"])
+            # Sibling sections unaffected.
+            self.assertEqual(gt["objects"][0]["workspace_cm"], [20.0, 20.0])
+            self.assertEqual(gt["fingertips"][0]["tip_z_above_table_cm"], 0.0)
+            self.assertIn("end_effector", gt)
+            self.assertIsNone(gt["held_offset"])
+            # Defaults survive sanitize/label_diagnostic into a real episode.
+            with tempfile.TemporaryDirectory() as tempdir:
+                directory = Path(tempdir) / "run"
+                with fake_episode([DONE]):
+                    with redirect_stdout(io.StringIO()):
+                        result = harness.run_episode(
+                            "pick blue", max_turns=1, artifact_dir=directory)
+                self.assertTrue(result.success)
+                event = next(e for e in load_events(directory) if e["kind"] == "observation")
+                egt = event["diagnostic_ground_truth"]
+                self.assertEqual(egt["contact_points"], [])
+                self.assertIn("no gcp", egt["contacts_error"])
+
+    def test_diagnostic_capture_degrades_without_invert_transform(self):
+        sim = FakeSim()
+        sim.held = sim.objects[0]  # held_offset EE-frame branch is otherwise unreachable
+        with patch.object(FakeP, "invertTransform", side_effect=AttributeError("no invert")):
+            gt = capture_diagnostic_ground_truth(sim)
+            self.assertTrue(gt["available"], gt.get("errors"))
+            self.assertNotIn("errors", gt)  # per-entry degradation only
+            held_offset = gt["held_offset"]
+            self.assertEqual(held_offset["object_id"], "blue-cube")
+            self.assertEqual(held_offset["centre_world_m"], [0.35, -0.1, 0.65])
+            self.assertIn("centre_delta_vs_end_effector_cm", held_offset)
+            self.assertIn("no invert", held_offset["end_effector_frame_error"])
+            self.assertNotIn("centre_in_end_effector_frame_cm", held_offset)
+            self.assertEqual(gt["gripper"]["held_offset"]["end_effector_frame_error"],
+                             held_offset["end_effector_frame_error"])  # mirrored view
+            self.assertEqual(gt["contacting_object_ids"], [5])  # contacts unaffected
+
+    def test_diagnostic_capture_degrades_without_multiply_transforms(self):
+        sim = FakeSim()
+        sim.held = sim.objects[0]  # held_offset EE-frame branch is otherwise unreachable
+        with patch.object(FakeP, "multiplyTransforms", side_effect=AttributeError("no multiply")):
+            gt = capture_diagnostic_ground_truth(sim)
+            self.assertTrue(gt["available"], gt.get("errors"))
+            self.assertNotIn("errors", gt)  # per-entry degradation only
+            held_offset = gt["held_offset"]
+            self.assertEqual(held_offset["object_id"], "blue-cube")
+            self.assertEqual(held_offset["centre_world_m"], [0.35, -0.1, 0.65])
+            self.assertIn("centre_delta_vs_end_effector_cm", held_offset)
+            self.assertIn("no multiply", held_offset["end_effector_frame_error"])
+            self.assertNotIn("centre_in_end_effector_frame_cm", held_offset)
+            self.assertEqual(gt["gripper"]["held_offset"]["end_effector_frame_error"],
+                             held_offset["end_effector_frame_error"])  # mirrored view
+            self.assertEqual(gt["contacting_object_ids"], [5])  # contacts unaffected
+
+    def test_diagnostic_capture_degrades_without_get_link_state(self):
+        sim = FakeSim()
+        sim.held = sim.objects[0]
+        with patch.object(FakeP, "getLinkState", side_effect=AttributeError("no link")):
+            gt = capture_diagnostic_ground_truth(sim)
+            self.assertIs(gt["available"], False)
+            self.assertNotIn("end_effector", gt)
+            self.assertIn("end_effector: AttributeError: no link", gt["errors"])
+            self.assertEqual(gt["finger_joint_origins"][0]["error"], "AttributeError: no link")
+            # Fingertips still derive from the (intact) AABB, minus joint-origin fields.
+            self.assertEqual(gt["fingertips"][0]["tip_z_above_table_cm"], 0.0)
+            self.assertNotIn("joint_origin_z_above_table_cm", gt["fingertips"][0])
+            self.assertEqual(gt["objects"][0]["workspace_cm"], [20.0, 20.0])
+            self.assertEqual(gt["gripper"]["joint_positions"][0]["link"], 9)  # getJointState intact
+            self.assertNotIn("end_effector_frame_error", gt["held_offset"])  # ee_pos is None
+            self.assertEqual(gt["contacting_object_ids"], [5])
+
+    def test_diagnostic_contact_points_cap_truncates_at_32(self):
+        contact = (1, 2, 5, 9, -1, (0.35, -0.1, 0.65), (0.35, -0.1, 0.66),
+                   (0.0, 0.0, 1.0), 0.0, 10.0) + (0.0,) * 16
+        for count, kept, truncated in [(40, 32, True), (30, 30, False)]:
+            with self.subTest(count=count), \
+                    patch.object(FakeP, "getContactPoints", return_value=[contact] * count):
+                gt = capture_diagnostic_ground_truth(FakeSim())
+                self.assertEqual(len(gt["contact_points"]), kept)
+                self.assertIs(gt["contact_points_truncated"], truncated)
+                self.assertEqual(gt["contact_points_cap"], 32)
+                # Contacting ids come from the full list, computed before capping.
+                self.assertEqual(gt["contacting_object_ids"], [5])
+                self.assertEqual(gt["contacting_body_ids"], [5])
+                self.assertEqual(gt["contact_points"][0]["object_body_id"], 5)
+                self.assertEqual(gt["contact_points"][0]["contact_position_world_m"],
+                                 [0.35, -0.1, 0.66])
+                self.assertNotIn("errors", gt)
+
     def test_record_action_image_records_failures_and_null_logger_is_noop(self):
         self.assertEqual(NULL_LOGGER.record_action_image(1, 2, object()), {})
         with tempfile.TemporaryDirectory() as tempdir:
@@ -2036,6 +2135,60 @@ class RunArtifactsTests(unittest.TestCase):
         self.assertTrue(result.success)
         # One pre-action capture per turn; no post-action capture logged.
         self.assertEqual(len(captures), 2)
+
+    def test_raising_record_action_image_does_not_crash_episode(self):
+        plans = [(Action("gripper", state="closed"),), DONE]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans) as fake:
+                out = io.StringIO()
+                with redirect_stdout(out), patch.object(
+                        RunLogger, "record_action_image",
+                        side_effect=RuntimeError("record boom")):
+                    result = harness.run_episode("pick blue", max_turns=2, artifact_dir=directory)
+            self.assertTrue(result.success)
+            self.assertTrue(fake.sim.closed)
+            self.assertIn("warning: post-action image capture failed: record boom", out.getvalue())
+            kinds = [e["kind"] for e in load_events(directory)]
+            self.assertIn("action_result", kinds)
+            self.assertIn("episode_end", kinds)
+            self.assertNotIn("action_image", kinds)  # mock replaced the method: no event appended
+            self.assertEqual(list((directory / "images").glob("*post_action*")), [])
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "verified_success")  # successful close still reported
+            self.assertEqual(summary["counts"]["post_action_images"], 0)
+
+    def test_raising_post_action_capture_does_not_crash_episode(self):
+        plans = [(Action("gripper", state="closed"),), DONE]
+        original_capture = FakeSim.capture
+        calls = []
+
+        def flaky(self):
+            calls.append(1)
+            if len(calls) == 2:  # 1st = turn-1 pre-action capture (unguarded);
+                raise RuntimeError("capture boom")  # 2nd = post-action capture (guarded)
+            return original_capture(self)
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans) as fake, patch.object(FakeSim, "capture", flaky):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    result = harness.run_episode("pick blue", max_turns=2, artifact_dir=directory)
+            self.assertTrue(result.success)
+            self.assertTrue(fake.sim.closed)
+            self.assertIn("warning: post-action image capture failed: capture boom", out.getvalue())
+            kinds = [e["kind"] for e in load_events(directory)]
+            self.assertIn("action_result", kinds)
+            self.assertIn("episode_end", kinds)
+            self.assertNotIn("action_image", kinds)
+            self.assertEqual(list((directory / "images").glob("*post_action*")), [])
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "verified_success")
+            self.assertEqual(summary["counts"]["post_action_images"], 0)
+            # Turn-1 pre-action, failed post-action attempt, turn-2 pre-action.
+            self.assertEqual(len(calls), 3)
+
     def test_reasoning_blob_deduped_in_events_with_hash_ref_matching_chat(self):
         blob = "x" * 60000 + f" {SECRET}"
         with tempfile.TemporaryDirectory() as tempdir, patch.dict(

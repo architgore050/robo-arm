@@ -41,7 +41,11 @@ in any model prompt, sensor summary, or chat request):
   contact position world/workspace/above-table), capped at 32 entries
   (``contact_points_cap``) with ``contact_points_truncated`` when
   capped. Existing ``contacting_body_ids``/``contacting_object_ids``
-  body-id lists are kept alongside.
+  body-id lists are kept alongside. On query failure the lists above
+  are emitted empty with cap/truncated defaults and ``contacts_error``
+  records the failure (also kept in top-level ``errors``); treat
+  ``contact_points_truncated`` as meaningless when ``contacts_error``
+  is present.
 - Sections unavailable in a given simulator degrade to per-entry
   ``*_error``/``error`` strings instead of failing capture.
 """
