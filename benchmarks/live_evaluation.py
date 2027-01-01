@@ -14,8 +14,10 @@ from pathlib import Path
 import platform
 import math
 import subprocess
+import sys
 import time
 import uuid
+from http.client import HTTPException
 from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import urlparse
 
@@ -508,10 +510,29 @@ def main() -> None:
     if args.repeats < 1 or args.max_turns < 1 or not 0 <= args.variation_cm <= 6:
         parser.error("repeats/max-turns must be positive and variation-cm must be in [0, 6]")
 
+    # Preflight: the catalog fetch doubles as the endpoint reachability probe
+    # (DNS/TCP/TLS/HTTP + parseable JSON on the provider host, no extra call).
+    # It does not prove the authenticated inference path accepts calls.
     # VLA capability evaluation requires an image-capable endpoint. Keep the
     # catalog parser broad for reporting, but exclude text-only candidates from
     # every runnable matrix.
-    free_models = tuple(item for item in discover_free_models() if item.supports_image)
+    try:
+        discovered = discover_free_models()
+    except (OSError, ValueError, HTTPException) as exc:
+        discovery_error = exc
+        discovered = ()
+    else:
+        discovery_error = None
+    free_models = tuple(item for item in discovered if item.supports_image)
+    if discovery_error is not None:
+        if not args.model and not args.include_muse:
+            parser.error(
+                f"live model catalog unavailable ({type(discovery_error).__name__}: {discovery_error}); "
+                f"infrastructure unavailable — retry when the provider is reachable, "
+                f"or use --include-muse to run {MODEL}")
+        print(f"warning: live catalog discovery failed ({type(discovery_error).__name__}: {discovery_error}); "
+              "continuing with explicit models only — catalog preflight did not pass, "
+              "inference calls may fail while the provider is unreachable", file=sys.stderr)
     if args.model:
         by_id = {item.model_id: item for item in free_models}
         candidates = []
@@ -521,6 +542,11 @@ def main() -> None:
                     model_id, MODEL_NAME, tuple(MODEL_INPUT_MODALITIES), MODEL_STRUCTURED_OUTPUT,
                     MODEL_INPUT_PRICE, MODEL_OUTPUT_PRICE,
                 ))
+            elif discovery_error is not None:
+                parser.error(
+                    f"model {model_id!r} cannot be verified: live catalog unavailable "
+                    f"({type(discovery_error).__name__}: {discovery_error}); "
+                    f"use --include-muse for {MODEL} or retry when the catalog is reachable")
             elif model_id in by_id:
                 candidate = by_id[model_id]
                 if not candidate.supports_image:

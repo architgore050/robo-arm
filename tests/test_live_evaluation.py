@@ -1,14 +1,22 @@
 """Artifact and matrix tests for live model evaluation (no network calls)."""
+import contextlib
+import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from dataclasses import dataclass
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 
 import numpy as np
 
-from benchmarks.live_evaluation import EpisodeArtifacts, _safe_component, _termination_category, run_live_matrix
+from benchmarks.live_evaluation import (
+    EpisodeArtifacts, _safe_component, _termination_category, main as live_main, run_live_matrix,
+)
+from benchmarks.model_catalog import ModelCandidate
 from roboarm.types import Action, ActionResult
 
 
@@ -305,6 +313,106 @@ class LiveEvaluationTests(unittest.TestCase):
                     artifact_root=Path(tempdir) / "text-only", episode_runner=lambda **kw: {"success": True},
                     task_factory=lambda s, seed: "test", modality_by_model={"text-only": "sensor_summary_only"},
                 )
+
+
+def _candidate(model_id, *, image=True, input_price=0.0, output_price=0.0):
+    return ModelCandidate(model_id, model_id,
+                          ("text", "image/png") if image else ("text",),
+                          True, input_price, output_price)
+
+
+class LiveMainDiscoveryTests(unittest.TestCase):
+    """main() discovery guard (#51) and, later in this file, #52/#50 pins."""
+
+    def _run_main(self, argv, *, discovered=(), discovery_exc=None):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        matrix = Mock(return_value=SimpleNamespace(
+            success_rate_by_model={}, metrics_by_model_scenario={}, episodes=(), run_id="test"))
+        discover = Mock(side_effect=discovery_exc) if discovery_exc is not None \
+            else Mock(return_value=discovered)
+        code = None
+        with patch("benchmarks.model_catalog.discover_free_models", discover), \
+                patch("benchmarks.live_evaluation.run_live_matrix", matrix), \
+                patch.object(sys, "argv", argv), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                live_main()
+            except SystemExit as exc:
+                code = exc.code
+        return SimpleNamespace(code=code, stdout=stdout.getvalue(), stderr=stderr.getvalue(),
+                               matrix=matrix, discover=discover)
+
+    @staticmethod
+    def _discovery_errors():
+        try:
+            json.loads(b"{")
+        except json.JSONDecodeError as exc:
+            decode_error = exc
+        return [
+            ("URLError", URLError("Name or service not known")),
+            ("HTTPError", HTTPError("https://opencode.ai/inference/go/v1/models", 503,
+                                     "Service Unavailable", {}, None)),
+            ("TimeoutError", TimeoutError("timed out")),
+            ("JSONDecodeError", decode_error),
+        ]
+
+    def test_discovery_failure_degrades_explicit_muse_runs(self):
+        for name, exc in self._discovery_errors():
+            for argv in (["prog", "--include-muse"], ["prog", "--model", "muse-ember-1.1"]):
+                with self.subTest(error=name, argv=argv):
+                    result = self._run_main(argv, discovery_exc=exc)
+                    self.assertIsNone(result.code)
+                    self.assertEqual(result.matrix.call_count, 1)
+                    self.assertEqual(result.matrix.call_args.kwargs["models"],
+                                     ["muse-ember-1.1:rgb"])
+                    self.assertIn("live catalog discovery failed", result.stderr)
+                    self.assertIn(name, result.stderr)
+
+    def test_discovery_failure_without_explicit_models_is_infrastructure_error(self):
+        for name, exc in self._discovery_errors():
+            with self.subTest(error=name):
+                result = self._run_main(["prog"], discovery_exc=exc)
+                self.assertEqual(result.code, 2)
+                self.assertEqual(result.matrix.call_count, 0)
+                self.assertIn("infrastructure unavailable", result.stderr)
+                self.assertIn(name, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn("worst_case_time_h", result.stdout)
+
+    def test_discovery_failure_makes_explicit_free_model_unverifiable(self):
+        exc = URLError("Name or service not known")
+        for argv in (["prog", "--model", "some-free"],
+                     ["prog", "--model", "muse-ember-1.1", "--model", "some-free"]):
+            with self.subTest(argv=argv):
+                result = self._run_main(argv, discovery_exc=exc)
+                self.assertEqual(result.code, 2)
+                self.assertEqual(result.matrix.call_count, 0)
+                self.assertIn("cannot be verified", result.stderr)
+                self.assertIn("catalog unavailable", result.stderr)
+                self.assertIn("some-free", result.stderr)
+                self.assertNotIn("is not a current free model", result.stderr)
+
+    def test_empty_catalog_controls_have_no_degradation_warning(self):
+        for argv in (["prog", "--include-muse"], ["prog", "--model", "muse-ember-1.1"]):
+            with self.subTest(argv=argv):
+                result = self._run_main(argv, discovered=())
+                self.assertIsNone(result.code)
+                self.assertEqual(result.matrix.call_args.kwargs["models"],
+                                 ["muse-ember-1.1:rgb"])
+                self.assertNotIn("live catalog discovery failed", result.stderr)
+        result = self._run_main(["prog"], discovered=())
+        self.assertEqual(result.code, 2)
+        self.assertIn("returned no active free image-capable chat models", result.stderr)
+        result = self._run_main(["prog", "--model", "some-free"], discovered=())
+        self.assertEqual(result.code, 2)
+        self.assertIn("is not a current free model", result.stderr)
+
+    def test_discovery_success_filters_text_only_from_default_enrollment(self):
+        discovered = (_candidate("free-image"), _candidate("free-text", image=False))
+        result = self._run_main(["prog", "--include-muse"], discovered=discovered)
+        self.assertIsNone(result.code)
+        self.assertEqual(result.matrix.call_args.kwargs["models"],
+                         ["free-image", "muse-ember-1.1:rgb"])
 
 
 if __name__ == "__main__":
