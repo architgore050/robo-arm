@@ -1296,8 +1296,11 @@ class CoppeliaTableSim:
                     break  # re-IK stopped helping -> reject below
                 prev_round_err_m = error
             if error > self.move_tolerance_m:
-                return ActionResult(False, f"move failed: end-effector position error {error * 100:.1f} cm "
-                                           f"exceeds 2.0 cm")
+                detail = f"move failed: end-effector position error {error * 100:.1f} cm exceeds 2.0 cm"
+                if angled:
+                    detail += (f"; requested tilt_deg={tilt_deg:g}, heading_deg={heading_deg:g}, "
+                               f"roll_deg={roll_deg:g}; retry smaller angles at higher z_cm")
+                return ActionResult(False, detail)
             detail = (f"move failed: end-effector orientation error {orientation_error:.1f} deg "
                       f"exceeds {self.move_orientation_tolerance_deg:.1f} deg "
                       f"(position error {error * 100:.1f} cm)")

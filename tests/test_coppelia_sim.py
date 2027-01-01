@@ -1595,6 +1595,12 @@ class MoveTests(unittest.TestCase):
         self.assertEqual(self.sim._orientation, (0.0, 1.0, 0.0, 0.0))
         self.assertEqual(cs._CoppeliaSession.version_string(41000, 0), "4.10.0 rev0")
 
+    def test_angled_move_composes_on_calibrated_base(self):
+        result = self.sim.execute(Action("move", 35, 16, 15.6, tilt_deg=30, heading_deg=90, roll_deg=-45))
+        self.assertTrue(result.accepted, result.detail)
+        expected = cs._approach_orientation(30, 90, -45, self.sim._orientation)
+        np.testing.assert_allclose(self.sim._ee_pose()[1], expected, atol=1e-5)
+
     def test_fingertip_guard_bracket(self):
         for z_cm in (0, 3, 3.2):
             before = _steps(self.client)

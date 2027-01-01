@@ -791,6 +791,57 @@ class IntentHarnessTests(unittest.TestCase):
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent.urllib.request, "urlopen")
+    def test_move_angles_default_to_zero_and_heading_wraps(self, urlopen):
+        urlopen.return_value = response({"kind": "move", "x_cm": 20, "y_cm": 20, "z_cm": 15})
+        action = intent.choose_action("move", observation())
+        self.assertEqual((action.tilt_deg, action.heading_deg, action.roll_deg), (0.0, 0.0, 0.0))
+        for heading, expected in ((450, 90.0), (-90, 270.0), (360, 0.0), (359.5, 359.5)):
+            urlopen.return_value = response({"kind": "move", "x_cm": 20, "y_cm": 20, "z_cm": 15,
+                                             "heading_deg": heading})
+            action = intent.choose_action("move", observation())
+            self.assertEqual(action.heading_deg, expected)
+        urlopen.return_value = response({"kind": "move", "x_cm": 20, "y_cm": 20, "z_cm": 15,
+                                         "tilt_deg": 60, "roll_deg": -90})
+        action = intent.choose_action("move", observation())
+        self.assertEqual((action.tilt_deg, action.roll_deg), (60.0, -90.0))
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_move_angle_bounds_and_nonfinite_are_rejected(self, urlopen):
+        cases = (
+            ({"tilt_deg": -1}, "tilt_deg must be within 0..60"),
+            ({"tilt_deg": 61}, "tilt_deg must be within 0..60"),
+            ({"roll_deg": 91}, "roll_deg must be within -90..90"),
+            ({"roll_deg": -91}, "roll_deg must be within -90..90"),
+            ({"tilt_deg": float("nan")}, "tilt_deg must be finite"),
+            ({"heading_deg": float("inf")}, "heading_deg must be finite"),
+            ({"roll_deg": "sideways"}, "roll_deg must be a number"),
+        )
+        for extra, pattern in cases:
+            with self.subTest(extra=extra):
+                urlopen.return_value = response(
+                    {"kind": "move", "x_cm": 20, "y_cm": 20, "z_cm": 15, **extra})
+                with self.assertRaisesRegex(RuntimeError, pattern.replace(".", "\\.")):
+                    intent.choose_actions("move", observation())
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_batched_moves_each_carry_their_own_angles(self, urlopen):
+        urlopen.return_value = response({"actions": [
+            {"kind": "move", "x_cm": 20, "y_cm": 20, "z_cm": 20,
+             "tilt_deg": 30, "heading_deg": 450, "roll_deg": -45},
+            {"kind": "move", "x_cm": 20, "y_cm": 20, "z_cm": 15},
+        ]})
+        events = []
+        actions = intent.choose_actions("angled approach", observation(), on_request=events.append)
+        self.assertEqual((actions[0].tilt_deg, actions[0].heading_deg, actions[0].roll_deg),
+                         (30.0, 90.0, -45.0))
+        self.assertEqual((actions[1].tilt_deg, actions[1].heading_deg, actions[1].roll_deg),
+                         (0.0, 0.0, 0.0))
+        self.assertEqual(events[0]["parsed_actions"][0]["roll_deg"], -45.0)
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
     def test_batch_larger_than_limit_is_rejected(self, urlopen):
         urlopen.return_value = response({"actions": [
             {"kind": "gripper", "state": "open"}
@@ -837,6 +888,20 @@ class IntentHarnessTests(unittest.TestCase):
         self.assertIn("back off and re-observe if it is lost", prompt)
         self.assertIn("settled and retried internally a bounded number of times by the simulator", prompt)
         self.assertIn("instead of repeating the same target unchanged", prompt)
+        # v6 angle contract: anchors, composition order, wrist reading, batch
+        # rule, repeat-angles rule, tilted-finger budget and recovery rule.
+        self.assertIn("Heading has no effect when tilt_deg is 0", prompt)
+        self.assertIn("roll_deg 90 makes the line run along x", prompt)
+        self.assertIn("then rotate about the leaning pointing direction by roll_deg", prompt)
+        self.assertIn("table background rotating (counter-clockwise for positive roll_deg)", prompt)
+        self.assertIn("Do not change angles inside a multi-action batch", prompt)
+        self.assertIn("omitting them on a later move returns the gripper to straight down", prompt)
+        self.assertIn("grasp_z_cm assumes a straight-down gripper", prompt)
+        self.assertIn("tilt_deg reduced by 15 (not below 0)", prompt)
+        self.assertIn('"tilt_deg":number', prompt)
+        self.assertEqual(events[0]["sensor_summary"]["action_limits"]["tilt_deg"], [0, 60])
+        self.assertEqual(events[0]["sensor_summary"]["action_limits"]["heading_deg"], [0, 359])
+        self.assertEqual(events[0]["sensor_summary"]["action_limits"]["roll_deg"], [-90, 90])
         # grasp_z_cm = round(max(height_cm, height_cm/2 + 3.1), 1): 5 -> 5.6, 8 -> 8.0, 3 -> 4.6.
         by_id = {item["id"]: item for item in events[0]["sensor_summary"]["objects_from_rgbd_segmentation"]}
         self.assertEqual(by_id["body-5"]["grasp_z_cm"], 5.6)

@@ -10,7 +10,7 @@ import numpy as np
 from roboarm import intent
 from roboarm.constants import WORKSPACE_ORIGIN_M
 from roboarm.perception import perceive
-from roboarm.sim import TableSim, _move_accepted, _orientation_error_deg
+from roboarm.sim import TableSim, _approach_orientation, _move_accepted, _orientation_error_deg
 from roboarm.scenarios import Scenario, evaluate_placement, make_scenario, scenario_names
 from roboarm.evaluation import evaluate_scenario, run_catalog
 from roboarm.verification import verify_placement
@@ -738,6 +738,160 @@ class OrientationCheckTests(unittest.TestCase):
         self.assertFalse(_move_accepted(0.0, 10.1, *tolerances))
         self.assertFalse(_move_accepted(0.021, 0.0, *tolerances))
         self.assertFalse(_move_accepted(0.021, 10.1, *tolerances))
+
+
+def _rotation_columns(q):
+    """Columns (local X/Y/Z axes in world coords) of an xyzw quaternion."""
+    x, y, z, w = q
+    return (
+        (1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)),
+        (2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)),
+        (2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)),
+    )
+
+
+class ApproachAngleTests(unittest.TestCase):
+    """Tilt/heading/roll: quaternion composition (design doc worked examples)
+    plus real-sim probes. Base is the straight-down Euler(pi,0,0) quaternion."""
+
+    BASE = (1.0, 0.0, 0.0, 0.0)
+
+    def assert_columns(self, tilt, heading, roll, pointing, closing):
+        columns = _rotation_columns(_approach_orientation(tilt, heading, roll, self.BASE))
+        for actual, expected in zip(columns[2], pointing):
+            self.assertAlmostEqual(actual, expected, places=3)
+        for actual, expected in zip(columns[1], closing):
+            self.assertAlmostEqual(actual, expected, places=3)
+
+    def test_worked_examples_pointing_and_closing_columns(self):
+        self.assert_columns(0, 0, 0, (0, 0, -1), (0, -1, 0))
+        self.assert_columns(0, 0, 90, (0, 0, -1), (-1, 0, 0))
+        self.assert_columns(30, 0, 0, (0, 0.5, -0.866), (0, -0.866, -0.5))
+        self.assert_columns(30, 90, 0, (0.5, 0, -0.866), (0, -1, 0))
+        self.assert_columns(30, 90, -45, (0.5, 0, -0.866), (0.612, -0.707, 0.354))
+        self.assert_columns(45, 180, 45, (0, -0.707, -0.707), (-0.707, -0.5, 0.5))
+        self.assert_columns(60, 90, 0, (0.866, 0, -0.5), (0, -1, 0))
+
+    def test_pointing_formula_roll_invariance_and_heading_noop(self):
+        for tilt, heading in ((30, 45), (45, 200), (60, 270)):
+            pointing = _rotation_columns(
+                _approach_orientation(tilt, heading, 0, self.BASE))[2]
+            t, h = math.radians(tilt), math.radians(heading)
+            for actual, expected in zip(pointing, (math.sin(t) * math.sin(h),
+                                                   math.sin(t) * math.cos(h), -math.cos(t))):
+                self.assertAlmostEqual(actual, expected, places=6)
+        for roll in (-90, -45, 45, 90):
+            for actual, expected in zip(
+                    _rotation_columns(_approach_orientation(30, 90, roll, self.BASE))[2],
+                    _rotation_columns(_approach_orientation(30, 90, 0, self.BASE))[2]):
+                self.assertAlmostEqual(actual, expected, places=9)
+        for heading in (0, 90, 200, 359):
+            self.assertEqual(_approach_orientation(0, heading, 0, self.BASE), self.BASE)
+
+    def _finger_axis(self, sim):
+        p = sim.p
+        a = p.getLinkState(sim.robot, 9, computeForwardKinematics=True, physicsClientId=sim.client)[4]
+        b = p.getLinkState(sim.robot, 10, computeForwardKinematics=True, physicsClientId=sim.client)[4]
+        delta = tuple(b[i] - a[i] for i in range(3))
+        norm = math.sqrt(sum(v * v for v in delta))
+        return tuple(v / norm for v in delta)
+
+    def test_roll_rotates_finger_closing_axis_in_sim(self):
+        sim = TableSim()
+        try:
+            self.assertTrue(sim.execute(Action("move", 30, 30, 25)).accepted)
+            axis0 = self._finger_axis(sim)
+            self.assertAlmostEqual(axis0[1], 1.0, places=2)  # closing line along y
+            result = sim.execute(Action("move", 30, 30, 25, roll_deg=45))
+            self.assertTrue(result.accepted, result.detail)
+            axis45 = self._finger_axis(sim)
+            self.assertAlmostEqual(abs(axis45[0]), 0.707, delta=0.05)
+            self.assertAlmostEqual(abs(axis45[1]), 0.707, delta=0.05)
+            result = sim.execute(Action("move", 35, 30, 20, roll_deg=90))
+            self.assertTrue(result.accepted, result.detail)
+            axis90 = self._finger_axis(sim)
+            angle_deg = math.degrees(math.acos(min(1.0, abs(sum(a * b for a, b in zip(axis0, axis90))))))
+            self.assertGreater(angle_deg, 75.0)
+        finally:
+            sim.close()
+
+    def test_tilted_side_grasp_holds_tall_cube_like_straight_down(self):
+        scene = make_scenario("tall_and_short", seed=0, variation_cm=0)
+        for angles in ({}, {"tilt_deg": 30, "heading_deg": 270}):
+            sim = TableSim.from_scenario(scene)
+            try:
+                for action in (
+                    Action("move", 30, 30, 25),
+                    Action("move", 19, 40, 20, **angles),
+                    Action("move", 19, 40, 10, **angles),  # grasp_z for h=10
+                    Action("gripper", state="closed"),
+                    Action("move", 30, 20, 20, **angles),
+                ):
+                    result = sim.execute(action)
+                    self.assertTrue(result.accepted, f"{angles}: {result.detail}")
+                self.assertEqual(sim.held.object_id, "green-cube")
+            finally:
+                sim.close()
+
+    def test_heading_only_move_keeps_default_behaviour(self):
+        sim = TableSim()
+        try:
+            result = sim.execute(Action("move", 35, 16, 15, heading_deg=123))
+            self.assertTrue(result.accepted, result.detail)
+            self.assertIn("orientation error", result.detail)
+        finally:
+            sim.close()
+
+    def test_unreachable_tilt_at_far_corner_is_rejected_loudly(self):
+        sim = TableSim()
+        try:
+            self.assertTrue(sim.execute(Action("move", 30, 30, 25)).accepted)
+            result = sim.execute(Action("move", 52, 52, 12, tilt_deg=30, heading_deg=90))
+            self.assertFalse(result.accepted)
+            self.assertIn("tilt_deg=30", result.detail)
+            self.assertIn("heading_deg=90", result.detail)
+        finally:
+            sim.close()
+
+    def test_angled_orientation_gate_names_requested_angles(self):
+        sim = TableSim()
+        try:
+            self.assertTrue(sim.execute(Action("move", 30, 30, 25)).accepted)
+            original_ik = sim.p.calculateInverseKinematics
+
+            def rolled_ik(robot, link, target_pose, commanded, **kwargs):
+                roll = sim.p.getQuaternionFromEuler((0, 0, math.radians(30)))
+                rolled = sim.p.multiplyTransforms((0, 0, 0), commanded, (0, 0, 0), roll)[1]
+                return original_ik(robot, link, target_pose, rolled, **kwargs)
+
+            with patch.object(sim.p, "calculateInverseKinematics", side_effect=rolled_ik):
+                result = sim.execute(Action("move", 30, 30, 15, tilt_deg=30, heading_deg=90))
+            self.assertFalse(result.accepted)
+            self.assertIn("orientation error", result.detail)
+            self.assertIn("tilt_deg=30", result.detail)
+            self.assertIn("heading_deg=90", result.detail)
+        finally:
+            sim.close()
+
+    def test_out_of_range_angles_rejected_by_sim_without_intent(self):
+        sim = TableSim()
+        try:
+            for angles in ({"tilt_deg": 61}, {"roll_deg": -91}, {"tilt_deg": float("nan")}):
+                result = sim.execute(Action("move", 30, 30, 15, **angles))
+                self.assertFalse(result.accepted)
+                self.assertIn("tilt_deg must be within 0..60", result.detail)
+        finally:
+            sim.close()
+
+    def test_tip_guard_still_fires_under_tilt_at_low_z(self):
+        sim = TableSim()
+        try:
+            self.assertTrue(sim.execute(Action("move", 30, 30, 25)).accepted)
+            result = sim.execute(Action("move", 30, 30, 5, tilt_deg=30, heading_deg=0))
+            self.assertFalse(result.accepted)
+            self.assertIn("predicted fingertip height", result.detail)
+        finally:
+            sim.close()
 
 
 class ModelTurnTests(unittest.TestCase):
