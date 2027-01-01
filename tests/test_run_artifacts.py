@@ -3,6 +3,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import platform
 import struct
 import sys
@@ -16,7 +17,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from roboarm import cli, harness, intent
+from roboarm import cli, harness, intent, settings
 from roboarm.harness import _observation_payload, capture_diagnostic_ground_truth
 from roboarm.run_logging import (
     NULL_LOGGER,
@@ -226,6 +227,20 @@ def _image_ref(name, frame):
 
 
 class RunArtifactsTests(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        # Shield every test from ambient ROBOARM_MODEL_* values (shell env or
+        # a CWD .env loaded via setdefault): empty means "use the default".
+        policy_vars = (
+            settings.MODEL_REQUEST_TIMEOUT_ENV,
+            settings.MODEL_REQUEST_MAX_ATTEMPTS_ENV,
+            settings.MODEL_REQUEST_BACKOFF_BASE_ENV,
+            settings.MODEL_REQUEST_BACKOFF_MAX_ENV,
+        )
+        patcher = patch.dict(os.environ, {name: "" for name in policy_vars})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_sanitize_redacts_substring_keys_url_params_and_env_secrets(self):
         with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}):
             cleaned = sanitize({
