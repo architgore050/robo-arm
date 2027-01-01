@@ -31,6 +31,66 @@ def _move_accepted(position_error_m, orientation_error_deg,
             and orientation_error_deg <= orientation_tolerance_deg)
 
 
+def _quaternion_axis_angle(axis, angle_deg) -> tuple[float, float, float, float]:
+    """Unit xyzw quaternion for ``angle_deg`` about ``axis`` (right-hand rule)."""
+    half = math.radians(angle_deg) / 2
+    scale = math.sin(half)
+    norm = math.sqrt(sum(c * c for c in axis))
+    return (axis[0] / norm * scale, axis[1] / norm * scale,
+            axis[2] / norm * scale, math.cos(half))
+
+
+def _quaternion_multiply(a, b) -> tuple[float, float, float, float]:
+    """Hamilton product ``a * b`` of xyzw quaternions: applies ``b`` first, then ``a``."""
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz)
+
+
+def _approach_orientation(tilt_deg, heading_deg, roll_deg, base_quaternion):
+    """Commanded EE orientation (xyzw) for tilt/heading/roll on a straight-down base.
+
+    Composition (docs/APPROACH_AND_WRIST_ANGLE_CONTROL.md): first the smallest
+    rotation leaning the pointing axis (base +Z, straight down) toward the
+    heading bearing -- axis ``k = h x Z`` with ``h = (sin H, cos H, 0)``, i.e.
+    ``k = (cos H, -sin H, 0)`` -- then a roll about the local (pointing) Z axis:
+    ``q = q_tilt(k, tilt) * base * q_z(roll)``. At tilt 0 the tilt factor is the
+    identity for every heading, so heading is a no-op there by construction and
+    roll leaves the pointing column unchanged. ``base_quaternion`` is the
+    backend's own straight-down orientation (Euler(pi, 0, 0) here; the calibrated
+    orientation in the Coppelia backend).
+    """
+    heading = math.radians(heading_deg)
+    tilt_axis = (math.cos(heading), -math.sin(heading), 0.0)
+    return _quaternion_multiply(
+        _quaternion_multiply(_quaternion_axis_angle(tilt_axis, tilt_deg), base_quaternion),
+        _quaternion_axis_angle((0.0, 0.0, 1.0), roll_deg))
+
+
+def _action_angles(action) -> tuple[float, float, float] | None:
+    """``(tilt_deg, heading_deg, roll_deg)`` for a move action, or None if invalid.
+
+    Heading is normalised mod 360. ``None`` (rather than raising) lets callers
+    return their usual rejected-action result. Fields are read with getattr so
+    duck-typed actions predating the fields keep the all-zero default.
+    """
+    def _field(name):
+        value = getattr(action, name, 0.0)
+        return 0.0 if value is None else float(value)
+    try:
+        tilt_deg, heading_deg, roll_deg = _field("tilt_deg"), _field("heading_deg"), _field("roll_deg")
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (tilt_deg, heading_deg, roll_deg)):
+        return None
+    if not (0.0 <= tilt_deg <= 60.0 and -90.0 <= roll_deg <= 90.0):
+        return None
+    return tilt_deg, heading_deg % 360.0, roll_deg
+
+
 @dataclass
 class SimObject:
     object_id: str
@@ -217,8 +277,26 @@ class TableSim:
             # near a short cube's vertical center (2 cm below the top). EE sits
             # z-2, tips about z-3.1; the per-round guard below rejects predicted
             # tips <0.2 cm above the table (effective minimum z about 3.3).
+            angles = _action_angles(action)
+            if angles is None:
+                return ActionResult(False, "move rejected: tilt_deg must be within 0..60, heading_deg finite "
+                                           "(normalised mod 360), roll_deg within -90..90")
+            tilt_deg, heading_deg, roll_deg = angles
+            # z semantics are unchanged by tilt/roll (target below); what changes
+            # is where the fingers sit relative to it, so grasp_z_cm's straight-
+            # down fingertip budget does not hold under tilt -- the per-round tip
+            # guard below certifies the actual candidate pose either way.
             target = (WORKSPACE_ORIGIN_M[0] + x / 100, WORKSPACE_ORIGIN_M[1] + y / 100, self.table_z + z / 100 - 0.02)
-            orientation = p.getQuaternionFromEuler((math.pi, 0, 0))
+            # Keep today's exact orientation path when no angle is in effect
+            # (tilt and roll both 0; heading alone is a no-op at tilt 0), so the
+            # default behaviour -- IK seeding included -- is byte-identical.
+            # Otherwise compose tilt-then-roll on the same straight-down base.
+            # IK stays seeded from the current joints (PyBullet default);
+            # sequential seeding was materially more reliable in probes.
+            angled = tilt_deg != 0.0 or roll_deg != 0.0
+            base_orientation = p.getQuaternionFromEuler((math.pi, 0, 0))
+            orientation = (_approach_orientation(tilt_deg, heading_deg, roll_deg, base_orientation)
+                           if angled else base_orientation)
             prev_round_err_m = None
             error = math.inf
             orientation_error = math.inf
@@ -260,9 +338,13 @@ class TableSim:
                 prev_round_err_m = error
             if error > self.move_tolerance_m:
                 return ActionResult(False, f"move failed: end-effector position error {error * 100:.1f} cm exceeds 2.0 cm")
-            return ActionResult(False, f"move failed: end-effector orientation error {orientation_error:.1f} deg "
-                                       f"exceeds {self.move_orientation_tolerance_deg:.1f} deg "
-                                       f"(position error {error * 100:.1f} cm)")
+            detail = (f"move failed: end-effector orientation error {orientation_error:.1f} deg "
+                      f"exceeds {self.move_orientation_tolerance_deg:.1f} deg "
+                      f"(position error {error * 100:.1f} cm)")
+            if angled:
+                detail += (f"; requested tilt_deg={tilt_deg:g}, heading_deg={heading_deg:g}, "
+                           f"roll_deg={roll_deg:g}; retry smaller angles at higher z_cm")
+            return ActionResult(False, detail)
         if action.kind == "gripper" and action.state in ("open", "closed"):
             if action.state == "closed" and (self.held is not None or self._grasp_constraint is not None):
                 held_id = self.held.object_id if self.held is not None else "an object"

@@ -877,13 +877,22 @@ _ACTION_FIELDS = ("kind", "x_cm", "y_cm", "z_cm", "state", "object_id", "goal_xy
 
 
 def _action_to_dict(action: Action) -> dict[str, Any]:
-    return {name: getattr(action, name) for name in _ACTION_FIELDS if getattr(action, name) is not None}
+    fields = {name: getattr(action, name) for name in _ACTION_FIELDS if getattr(action, name) is not None}
+    # Angle fields ride along only when non-default, so recorded traces of
+    # straight-down episodes (every committed fixture) are unchanged.
+    for name in ("tilt_deg", "heading_deg", "roll_deg"):
+        value = getattr(action, name, 0.0)
+        if value not in (None, 0.0):
+            fields[name] = value
+    return fields
 
 
 def _action_from_dict(data: dict[str, Any]) -> Action:
     goal = data.get("goal_xy_cm")
     return Action(data["kind"], data.get("x_cm"), data.get("y_cm"), data.get("z_cm"), data.get("state"),
-                  data.get("object_id"), None if goal is None else _floats(goal))
+                  data.get("object_id"), None if goal is None else _floats(goal),
+                  tilt_deg=data.get("tilt_deg", 0.0), heading_deg=data.get("heading_deg", 0.0),
+                  roll_deg=data.get("roll_deg", 0.0))
 
 
 def trace_to_dict(trace: Trace) -> dict[str, Any]:

@@ -147,6 +147,13 @@ class Action:
     state: Literal["open", "closed"] | None = None
     object_id: str | None = None
     goal_xy_cm: tuple[float, float] | None = None
+    # Optional approach orientation for move actions (design doc
+    # APPROACH_AND_WRIST_ANGLE_CONTROL): all-zero is today's straight-down
+    # pose. Appended after goal_xy_cm so positional constructions keep
+    # their meaning; ranges are validated in intent/sim, not here.
+    tilt_deg: float = 0.0
+    heading_deg: float = 0.0
+    roll_deg: float = 0.0
 
 
 @dataclass(frozen=True)

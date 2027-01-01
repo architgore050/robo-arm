@@ -39,7 +39,7 @@ from .constants import (
     WORKSPACE_WIDTH_CM,
 )
 from .settings import COPPELIA_HOST_DEFAULT, COPPELIA_PORT_DEFAULT
-from .sim import SimObject, _move_accepted, _orientation_error_deg
+from .sim import SimObject, _action_angles, _approach_orientation, _move_accepted, _orientation_error_deg
 from .state import ObjectState, SimState
 from .types import Action, ActionResult, CameraFrame, CameraInfo
 
@@ -1245,8 +1245,18 @@ class CoppeliaTableSim:
             if not (0 <= x <= self.width_cm and 0 <= y <= self.height_cm and 0 <= z <= WORKSPACE_MAX_Z_CM):
                 return ActionResult(False, f"target is outside the {WORKSPACE_WIDTH_CM:g} x {WORKSPACE_HEIGHT_CM:g} x "
                                            f"{WORKSPACE_MAX_Z_CM:g} cm workspace")
+            angles = _action_angles(action)
+            if angles is None:
+                return ActionResult(False, "move rejected: tilt_deg must be within 0..60, heading_deg finite "
+                                           "(normalised mod 360), roll_deg within -90..90")
+            tilt_deg, heading_deg, roll_deg = angles
             target = workspace_target_m(x, y, z, self.table_z)
-            orientation = self._orientation
+            # Same contract as TableSim: all-zero angles (heading alone is a
+            # no-op at tilt 0) keep the calibrated straight-down orientation
+            # exactly; angled moves compose tilt-then-roll on that base.
+            angled = tilt_deg != 0.0 or roll_deg != 0.0
+            orientation = (_approach_orientation(tilt_deg, heading_deg, roll_deg, self._orientation)
+                           if angled else self._orientation)
             prev_round_err_m = None
             error = math.inf
             orientation_error = math.inf
@@ -1288,9 +1298,13 @@ class CoppeliaTableSim:
             if error > self.move_tolerance_m:
                 return ActionResult(False, f"move failed: end-effector position error {error * 100:.1f} cm "
                                            f"exceeds 2.0 cm")
-            return ActionResult(False, f"move failed: end-effector orientation error {orientation_error:.1f} deg "
-                                       f"exceeds {self.move_orientation_tolerance_deg:.1f} deg "
-                                       f"(position error {error * 100:.1f} cm)")
+            detail = (f"move failed: end-effector orientation error {orientation_error:.1f} deg "
+                      f"exceeds {self.move_orientation_tolerance_deg:.1f} deg "
+                      f"(position error {error * 100:.1f} cm)")
+            if angled:
+                detail += (f"; requested tilt_deg={tilt_deg:g}, heading_deg={heading_deg:g}, "
+                           f"roll_deg={roll_deg:g}; retry smaller angles at higher z_cm")
+            return ActionResult(False, detail)
         if action.kind == "gripper" and action.state in ("open", "closed"):
             if action.state == "closed" and (self.held is not None or self._grasp_constraint is not None):
                 held_id = self.held.object_id if self.held is not None else "an object"
