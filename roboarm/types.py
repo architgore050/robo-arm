@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, Any
 
+from .constants import COLORS
+
 Color = Literal["red", "blue", "green", "yellow"]
 
 
@@ -19,6 +21,39 @@ class CameraInfo:
     fov_deg: float
     table_z_m: float
     workspace_origin_m: tuple[float, float]
+    # Additive backend fields; defaults keep the PyBullet TinyRenderer behaviour
+    # and the 11-argument positional constructor.  ``instance_colors`` maps
+    # instance id -> scene colour name for schemes whose renderer does not
+    # paint objects in the calibrated colours (coded-handle masks); it is a
+    # tuple of pairs so the frozen dataclass stays hashable.
+    segmentation_scheme: str = "pybullet_body_link"
+    instance_colors: tuple[tuple[int, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        # Fail closed on a malformed map, mirroring ``perception``'s rejection
+        # of unknown schemes: each entry is an (instance id, colour) tuple
+        # pair with an int id (bool excluded) that names exactly one
+        # calibrated scene colour, so ``ObjectEstimate.color`` stays a
+        # ``Color`` under every scheme.  Malformed shapes raise a ValueError
+        # naming the entry (not the unpacking TypeError) and non-tuple
+        # entries are rejected up front because the frozen dataclass is
+        # hashable only while the map holds tuples.  The default (empty)
+        # map always passes.
+        seen: set[int] = set()
+        for index, entry in enumerate(self.instance_colors):
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise ValueError(
+                    f"instance_colors[{index}] must be an (instance id, colour) pair, got {entry!r}")
+            instance_id, name = entry
+            if isinstance(instance_id, bool) or not isinstance(instance_id, int):
+                raise ValueError(
+                    f"instance_colors[{index}] instance id must be an int, got {instance_id!r}")
+            if instance_id in seen:
+                raise ValueError(f"instance_colors maps instance {instance_id!r} more than once")
+            if name not in COLORS:
+                raise ValueError(f"instance_colors[{instance_id!r}] = {name!r} is not a scene colour "
+                                 f"(expected one of {sorted(COLORS)})")
+            seen.add(instance_id)
 
 
 @dataclass(frozen=True)
@@ -46,7 +81,11 @@ def grasp_z_for_height(height_cm: float) -> float:
 
 @dataclass(frozen=True)
 class ObjectEstimate:
-    """One colour-matched segmented object in a single frame.
+    """One segmented scene object in a single frame.
+
+    ``color`` is always a calibrated scene colour: classified from the
+    rendered RGB under ``pybullet_body_link``, or read from
+    ``CameraInfo.instance_colors`` under ``coded_handle``.
 
     Semantics (audit #19): ``x_cm``/``y_cm`` are the median unprojected
     point of the object's valid-depth pixels in the source frame, in
