@@ -35,7 +35,7 @@ from typing import Literal
 
 import numpy as np
 
-from .sim import COLORS
+from .constants import COLOR_MATCH_MAX_SQDIST, COLORS
 from .types import ObjectEstimate, Observation
 
 BACKGROUND_SEGMENTATION_ID = (1 << 24) - 1
@@ -92,7 +92,7 @@ def _estimates_from_frame(frame, source_frame: Literal["primary", "wrist"]) -> d
         name = min(color_rgb, key=lambda known: sum((a-b) ** 2 for a, b in zip(color, color_rgb[known])))
         # Ignore table, robot links, and background by requiring a close match
         # to one of the deliberately saturated scene-object materials.
-        if sum((a-b) ** 2 for a, b in zip(color, color_rgb[name])) > 12000:
+        if sum((a-b) ** 2 for a, b in zip(color, color_rgb[name])) > COLOR_MATCH_MAX_SQDIST:
             continue
         ys, xs = np.nonzero(valid)
         points = world[valid]

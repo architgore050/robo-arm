@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import random
 
+from .constants import WORKSPACE_ORIGIN_M
+
 
 @dataclass(frozen=True)
 class Scenario:
@@ -93,6 +95,6 @@ def evaluate_placement(sim, object_id: str, target_xy_cm: tuple[float, float], t
     if obj is None:
         raise ValueError(f"unknown object_id {object_id!r}")
     pos, _ = sim.p.getBasePositionAndOrientation(obj.body_id, physicsClientId=sim.client)
-    actual = ((pos[0] - 0.15) * 100, (pos[1] + 0.3) * 100)
+    actual = ((pos[0] - WORKSPACE_ORIGIN_M[0]) * 100, (pos[1] - WORKSPACE_ORIGIN_M[1]) * 100)
     distance = ((actual[0] - target_xy_cm[0]) ** 2 + (actual[1] - target_xy_cm[1]) ** 2) ** 0.5
     return PlacementEvaluation(object_id, target_xy_cm, actual, distance, distance <= tolerance_cm)

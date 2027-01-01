@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from roboarm.constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from roboarm.perception import perceive
 from roboarm.sim import TableSim
 from roboarm.types import Action
@@ -41,7 +42,7 @@ def main() -> None:
             assert np.isfinite(depth).all()
             shapes.append((rgb.shape, depth.shape, seg.shape))
 
-        transform = WorkspaceTransform(origin_m=(0.15, -0.30, 0.625))
+        transform = WorkspaceTransform(origin_m=(*WORKSPACE_ORIGIN_M, TABLE_Z_M))
         action = absolute_xyz_action((0.45, 0.0, 0.675, 0, 0, 0), transform)
         assert action.kind == "move"
         assert np.allclose((action.x_cm, action.y_cm, action.z_cm), (30.0, 30.0, 5.0))

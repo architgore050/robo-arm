@@ -5,15 +5,15 @@ from dataclasses import dataclass, replace
 import math
 
 from .camera import BulletCamera
+from .constants import (
+    COLORS,
+    TABLE_Z_M,
+    WORKSPACE_HEIGHT_CM,
+    WORKSPACE_MAX_Z_CM,
+    WORKSPACE_ORIGIN_M,
+    WORKSPACE_WIDTH_CM,
+)
 from .types import Action, ActionResult
-
-
-COLORS = {
-    "blue": ((0.08, 0.22, 0.9, 1), (30, 80, 235)),
-    "red": ((0.9, 0.08, 0.05, 1), (235, 45, 40)),
-    "green": ((0.05, 0.8, 0.12, 1), (30, 200, 70)),
-    "yellow": ((0.95, 0.78, 0.05, 1), (240, 210, 25)),
-}
 
 
 @dataclass
@@ -29,9 +29,9 @@ class SimObject:
 class TableSim:
     """A real 3D rigid-body simulation with sensor output from the simulated camera."""
 
-    width_cm = 60.0
-    height_cm = 60.0
-    table_z = 0.625
+    width_cm = WORKSPACE_WIDTH_CM
+    height_cm = WORKSPACE_HEIGHT_CM
+    table_z = TABLE_Z_M
     move_tolerance_m = 0.02
 
     def __init__(self, objects=None, *, gui: bool = False):
@@ -67,7 +67,7 @@ class TableSim:
         self.held: SimObject | None = None
         self._grasp_constraint: int | None = None
         self._reset_arm()
-        self.camera = BulletCamera(self.client, eye=(0.45, 0, 1.45), target=(0.45, 0, self.table_z), width=320, height=240)
+        self.camera = BulletCamera(self.client, eye=(0.45, 0, 1.45), target=(0.45, 0, self.table_z), width=320, height=240, table_z_m=self.table_z, workspace_origin_m=WORKSPACE_ORIGIN_M)
         self.wrist_camera = BulletCamera(
             self.client,
             eye=(0.0, 0.0, 0.0),
@@ -77,6 +77,8 @@ class TableSim:
             fov_deg=75,
             near_m=0.015,
             far_m=0.8,
+            table_z_m=self.table_z,
+            workspace_origin_m=WORKSPACE_ORIGIN_M,
         )
 
     @classmethod
@@ -90,7 +92,7 @@ class TableSim:
         side = 0.05
         visual = p.createVisualShape(p.GEOM_BOX, halfExtents=(side / 2, side / 2, height_cm / 200), rgbaColor=rgba, physicsClientId=self.client)
         collision = p.createCollisionShape(p.GEOM_BOX, halfExtents=(side / 2, side / 2, height_cm / 200), physicsClientId=self.client)
-        pos = (0.15 + x_cm / 100, -0.3 + y_cm / 100, self.table_z + height_cm / 200)
+        pos = (WORKSPACE_ORIGIN_M[0] + x_cm / 100, WORKSPACE_ORIGIN_M[1] + y_cm / 100, self.table_z + height_cm / 200)
         return p.createMultiBody(baseMass=0.08, baseCollisionShapeIndex=collision, baseVisualShapeIndex=visual, basePosition=pos, physicsClientId=self.client)
 
     def _reset_arm(self):
@@ -144,12 +146,12 @@ class TableSim:
             if None in (action.x_cm, action.y_cm, action.z_cm):
                 return ActionResult(False, "move requires x, y, z in workspace cm")
             x, y, z = action.x_cm, action.y_cm, action.z_cm
-            if not (0 <= x <= self.width_cm and 0 <= y <= self.height_cm and 0 <= z <= 30):
-                return ActionResult(False, "target is outside the 60 x 60 x 30 cm workspace")
+            if not (0 <= x <= self.width_cm and 0 <= y <= self.height_cm and 0 <= z <= WORKSPACE_MAX_Z_CM):
+                return ActionResult(False, f"target is outside the {WORKSPACE_WIDTH_CM:g} x {WORKSPACE_HEIGHT_CM:g} x {WORKSPACE_MAX_Z_CM:g} cm workspace")
             # Workspace origin is the front-left table corner; the robot receives metres.
             # The API's z is object-bottom clearance; Panda grasp target sits
             # near a short cube's vertical center (2 cm below the top).
-            target = (0.15 + x / 100, -0.3 + y / 100, self.table_z + z / 100 - 0.02)
+            target = (WORKSPACE_ORIGIN_M[0] + x / 100, WORKSPACE_ORIGIN_M[1] + y / 100, self.table_z + z / 100 - 0.02)
             orientation = p.getQuaternionFromEuler((math.pi, 0, 0))
             joints = p.calculateInverseKinematics(self.robot, self.ee_link, target, orientation, maxNumIterations=100, residualThreshold=1e-4, physicsClientId=self.client)
             for j, q in zip(self.arm_joints, joints[:7]):
