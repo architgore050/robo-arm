@@ -57,6 +57,110 @@ def _is_timeout_error(exc) -> bool:
     return "timed out" in text or "timeout" in text
 
 
+HTTP_ERROR_BODY_LIMIT_CHARS = 512
+RESPONSE_CHOICE_FIELD_LIMIT_BYTES = 2048
+
+
+def _attempt_record(attempt, started, outcome, status_code, error, http_error_body=None):
+    """One uniform attempt record; backoff_s_after is filled in only if this
+    attempt is actually followed by a retry sleep (0.0 otherwise)."""
+    return {
+        "attempt": attempt,
+        "latency_s": _rounded_latency(started),
+        "outcome": outcome,
+        "status_code": status_code,
+        "error": error,
+        "backoff_s_after": 0.0,
+        "http_error_body": http_error_body,
+    }
+
+
+def _http_error_body_text(exc):
+    """Bounded prefix of an HTTP error body, or None when there is none."""
+    try:
+        read = getattr(exc, "read", None)
+        if not callable(read):
+            return None
+        raw = read(HTTP_ERROR_BODY_LIMIT_CHARS)
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    if isinstance(raw, (bytes, bytearray)):
+        text = bytes(raw).decode("utf-8", errors="replace")
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        try:
+            text = str(raw)
+        except Exception:
+            return None
+    return text[:HTTP_ERROR_BODY_LIMIT_CHARS] or None
+
+
+def _extract_choice_message(body):
+    """Validate the response envelope up to message content (#13 boundary).
+
+    Shape-invalid (``invalid_response``) means the envelope cannot yield a
+    content value: body is not a JSON object, ``choices`` is missing/not a
+    non-empty array, the choice or message is not an object, ``content`` is
+    missing, or content is neither a string nor an object. Failures while
+    parsing that content as JSON or validating action fields afterwards are
+    a separate invalid-action path: the attempt stays ``ok`` (transport and
+    envelope shape succeeded). Returns (choice, message, content).
+    """
+    if not isinstance(body, dict):
+        raise ValueError(f"response body must be a JSON object, got {type(body).__name__}")
+    choices = body["choices"]
+    if not isinstance(choices, list) or not choices:
+        raise ValueError("response choices must be a non-empty array")
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        raise ValueError("response choice must be a JSON object")
+    response_message = choice["message"]
+    if not isinstance(response_message, dict):
+        raise ValueError("response message must be a JSON object")
+    content = response_message["content"]
+    if not isinstance(content, (str, dict)):
+        raise ValueError(
+            f"response message content must be a string or object, got {type(content).__name__}"
+        )
+    return choice, response_message, content
+
+
+def _bounded_choice_value(value):
+    """Plain JSON copy of a choice field, replaced by a {keys, sha256,
+    length} reference when its serialized size reaches the bound."""
+    try:
+        encoded = json.dumps(value, sort_keys=True).encode("utf-8")
+    except (TypeError, ValueError):
+        encoded = json.dumps(str(value), sort_keys=True).encode("utf-8")
+        return {
+            "keys": sorted(value) if isinstance(value, dict) else [],
+            "sha256": hashlib.sha256(encoded).hexdigest(),
+            "length": len(encoded),
+        }
+    if len(encoded) < RESPONSE_CHOICE_FIELD_LIMIT_BYTES:
+        return json.loads(encoded.decode("utf-8"))
+    return {
+        "keys": sorted(value) if isinstance(value, dict) else [],
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+        "length": len(encoded),
+    }
+
+
+def _response_choice_fields(choice):
+    """choices[0] fields other than message/finish_reason (already traced
+    separately), retained in bounded plain-JSON form."""
+    if not isinstance(choice, dict):
+        return {}
+    return {
+        key: _bounded_choice_value(value)
+        for key, value in choice.items()
+        if key not in ("message", "finish_reason")
+    }
+
+
 def _png_bytes(rgb) -> bytes:
     """Encode uint8 RGB pixels as PNG using stdlib, avoiding image package coupling."""
     h, w, _ = rgb.shape
@@ -230,6 +334,9 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "response_message": None,
         "response_finish_reason": None,
         "response_id": None,
+        "response_system_fingerprint": None,
+        "system_fingerprint": None,
+        "response_choice_fields": None,
         "reasoning_present": False,
         "response_reasoning_present": False,
         "raw_response": None,
@@ -255,6 +362,9 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
     try:
         body = None
         last_error = None
+        extracted_choice = None
+        extracted_message = None
+        extracted_content = None
         for attempt in range(policy.max_attempts):
             request_trace["attempts"] += 1
             attempt_started = time.perf_counter()
@@ -268,34 +378,32 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                 except ValueError as exc:
                     # Uniform attempt schema even when the body is unparseable:
                     # record invalid_response before the invalid-action path.
-                    request_trace["attempt_records"].append({
-                        "attempt": attempt + 1,
-                        "latency_s": _rounded_latency(attempt_started),
-                        "outcome": "invalid_response",
-                        "status_code": request_trace["status_code"],
-                        "error": f"{type(exc).__name__}: {exc}",
-                    })
+                    request_trace["attempt_records"].append(_attempt_record(
+                        attempt + 1, attempt_started, "invalid_response",
+                        request_trace["status_code"], f"{type(exc).__name__}: {exc}"))
                     raise
-                request_trace["attempt_records"].append({
-                    "attempt": attempt + 1,
-                    "latency_s": _rounded_latency(attempt_started),
-                    "outcome": "ok",
-                    "status_code": request_trace["status_code"],
-                    "error": None,
-                })
+                try:
+                    extracted_choice, extracted_message, extracted_content = (
+                        _extract_choice_message(body))
+                except (KeyError, TypeError, ValueError, IndexError) as exc:
+                    # Parseable JSON whose envelope cannot yield a message
+                    # content is shape-invalid (#13), not a successful "ok".
+                    request_trace["attempt_records"].append(_attempt_record(
+                        attempt + 1, attempt_started, "invalid_response",
+                        request_trace["status_code"], f"{type(exc).__name__}: {exc}"))
+                    raise
+                request_trace["attempt_records"].append(_attempt_record(
+                    attempt + 1, attempt_started, "ok",
+                    request_trace["status_code"], None))
                 break
             except urllib.error.HTTPError as exc:
                 request_trace["status_code"] = exc.code
                 last_error = exc
                 error_text = f"HTTP {exc.code}: {exc.reason}"
                 request_trace["attempt_errors"].append(error_text)
-                request_trace["attempt_records"].append({
-                    "attempt": attempt + 1,
-                    "latency_s": _rounded_latency(attempt_started),
-                    "outcome": "http_error",
-                    "status_code": exc.code,
-                    "error": error_text,
-                })
+                request_trace["attempt_records"].append(_attempt_record(
+                    attempt + 1, attempt_started, "http_error", exc.code,
+                    error_text, http_error_body=_http_error_body_text(exc)))
                 if exc.code not in (429, 500, 502, 503, 504) or attempt + 1 == policy.max_attempts:
                     break
             except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
@@ -303,17 +411,18 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                 reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
                 error_text = f"{type(reason).__name__}: {reason}"
                 request_trace["attempt_errors"].append(error_text)
-                request_trace["attempt_records"].append({
-                    "attempt": attempt + 1,
-                    "latency_s": _rounded_latency(attempt_started),
-                    "outcome": "timeout" if _is_timeout_error(exc) else "transport_error",
-                    "status_code": None,
-                    "error": error_text,
-                })
+                request_trace["attempt_records"].append(_attempt_record(
+                    attempt + 1, attempt_started,
+                    "timeout" if _is_timeout_error(exc) else "transport_error",
+                    None, error_text))
                 if attempt + 1 == policy.max_attempts:
                     break
+            delay = float(_backoff_delay(policy, attempt, rng))
+            if request_trace["attempt_records"]:
+                # Record the exact duration handed to the sleep wrapper.
+                request_trace["attempt_records"][-1]["backoff_s_after"] = delay
             request_trace["retry_count"] += 1
-            sleep_between_attempts(_backoff_delay(policy, attempt, rng))
+            sleep_between_attempts(delay)
         request_trace["latency_seconds"] = time.perf_counter() - request_started
         if body is None:
             request_trace["error"] = str(last_error)
@@ -327,21 +436,29 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                 raise RuntimeError(f"OpenCode Go vision request failed (HTTP {last_error.code}) {budget}") from last_error
             verb = "timed out" if _is_timeout_error(last_error) else "failed"
             raise RuntimeError(f"OpenCode vision action request {verb} {budget}: {last_error}") from last_error
-        request_trace["usage"] = body.get("usage")
+        request_trace["usage"] = body.get("usage") if isinstance(body, dict) else None
         # Preserve the provider message object verbatim (all fields, e.g.
         # reasoning_content/tool_calls when present) for artifact logging;
         # parsing below still uses only its content, exactly as before.
-        choice = body["choices"][0]
-        response_message = choice["message"]
+        # choice/message/content were validated during the attempt loop
+        # (see _extract_choice_message), so extraction cannot fail here.
+        choice = extracted_choice
+        response_message = extracted_message
         request_trace["response_message"] = response_message
         request_trace["response_finish_reason"] = choice.get("finish_reason") if isinstance(choice, dict) else None
-        request_trace["response_id"] = body.get("id")
+        request_trace["response_id"] = body.get("id") if isinstance(body, dict) else None
+        fingerprint = body.get("system_fingerprint") if isinstance(body, dict) else None
+        if fingerprint is None and isinstance(choice, dict):
+            fingerprint = choice.get("system_fingerprint")
+        request_trace["response_system_fingerprint"] = fingerprint
+        request_trace["system_fingerprint"] = fingerprint
+        request_trace["response_choice_fields"] = _response_choice_fields(choice)
         reasoning_present = isinstance(response_message, dict) and any(
             response_message.get(key) not in (None, "", [], {})
             for key in ("reasoning_content", "reasoning", "thinking", "reasoning_details"))
         request_trace["reasoning_present"] = reasoning_present
         request_trace["response_reasoning_present"] = reasoning_present
-        message = response_message["content"]
+        message = extracted_content
         request_trace["raw_response"] = message
         result = json.loads(message) if isinstance(message, str) else message
         if isinstance(result, dict) and "actions" in result:
