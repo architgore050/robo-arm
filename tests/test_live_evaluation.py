@@ -72,7 +72,68 @@ class LiveEvaluationTests(unittest.TestCase):
             self.assertEqual(summary["auxiliary_cameras"][0]["frame_id"], 7)
             event_rows = [json.loads(line) for line in (Path(tempdir) / "episode" / "events.jsonl").read_text().splitlines()]
             self.assertEqual([row["kind"] for row in event_rows], ["observation", "model_request", "episode_end"])
+            model_row = next(row for row in event_rows if row["kind"] == "model_request")
+            self.assertEqual(
+                (model_row["reasoning_present"], model_row["reasoning_format"], model_row["reasoning_readable"]),
+                (False, None, False),
+            )
             self.assertTrue((Path(tempdir) / "episode" / "result.json").is_file())
+
+    def test_model_event_reasoning_labelling(self):
+        blob = "x" * 100
+        opaque_event = {
+            "response_message": {"reasoning_details": [{"type": "reasoning.encrypted", "data": blob}]},
+            "reasoning_present": True,
+        }
+        cases = [
+            ("opaque blob", opaque_event, (True, "reasoning_details", False)),
+            ("readable bare string",
+             {"response_message": {"reasoning_content": "I see the blue cube"}},
+             (True, "reasoning_content", True)),
+            ("readable nested text",
+             {"response_message": {"reasoning_details": [{"text": "because the cube is visible"}]}},
+             (True, "reasoning_details", True)),
+            ("absent", {"raw_response": "{}"}, (False, None, False)),
+            ("trace-flag only present spelling",
+             {"reasoning_present": True}, (True, None, False)),
+            ("trace-flag only response spelling",
+             {"response_reasoning_present": True}, (True, None, False)),
+            ("multi-key precedence",
+             {"response_message": {
+                 "reasoning_details": [{"type": "reasoning.encrypted", "data": blob}],
+                 "reasoning_content": "txt",
+             }},
+             (True, "reasoning_content", True)),
+            ("empty values",
+             {"response_message": {"reasoning_details": [], "reasoning_content": ""}},
+             (False, None, False)),
+            ("non-mapping string message",
+             {"response_message": "oops"}, (False, None, False)),
+            ("non-mapping None message",
+             {"response_message": None}, (False, None, False)),
+        ]
+        with tempfile.TemporaryDirectory() as tempdir:
+            artifacts = EpisodeArtifacts(Path(tempdir) / "episode", {"model_id": "fake"})
+            for _name, event, _expected in cases:
+                artifacts.record_model_event(1, event)
+            # Caller dict unmutated: shallow copy, no labels written back.
+            self.assertNotIn("reasoning_format", opaque_event)
+            self.assertNotIn("reasoning_readable", opaque_event)
+
+            all_rows = [json.loads(line) for line in (Path(tempdir) / "episode" / "events.jsonl").read_text().splitlines()]
+            rows = [row for row in all_rows if row["kind"] == "model_request"]
+            self.assertEqual(len(rows), len(cases))
+            for (name, _event, expected), row in zip(cases, rows):
+                with self.subTest(case=name):
+                    for key in ("reasoning_present", "reasoning_format", "reasoning_readable"):
+                        self.assertIn(key, row)
+                    self.assertEqual(
+                        (row["reasoning_present"], row["reasoning_format"], row["reasoning_readable"]),
+                        expected,
+                    )
+            # Labelling only: opaque payload still stored verbatim (no dedupe/ref).
+            self.assertEqual(
+                rows[0]["response_message"]["reasoning_details"][0]["data"], blob)
 
     def test_artifacts_accept_legacy_frame_without_auxiliary_frames(self):
         legacy = observation()
