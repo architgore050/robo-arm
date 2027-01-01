@@ -28,6 +28,7 @@ from roboarm.run_logging.chat_history import (
     reasoning_present,
     reasoning_readable,
 )
+from roboarm.run_logging.sanitize import redact_text, sanitize
 from roboarm.settings import (
     BASE_URL,
     MODEL,
@@ -60,7 +61,7 @@ def _json_default(value: Any) -> Any:
 
 
 def _write_json(path: Path, value: Any) -> None:
-    path.write_text(json.dumps(value, indent=2, sort_keys=True, default=_json_default) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(sanitize(value), indent=2, sort_keys=True, default=_json_default) + "\n", encoding="utf-8")
 
 
 def _git_revision() -> str | None:
@@ -169,7 +170,7 @@ class EpisodeArtifacts:
         self.directory = directory
         self.directory.mkdir(parents=True, exist_ok=False)
         self.events_path = self.directory / "events.jsonl"
-        self.manifest = dict(manifest)
+        self.manifest = sanitize(dict(manifest))
         _write_json(self.directory / "manifest.json", self.manifest)
         self._event_count = 0
         self._frame_turn: dict[int, int] = {}
@@ -183,7 +184,7 @@ class EpisodeArtifacts:
                  "recorded_at_utc": datetime.now(timezone.utc).isoformat(), **dict(payload)}
         self._event_count += 1
         with self.events_path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(event, sort_keys=True, default=_json_default) + "\n")
+            stream.write(json.dumps(sanitize(event), sort_keys=True, default=_json_default) + "\n")
 
     def record_observation(self, turn: int, observation: Any, *, stage: str = "pre_action") -> Path:
         """Save the exact RGB/depth/segmentation buffers and metadata."""
@@ -211,28 +212,19 @@ class EpisodeArtifacts:
         return sensor_path
 
     def record_model_event(self, turn: int | None, event: Mapping[str, Any]) -> None:
-        """Save sanitized model telemetry; authorization/session headers are forbidden.
+        """Save model telemetry with credential material redacted; never raises
+        for credential-shaped content (issue #58: ``_append_event`` sanitizes
+        the assembled event, so secret-keyed values persist only as
+        ``[REDACTED]`` and counters below read the original event).
 
         Reasoning labelling (issue #34): every recorded event carries
         ``reasoning_present``/``reasoning_format``/``reasoning_readable`` derived
-        from ``response_message`` via the run-logging chat-history helpers -- the
-        same names/semantics as run-logging chat + event rows. The reasoning
-        payload itself is stored verbatim (single copy in this artifact layout);
-        only its classification is added.
+        from the raw ``response_message`` via the run-logging chat-history
+        helpers -- the same names/semantics as run-logging chat + event rows --
+        before ``_append_event`` sanitizes the payload (labels included). The
+        reasoning payload itself is not replaced by a reference (single copy
+        in this artifact layout); only its classification is added.
         """
-        forbidden = {"authorization", "api_key", "openai_api_key", "session_id", "x-opencode-session"}
-        def unsafe(value: Any) -> bool:
-            if isinstance(value, Mapping):
-                for key, nested in value.items():
-                    name = str(key).lower()
-                    if name in forbidden or name == "headers" or unsafe(nested):
-                        return True
-            elif isinstance(value, (list, tuple)):
-                return any(unsafe(item) for item in value)
-            return False
-
-        if unsafe(event):
-            raise ValueError("model artifact must not contain credentials, session IDs, or request headers")
         self.model_requests += 1
         self.request_retries += max(0, int(event.get("retry_count", max(0, int(event.get("attempts", 1)) - 1))))
         attempt_records = event.get("attempt_records")
@@ -491,11 +483,12 @@ def run_live_matrix(
                     exception_outcome_kind = raw_outcome_kind if isinstance(raw_outcome_kind, str) else None
                     error_outcome = {"outcome_kind": exception_outcome_kind} if exception_outcome_kind else {}
                     if not continue_after_error:
-                        artifacts.finish(success=False, outcome=error_outcome, error=f"{type(exc).__name__}: {exc}",
+                        artifacts.finish(success=False, outcome=error_outcome,
+                                         error=redact_text(f"{type(exc).__name__}: {exc}"),
                                          wall_seconds=time.perf_counter() - episode_started)
                         raise
                     success = False
-                    error = f"{type(exc).__name__}: {exc}"
+                    error = redact_text(f"{type(exc).__name__}: {exc}")
                     artifacts.finish(success=False, outcome=error_outcome, error=error,
                                      wall_seconds=time.perf_counter() - episode_started)
                 distance = outcome.get("distance_cm") if isinstance(outcome, Mapping) else None

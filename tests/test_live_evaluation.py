@@ -50,6 +50,15 @@ def observation(frame_id=1, auxiliary_frames=()):
     return SimpleNamespace(frame=frame, objects=(obj,))
 
 
+def _all_artifact_text(root):
+    """Concatenated text of every .json/.jsonl under ``root`` (.npz excluded)."""
+    texts = []
+    for path in sorted(Path(root).rglob("*")):
+        if path.is_file() and path.suffix in (".json", ".jsonl"):
+            texts.append(path.read_text(encoding="utf-8"))
+    return "\n".join(texts)
+
+
 class LiveEvaluationTests(unittest.TestCase):
     def test_artifacts_store_sensor_arrays_and_sanitized_events(self):
         with tempfile.TemporaryDirectory() as tempdir:
@@ -67,8 +76,10 @@ class LiveEvaluationTests(unittest.TestCase):
             )
             saved = artifacts.record_observation(1, observation(auxiliary_frames=(wrist,)))
             artifacts.record_model_event(1, {"latency_s": .1, "raw_response": "{}", "usage": {"total_tokens": 9}})
-            with self.assertRaisesRegex(ValueError, "credentials"):
-                artifacts.record_model_event(2, {"request": {"headers": {"authorization": "secret"}}})
+            # Issue #58: credential-shaped events are sanitize-and-record
+            # (redacted), never rejected -- this replaces the former
+            # assertRaisesRegex(ValueError, "credentials") contract.
+            artifacts.record_model_event(2, {"request": {"headers": {"authorization": "Plant58Headers999zz"}}})
             artifacts.finish(success=True, outcome={"success": True})
 
             with np.load(saved) as arrays:
@@ -81,13 +92,21 @@ class LiveEvaluationTests(unittest.TestCase):
             summary = json.loads(saved.with_suffix(".json").read_text())
             self.assertEqual(summary["auxiliary_cameras"][0]["frame_id"], 7)
             event_rows = [json.loads(line) for line in (Path(tempdir) / "episode" / "events.jsonl").read_text().splitlines()]
-            self.assertEqual([row["kind"] for row in event_rows], ["observation", "model_request", "episode_end"])
-            model_row = next(row for row in event_rows if row["kind"] == "model_request")
+            self.assertEqual([row["kind"] for row in event_rows],
+                             ["observation", "model_request", "model_request", "episode_end"])
+            model_rows = [row for row in event_rows if row["kind"] == "model_request"]
+            model_row = model_rows[0]
             self.assertEqual(
                 (model_row["reasoning_present"], model_row["reasoning_format"], model_row["reasoning_readable"]),
                 (False, None, False),
             )
-            self.assertTrue((Path(tempdir) / "episode" / "result.json").is_file())
+            self.assertEqual(model_row["usage"]["total_tokens"], 9)
+            # The credential-shaped second event recorded redacted, and counts.
+            self.assertEqual(model_rows[1]["request"]["headers"], "[REDACTED]")
+            self.assertNotIn("Plant58Headers999zz",
+                             (Path(tempdir) / "episode" / "events.jsonl").read_text())
+            result = json.loads((Path(tempdir) / "episode" / "result.json").read_text())
+            self.assertEqual(result["model_requests"], 2)
 
     def test_model_event_reasoning_labelling(self):
         blob = "x" * 100
@@ -144,6 +163,184 @@ class LiveEvaluationTests(unittest.TestCase):
             # Labelling only: opaque payload still stored verbatim (no dedupe/ref).
             self.assertEqual(
                 rows[0]["response_message"]["reasoning_details"][0]["data"], blob)
+
+    def test_artifacts_redact_planted_secrets_in_every_file(self):
+        # Issue #58: every planted form (distinct sentinels, #32 table
+        # shapes) must be absent from every artifact file, while benign
+        # telemetry, counters, and #34 reasoning labels survive.
+        sentinels = {
+            "task_token": "Plant58Task111aa", "task_key": "Plant58Key222bb",
+            "obs": "Plant58Obs000jj", "basic": "Plant58Basic333cc",
+            "bearer": "Plant58Bearer444dd", "sk": "Plant58Sk555ee",
+            "userinfo": "Plant58User666ff", "urlparam": "Plant58Url777gg",
+            "note": "Plant58Note888hh", "json": "Plant58Json999ii",
+            "xapi": "Plant58Xapi111kk", "headers": "Plant58Hdr222ll",
+            "action": "Plant58Act333mm", "finish_user": "Plant58Fin444nn",
+            "finish_token": "Plant58Fin555oo", "outcome": "Plant58Out666pp",
+            "bearer2": "Plant58Bearer777qq",
+        }
+        planted_obs = observation()
+        planted_obs = SimpleNamespace(
+            frame=planted_obs.frame,
+            objects=(FakeObjectEstimate("blue-cube", f"token={sentinels['obs']}",
+                                        10., 20., 5., 5., .9, True, 5),))
+        with tempfile.TemporaryDirectory() as tempdir:
+            episode_dir = Path(tempdir) / "episode"
+            artifacts = EpisodeArtifacts(episode_dir, {
+                "model_id": "fake",
+                "task": f"pick token={sentinels['task_token']} api_key={sentinels['task_key']}",
+            })
+            # Stored manifest copy is sanitized, not just the written file.
+            self.assertNotIn(sentinels["task_token"], artifacts.manifest["task"])
+            self.assertIn("[REDACTED]", artifacts.manifest["task"])
+
+            artifacts.record_observation(1, planted_obs)
+            event = {
+                "raw_response": f"Authorization: Basic {sentinels['basic']}",
+                "note": f"note: api_key={sentinels['note']}",
+                "bearer_note": f"Bearer {sentinels['bearer']}",
+                "sk_note": f"sk-{sentinels['sk']}",
+                "link": f"https://user:{sentinels['userinfo']}@h.test/path?api_key={sentinels['urlparam']}",
+                "json_text": '{"api_key":"' + sentinels["json"] + '"}',
+                "nested": {"x-api-key": sentinels["xapi"]},
+                "headers": {"authorization": sentinels["headers"]},
+                "usage": {"total_tokens": 9},
+                "retry_count": 1,
+                "attempt_records": [{"outcome": "http_error", "status_code": 503}],
+                "response_message": {"reasoning_content": "I see the blue cube"},
+            }
+            artifacts.record_model_event(1, event)
+            artifacts.on_request({
+                "frame_id": 1, "attempts": 3, "retry_count": 2,
+                "raw_response": f"Bearer {sentinels['bearer2']}",
+                "response_message": {"reasoning_details": [
+                    {"type": "reasoning.encrypted", "data": "x" * 50}]},
+            })
+            artifacts.on_action_result(1, Action("gripper", state="closed"),
+                                       ActionResult(True, f"contact token={sentinels['action']}"))
+            artifacts.finish(
+                success=False,
+                error=f"RuntimeError: https://user:{sentinels['finish_user']}@h.test/ token={sentinels['finish_token']}",
+                outcome={"detail": f"api_key={sentinels['outcome']}"})
+
+            text = _all_artifact_text(episode_dir)
+            for name, sentinel in sentinels.items():
+                with self.subTest(sentinel=name):
+                    self.assertNotIn(sentinel, text)
+            self.assertIn("[REDACTED]", text)
+            # Caller event unmutated: sanitize/labels act on copies only.
+            self.assertIn(sentinels["basic"], event["raw_response"])
+
+            # Counters and retained attempt outcome read the original event.
+            self.assertEqual((artifacts.model_requests, artifacts.request_retries), (2, 3))
+            self.assertEqual(artifacts.last_attempt_outcome, "http_error")
+            result = json.loads((episode_dir / "result.json").read_text())
+            self.assertEqual((result["model_requests"], result["request_retries"],
+                              result["accepted_actions"]), (2, 3, 1))
+
+            # #34 labels still derived (on the raw message) and recorded
+            # post-sanitize; benign reasoning payloads/tokens preserved.
+            rows = [json.loads(line) for line in (episode_dir / "events.jsonl").read_text().splitlines()]
+            model_rows = [row for row in rows if row["kind"] == "model_request"]
+            self.assertEqual(
+                (model_rows[0]["reasoning_present"], model_rows[0]["reasoning_format"],
+                 model_rows[0]["reasoning_readable"]),
+                (True, "reasoning_content", True))
+            self.assertEqual(model_rows[0]["response_message"]["reasoning_content"],
+                             "I see the blue cube")
+            self.assertEqual(model_rows[0]["usage"]["total_tokens"], 9)
+            self.assertEqual(
+                (model_rows[1]["reasoning_present"], model_rows[1]["reasoning_format"],
+                 model_rows[1]["reasoning_readable"]),
+                (True, "reasoning_details", False))
+            self.assertEqual(model_rows[1]["response_message"]["reasoning_details"][0]["data"], "x" * 50)
+
+    def test_matrix_redacts_secrets_including_top_level_summary(self):
+        # Issue #58 end-to-end: secret-bearing task/error/outcome through
+        # run_live_matrix persist in no artifact file (incl. top-level
+        # summary.json) and not in the returned report error, while the
+        # runner still receives the raw task on the wire.
+        sentinels = {
+            "task": "Plant58MTask111aa", "obs": "Plant58MObs222bb",
+            "basic": "Plant58MBasic333cc", "bearer": "Plant58MBearer444dd",
+            "sk": "Plant58MSk555ee", "token": "Plant58MToken666ff",
+            "xapi": "Plant58MXapi777gg", "action": "Plant58MAct888hh",
+            "err_user": "Plant58MErr999ii", "err_token": "Plant58MErr000jj",
+        }
+        raw_task = f"same task token={sentinels['task']}"
+        seen_tasks = []
+
+        def episode_runner(**kwargs):
+            seen_tasks.append(kwargs["task"])
+            planted_obs = observation()
+            planted_obs = SimpleNamespace(
+                frame=planted_obs.frame,
+                objects=(FakeObjectEstimate("blue-cube", f"token={sentinels['obs']}",
+                                            10., 20., 5., 5., .9, True, 5),))
+            kwargs["on_observation"](1, planted_obs)
+            kwargs["on_request"]({
+                "frame_id": 1, "retry_count": 1, "attempts": 2,
+                "raw_response": (f"Authorization: Basic {sentinels['basic']} "
+                                 f"Bearer {sentinels['bearer']} sk-{sentinels['sk']}"),
+                "note": f"token={sentinels['token']}",
+                "nested": {"x-api-key": sentinels["xapi"]},
+                "response_message": {"reasoning_content": "I see the blue cube"},
+            })
+            kwargs["on_action_result"](1, Action("gripper", state="closed"),
+                                       ActionResult(True, f"contact token={sentinels['action']}"))
+            raise RuntimeError(
+                f"provider failed https://user:{sentinels['err_user']}@h.test/p "
+                f"token={sentinels['err_token']}")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            report = run_live_matrix(
+                models=("vision",), scenarios=("two_object_sort",), seeds=(0,),
+                artifact_root=tempdir, episode_runner=episode_runner,
+                task_factory=lambda scenario, seed: raw_task,
+                modality_by_model={"vision": "rgb+sensor_summary"},
+            )
+            self.assertEqual(seen_tasks, [raw_task])  # wire task unchanged
+            episode = report.episodes[0]
+            self.assertFalse(episode.success)
+            self.assertEqual((episode.model_requests, episode.request_retries), (1, 1))
+            self.assertTrue(episode.error.startswith("RuntimeError: provider failed"))
+            self.assertIn("[REDACTED]", episode.error)
+            for name, sentinel in sentinels.items():
+                with self.subTest(sentinel=name):
+                    self.assertNotIn(sentinel, episode.error)
+
+            self.assertTrue(next(Path(tempdir).rglob("summary.json")).is_file())
+            text = _all_artifact_text(tempdir)
+            for name, sentinel in sentinels.items():
+                with self.subTest(artifact_sentinel=name):
+                    self.assertNotIn(sentinel, text)
+            self.assertIn("[REDACTED]", text)
+            # Matrix report/termination still behave on the redacted error.
+            self.assertEqual(episode.termination, "episode_error")
+
+    def test_matrix_redacts_error_when_not_continuing_after_error(self):
+        # Issue #58 §2.6 second construction site: with
+        # continue_after_error=False the raw exception still propagates to
+        # the caller, but the recorded finish error is redacted.
+        sentinel = "Plant58NoCont111aa"
+
+        def episode_runner(**kwargs):
+            raise RuntimeError(f"provider failed token={sentinel}")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with self.assertRaisesRegex(RuntimeError, "provider failed"):
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0,),
+                    artifact_root=tempdir, episode_runner=episode_runner,
+                    task_factory=lambda scenario, seed: "same task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                    continue_after_error=False,
+                )
+            text = _all_artifact_text(tempdir)
+            self.assertNotIn(sentinel, text)
+            self.assertIn("[REDACTED]", text)
+            result = json.loads(next(Path(tempdir).rglob("result.json")).read_text())
+            self.assertIn("[REDACTED]", result["error"])
 
     def test_artifacts_accept_legacy_frame_without_auxiliary_frames(self):
         legacy = observation()
