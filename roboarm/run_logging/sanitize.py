@@ -165,7 +165,7 @@ _AUTH_SCHEME_WORDS = frozenset({
 })
 _SCHEME_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 _SCHEME_TAIL_RE = re.compile(
-    r"\s+(?P<payload>\[REDACTED\]|[^\s\"',;&<>\[\]\)}]+)"
+    r"\s+(?P<payload>\"[^\"]*\"|'[^']*'|\[REDACTED\]|[^\s\"',;&<>\[\]\)}]+)"
 )
 # Credential path segments (issues #127): the credential word must be a
 # whole `-`/`_`-separated component of the segment (exact, prefixed such
@@ -344,10 +344,22 @@ def _credential_assignment_replacement(
         ):
             tail = _SCHEME_TAIL_RE.match(text, effective_end)
             if tail is not None:
+                tail_end = tail.end()
+                if "=" in sep:
+                    # `&segment` continuation of the payload, mirroring
+                    # the plain-value extension below.
+                    while tail_end < len(text) and text[tail_end] == "&":
+                        segment = _AMP_SEGMENT_RE.match(text, tail_end + 1)
+                        if segment is None or (
+                            segment.end() < len(text)
+                            and text[segment.end()] == "="
+                        ):
+                            break
+                        tail_end = segment.end()
                 return (
                     f"{match.group('prefix')}{key}{match.group('kquote')}{sep}"
                     f"{full_value} {_REDACTED}",
-                    tail.end(),
+                    tail_end,
                 )
     # Strong anchors (`=` separator, quoted value) redact any non-empty
     # value; an unquoted colon needs a hyphenated header name or a
@@ -487,6 +499,14 @@ def _redact_long_credential_assignments(text: str) -> str:
                 tail = _SCHEME_TAIL_RE.match(text, effective_end)
                 if tail is not None:
                     scheme_tail_end = tail.end()
+            if scheme_tail_end is not None and sep == "=":
+                while scheme_tail_end < length and text[scheme_tail_end] == "&":
+                    segment = _AMP_SEGMENT_RE.match(text, scheme_tail_end + 1)
+                    if segment is None or (
+                        segment.end() < length and text[segment.end()] == "="
+                    ):
+                        break
+                    scheme_tail_end = segment.end()
             if scheme_tail_end is not None:
                 parts.append(text[copied_until:content_start])
                 parts.append(value)
