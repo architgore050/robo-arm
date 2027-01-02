@@ -155,6 +155,9 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
             Action("move", scene.goal_xy_cm[0], scene.goal_xy_cm[1], 15),
             # Held cube bottom sits ~(h-2) cm below the EE target plane, so the place
             # descent cannot go below z_cm = h without the cube striking the table.
+            # Residual (#250): this scripted path is not run-logged, so the
+            # inferred-height place descent below emits no estimate_as_fact
+            # event (see run_logging/provenance.py).
             Action("move", scene.goal_xy_cm[0], scene.goal_xy_cm[1], max(5.0, est_h)),
             Action("gripper", state="open"),
         )
