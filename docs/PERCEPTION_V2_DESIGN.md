@@ -1,7 +1,6 @@
 # Perception v2 Design: a research-backed replacement for the oracle-sensor pipeline
 
-- **Status:** Design only. No code in this document's PR. For owner review before any
-  implementation PR.
+- **Status:** Implemented in part (P0 + P1 receipt slice, PR #252); P2/P3 deferred (§8.2).
 - **Implementation note (2027-01-02):** P0 and the P1 receipt slice are implemented in the
   `agent/perception-v2` PR (session/providers/resolver/tracker/scoring association, intent
   receipt + annotated S# images, `perception_mode` settings/CLI/manifest threading, oracle

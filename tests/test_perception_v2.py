@@ -75,18 +75,21 @@ class ProviderContractTests(unittest.TestCase):
         from roboarm.perception_v2 import (
             DetectorProvider, FakeProvider, OracleProvider, RecordedProvider, provider_for_mode,
         )
-        self.assertIsInstance(provider_for_mode("oracle"), OracleProvider)
-        self.assertIsInstance(provider_for_mode("fake", fake_regions={}), FakeProvider)
+        oracle = provider_for_mode("oracle")
+        self.assertIsInstance(oracle, OracleProvider)
+        self.assertEqual(oracle.mode, "oracle")
+        fake = provider_for_mode("fake", fake_regions={})
+        self.assertIsInstance(fake, FakeProvider)
+        self.assertEqual(fake.mode, "fake")
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "rec.json")
             with open(path, "w") as fh:
                 json.dump({"primary": [], "wrist": []}, fh)
-            self.assertIsInstance(provider_for_mode("recorded", recorded_path=path), RecordedProvider)
-        for mode in ("oracle", "fake", "recorded"):
-            self.assertIsInstance(provider_for_mode(mode, fake_regions={}) if mode == "fake" else
-                                  provider_for_mode(mode) if mode == "oracle" else
-                                  provider_for_mode(mode, recorded_path=path) if False else
-                                  provider_for_mode("oracle"), DetectorProvider)
+            recorded = provider_for_mode("recorded", recorded_path=path)
+            self.assertIsInstance(recorded, RecordedProvider)
+            self.assertEqual(recorded.mode, "recorded")
+        for provider in (oracle, fake, recorded):
+            self.assertIsInstance(provider, DetectorProvider)
 
     def test_unimplemented_detector_tiers_raise_informatively(self):
         from roboarm.perception_v2 import provider_for_mode
@@ -105,7 +108,7 @@ class ProviderContractTests(unittest.TestCase):
         from roboarm.perception_v2 import provider_for_mode
         with mock.patch.dict(sys.modules, {"torch": None, "transformers": None}):
             with self.assertRaises(RuntimeError) as ctx:
-                provider_for_mode("groundingdino_sam2").detect(_frame(), None)
+                provider_for_mode("groundingdino_box").detect(_frame(), None)
             self.assertIn("requirements-perception", str(ctx.exception))
 
 
@@ -343,9 +346,10 @@ class AssociationTests(unittest.TestCase):
                           [(7, slice(5, 15), slice(5, 15)), (8, slice(5, 15), slice(15, 25))])
         result = associate_tracks_to_bodies(view)
         entry = result.for_track("S1")
-        self.assertIn(entry.method, ("centre", "unresolved"))
-        if entry.method == "centre":
-            self.assertEqual(entry.body_id, 7)
+        # IoU 0.5/0.5 margin 0 < 0.10 -> mask_iou rejected; centre fallback
+        # pins body 7 (1.0 cm away, next body 19 cm away, margin >= 2.0).
+        self.assertEqual(entry.method, "centre")
+        self.assertEqual(entry.body_id, 7)
 
     def test_occluded_track_unresolved(self):
         from roboarm.perception_v2 import associate_tracks_to_bodies
@@ -529,9 +533,19 @@ class IntentV2Tests(unittest.TestCase):
         self.assertNotIn("segmentation_id", summary_text)
         self.assertNotIn("PyBullet body", summary_text)
         self.assertIn('"bottom_cm"', summary_text)
-        self.assertIn('"perception_mode": "oracle"', summary_text.replace("fake", "oracle")) \
-            if False else self.assertIn('"perception_mode"', summary_text)
+        self.assertIn('"perception_mode": "fake"', summary_text)
         self.assertIn("S1", summary_text)
+        # #254: the v2 system prompt carries the full action schema.
+        system_prompt = captured["payload"]["messages"][0]["content"]
+        for phrase in ('{"kind":"move","x_cm":number,"y_cm":number,"z_cm":number}',
+                       '{"kind":"gripper","state":"open"|"closed"}',
+                       '{"actions":', '"x_cm":number', "1 to 5 actions",
+                       "Recovery mode: return exactly one action"):
+            if phrase.startswith("Recovery"):
+                continue  # only present under force_single; pinned separately below
+            self.assertIn(phrase, system_prompt)
+        from roboarm.intent import _v2_prompt
+        self.assertIn("Recovery mode: return exactly one action", _v2_prompt(force_single=True))
 
 
 class HarnessV2Tests(unittest.TestCase):
@@ -604,6 +618,260 @@ class EvaluationPinTests(unittest.TestCase):
         outcome = evaluate_scenario("two_object_sort", seed=0, variation_cm=0.0,
                                     perception_provider=OracleProvider())
         self.assertTrue(outcome.success, outcome.detail)
+
+
+class FixRoundTests(unittest.TestCase):
+    """Regression tests for PR #252 review issues #254-#268."""
+
+    def test_255_hover_target_not_suppressed_real_frame(self):
+        from roboarm.harness import _ee_xyz_cm
+        from roboarm.perception_v2 import OracleProvider, PerceptionQuery, PerceptionSession
+        scene = make_scenario("four_object_clutter", 0, 2.0)
+        sim = TableSim.from_scenario(scene)
+        try:
+            blue = next(o for o in sim.objects if o.color == "blue")
+            result = sim.execute(Action("move", blue.spawn_x_cm, blue.spawn_y_cm, 20.0))
+            self.assertTrue(result.accepted, result.detail)
+            ee = _ee_xyz_cm(sim)
+            self.assertIsNotNone(ee)
+            session = PerceptionSession(OracleProvider())
+            session.update_ego_motion(gripper_closed=False, ee_xy_cm=ee[:2], ee_z_cm=ee[2])
+            obs = session.perceive(sim.capture(), PerceptionQuery("move blue cube"))
+            labels = [o.color_attr for o in obs.objects]
+            self.assertIn("blue", labels)
+            self.assertEqual(obs.diagnostics["robot_suspect_count"], 0)
+        finally:
+            sim.close()
+
+    def test_255_high_centred_region_still_suppressed(self):
+        from roboarm.perception_v2 import FakeProvider, PerceptionQuery, PerceptionSession, Region
+        # Identity-camera region centred under EE whose top (97 cm synthetic
+        # height) rides ABOVE the EE plane (10 cm) -> robot-plausible, suppressed.
+        frame = _frame(((5, slice(15, 25), slice(15, 25), _BLUE),))
+        regions = {"primary": (Region("blue cube", 0.9, _mask(slice(15, 25), slice(15, 25))),), "wrist": ()}
+        session = PerceptionSession(FakeProvider(regions))
+        session.update_ego_motion(gripper_closed=False, ee_xy_cm=(0.0, 0.0), ee_z_cm=10.0)
+        obs = session.perceive(frame, PerceptionQuery(""))
+        self.assertEqual(obs.diagnostics["robot_suspect_count"], 1)
+        self.assertEqual(obs.objects, ())
+
+    def test_256_wrist_only_no_primary_chip(self):
+        from roboarm.perception_v2 import FakeProvider, PerceptionQuery, PerceptionSession, Region
+        wrist = _frame(frame_id=2)
+        primary = _frame(auxiliary_frames=(wrist,))
+        wmask = np.zeros((40, 40), bool); wmask[5:15, 25:35] = True
+        regions = {"primary": (), "wrist": (Region("blue cube", 0.9, wmask),)}
+        session = PerceptionSession(FakeProvider(regions))
+        obs = session.perceive(primary, PerceptionQuery(""))
+        self.assertEqual(obs.objects[0].source_frame, "wrist")
+        ann_primary = next(a for a in obs.annotated_frames if a.view == "primary").rgb
+        ann_wrist = next(a for a in obs.annotated_frames if a.view == "wrist").rgb
+        yellow_chip = np.array([255, 220, 0])
+        self.assertFalse(bool((np.asarray(ann_primary) == yellow_chip).all(axis=-1).any()),
+                         "primary image must not carry a wrist-sourced S# chip")
+        self.assertTrue(bool((np.asarray(ann_wrist) == yellow_chip).all(axis=-1).any()),
+                        "wrist image must carry the S# chip")
+
+    def test_257_manifest_mode_from_provider(self):
+        from roboarm.harness import _manifest_perception_mode
+        from roboarm.perception_v2 import FakeProvider, OracleProvider
+        self.assertEqual(_manifest_perception_mode("fake", OracleProvider()), "oracle")
+        self.assertEqual(_manifest_perception_mode(None, OracleProvider()), "oracle")
+        self.assertEqual(_manifest_perception_mode("sam3", None), "sam3")
+        self.assertEqual(_manifest_perception_mode("oracle", OracleProvider()), "oracle")
+        # Provider wins in both directions (never the requested setting).
+        self.assertEqual(_manifest_perception_mode("oracle", FakeProvider()), "fake")
+        self.assertEqual(_manifest_perception_mode(None, FakeProvider()), "fake")
+
+    def test_257_manifest_file_stamps_provider_mode(self):
+        import json as _json
+        from pathlib import Path as _P
+        from roboarm.harness import run_episode
+        from roboarm.perception_v2 import OracleProvider
+
+        def fake_choose(task, observation, history=(), **kw):
+            return (Action("move", 30.0, 30.0, 20.0),)
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test-key",
+                                              "ROBOARM_PERCEPTION_MODE": "sam3"}):
+                with mock.patch("roboarm.harness.choose_actions", fake_choose):
+                    with self.assertRaises(RuntimeError):
+                        run_episode("move blue", scenario="two_object_sort", seed=0, max_turns=1,
+                                    sim_factory=lambda s, gui=False: TableSim.from_scenario(s, gui=gui),
+                                    perception_provider=OracleProvider(), artifact_dir=td)
+            manifest = _json.loads(next(_P(td).rglob("manifest.json")).read_text())
+            self.assertEqual(manifest["perception_mode"], "oracle")
+
+    def test_258_article_prefixed_superlatives(self):
+        from roboarm.perception_v2 import FakeProvider, PerceptionQuery, PerceptionSession, Region
+        frame = _frame(((5, slice(5, 15), slice(5, 12), _BLUE), (6, slice(5, 15), slice(25, 35), _RED)))
+        regions = {"primary": (
+            Region("blue cube", 0.9, _mask(slice(5, 15), slice(5, 12)), color_attr="blue"),
+            Region("red cube", 0.9, _mask(slice(5, 15), slice(25, 35)), color_attr="red"),
+        ), "wrist": ()}
+        session = PerceptionSession(FakeProvider(regions))
+        session.perceive(frame, PerceptionQuery(""))
+        leftmost = session.resolve("the leftmost cube")
+        self.assertIsNotNone(leftmost.id)
+        self.assertEqual(leftmost.rule_fired, "superlative:leftmost")
+        tallest = session.resolve("the tallest cube")
+        self.assertIsNotNone(tallest.id)
+        self.assertEqual(tallest.rule_fired, "superlative:tallest")
+
+    def test_259_spike_gate_distinct_slices_and_rows(self):
+        from roboarm.perception_v2 import spike_gate_report
+        empty = spike_gate_report({})
+        for row in ("recall_catalog", "recall_probe", "precision", "centre_median",
+                    "height_p90_noise_sigma1", "identity_switches_max", "resolver_correct_rate"):
+            self.assertIn(row, empty, row)
+            self.assertFalse(empty[row]["measured"], row)
+        # Legacy single recall feeds the catalog row only, never the probe row.
+        legacy = spike_gate_report({"recall": 0.95})
+        self.assertTrue(legacy["recall_catalog"]["pass"])
+        self.assertFalse(legacy["recall_probe"]["measured"])
+        distinct = spike_gate_report({"recall_catalog": 0.95, "recall_probe": 0.5,
+                                      "height_noise_p90_cm": 3.0, "identity_switches_max": 1,
+                                      "resolver_correct_rate": 0.95})
+        self.assertTrue(distinct["recall_catalog"]["pass"])
+        self.assertFalse(distinct["recall_probe"]["pass"])
+        self.assertFalse(distinct["height_p90_noise_sigma1"]["pass"])  # 3.0 > 2.5
+        self.assertTrue(distinct["identity_switches_max"]["pass"])
+        self.assertTrue(distinct["resolver_correct_rate"]["pass"])
+
+    def test_261_prompt_set_and_mode_name(self):
+        from roboarm.perception_v2 import PerceptionQuery, _prompt_set, provider_for_mode
+        prompts = _prompt_set(PerceptionQuery(task_text="move the blue cube to x=54 cm, y=8 cm"))
+        self.assertIn("blue cube", prompts)
+        self.assertNotIn("move", prompts)
+        self.assertNotIn("the", prompts)
+        self.assertEqual(provider_for_mode("groundingdino_box").name, "groundingdino_box")
+        with self.assertRaises(ValueError):
+            provider_for_mode("groundingdino_sam2")
+
+    def test_262_unknown_relevance_bypass_and_resolver_overflow(self):
+        from roboarm.perception_v2 import FakeProvider, PerceptionQuery, PerceptionSession, Region
+        frame = _frame()
+        def reg(colour, score, cols):
+            return Region("unknown", score, _mask(slice(0, 4), cols), color_attr=colour)
+        regions = {"primary": (reg("grey", 0.9, slice(0, 4)), reg("grey", 0.8, slice(4, 8)),
+                               reg("purple", 0.1, slice(8, 12))), "wrist": ()}
+        session = PerceptionSession(FakeProvider(regions), unknown_display_cap=1)
+        obs = session.perceive(frame, PerceptionQuery(task_text="move the purple object"))
+        shown_colours = [o.color_attr for o in obs.objects if o.label == "unknown"]
+        self.assertIn("purple", shown_colours)  # relevance bypasses the cap=1
+        # Resolver searches all tracks: overflow purple resolves even when
+        # the perceive query did not make it relevant.
+        session2 = PerceptionSession(FakeProvider(regions), unknown_display_cap=1)
+        obs2 = session2.perceive(frame, PerceptionQuery(task_text="move something"))
+        overflow_ids = obs2.diagnostics["unknown_overflow_ids"]
+        self.assertTrue(overflow_ids)
+        resolved = session2.resolve("purple")
+        self.assertIsNotNone(resolved.id)
+        self.assertIn(resolved.id, overflow_ids)
+
+    def test_263_mixed_units_workspace_frame(self):
+        from roboarm.perception_v2 import FakeProvider, PerceptionQuery, PerceptionSession, Region
+        wrist = _frame(frame_id=2)
+        primary = _frame(((5, slice(5, 15), slice(5, 15), _BLUE),), auxiliary_frames=(wrist,))
+        regions = {"primary": (Region("blue cube", 0.9, _mask(slice(5, 15), slice(5, 15)), color_attr="blue"),),
+                   "wrist": (Region("red cube", 0.9, _mask(slice(5, 15), slice(25, 35)), color_attr="red"),)}
+        session = PerceptionSession(FakeProvider(regions))
+        obs = session.perceive(primary, PerceptionQuery(""))
+        lr = [r for r in obs.relations if r.predicate in ("left_of", "right_of")]
+        self.assertTrue(lr)
+        for r in lr:
+            self.assertEqual(r.frame, "workspace")
+            pair = {r.subject_id, r.object_id}
+            centres = {o.id: o.workspace_cm for o in obs.objects}
+            (x1, y1), (x2, y2) = centres[r.subject_id], centres[r.object_id]
+            self.assertAlmostEqual(r.delta_cm, ((x1 - x2) ** 2 + (y1 - y2) ** 2) ** 0.5)
+
+    def test_264_spawn_fallback_and_omission(self):
+        from roboarm.harness import _v2_resolved_body
+        from roboarm.perception_v2 import FakeProvider, PerceptionQuery, PerceptionSession, Region
+        from types import SimpleNamespace
+
+        class FakeSim:
+            def __init__(self, objects):
+                self.objects = objects
+
+        frame = _frame(((5, slice(5, 15), slice(5, 15), _BLUE),))
+        regions = {"primary": (Region("blue cube", 0.9, _mask(slice(5, 15), slice(5, 15))),), "wrist": ()}
+        session = PerceptionSession(FakeProvider(regions))
+        obs = session.perceive(frame, PerceptionQuery(""))
+        centre = obs.objects[0].workspace_cm
+        # No get_body_pose; spawn centre at the track centre -> centre fallback
+        # resolves (IoU masks are seg-0 synthetic, association uses centres).
+        sim = FakeSim([SimpleNamespace(body_id=42, spawn_x_cm=centre[0], spawn_y_cm=centre[1])])
+        self.assertEqual(_v2_resolved_body(session, sim, "S1"), 42)
+        # No centre information at all -> body omitted, unresolved (no phantom).
+        sim2 = FakeSim([SimpleNamespace(body_id=43)])
+        self.assertIsNone(_v2_resolved_body(session, sim2, "S1"))
+
+    def test_265_two_auxiliary_views(self):
+        from roboarm.perception_v2 import FakeProvider, PerceptionQuery, PerceptionSession, Region
+        wrists = (_frame(frame_id=2), _frame(frame_id=3))
+        primary = _frame(auxiliary_frames=wrists)
+        regions = {"primary": (),
+                   "wrist": (Region("blue cube", 0.9, _mask(slice(5, 15), slice(5, 15))),),
+                   "wrist1": (Region("red cube", 0.9, _mask(slice(5, 15), slice(25, 35))),)}
+        session = PerceptionSession(FakeProvider(regions))
+        obs = session.perceive(primary, PerceptionQuery(""))
+        self.assertEqual(len(obs.objects), 2)
+        view = session.scoring_view()
+        self.assertIn("wrist1", view.internal_masks["S2"])
+        self.assertIn("wrist", view.internal_masks["S1"])
+        self.assertEqual([a.view for a in obs.annotated_frames], ["primary", "wrist", "wrist1"])
+
+    def test_268_coded_handle_oracle(self):
+        from roboarm.perception_v2 import OracleProvider, PerceptionQuery, PerceptionSession
+        identity = tuple(np.eye(4).flatten(order="F").tolist())
+        cam = CameraInfo(40, 40, 0.01, 2.0, identity, identity, (0, 0, 1), (0, 0, 0), 60.0, 0.0, (0.0, 0.0),
+                         segmentation_scheme="coded_handle",
+                         instance_colors=((7, "blue"), (9, "red")))
+        seg = np.zeros((40, 40), dtype=np.int32); seg[5:15, 5:15] = 7; seg[5:15, 25:35] = 9; seg[25:30, 5:10] = 99
+        frame = CameraFrame(1, 1.0, np.full((40, 40, 3), 128, np.uint8),
+                            np.full((40, 40), 0.5, np.float32), seg, cam)
+        regions = OracleProvider().detect(frame, PerceptionQuery(""), "primary")
+        self.assertEqual([r.oracle_segmentation_id for r in regions], [7, 9])
+        self.assertEqual([r.color_attr for r in regions], ["blue", "red"])
+        obs = PerceptionSession(OracleProvider()).perceive(frame, PerceptionQuery(""))
+        self.assertEqual(len(obs.objects), 2)
+
+    def test_260_variant_stamps_and_withheld_grasp(self):
+        import pybullet as p
+        from roboarm.evaluation import evaluate_scenario
+        from roboarm.perception_v2 import OracleProvider
+        oracle_outcome = evaluate_scenario("two_object_sort", seed=0, variation_cm=0.0,
+                                           perception_mode="oracle")
+        self.assertEqual(oracle_outcome.perception_variant, "scripted-oracle-identity")
+        self.assertEqual(oracle_outcome.perception_mode, "oracle")
+        receipt_outcome = evaluate_scenario("two_object_sort", seed=0, variation_cm=0.0,
+                                            perception_provider=OracleProvider())
+        self.assertEqual(receipt_outcome.perception_variant, "scripted-receipt-identity")
+        self.assertEqual(receipt_outcome.perception_mode, "oracle")
+        self.assertTrue(receipt_outcome.success, receipt_outcome.detail)
+
+        def stacking_factory(scene, gui=False):
+            # Design §7.1 stacked probe: blue (target, h5) onto green (h8).
+            sim = TableSim.from_scenario(scene, gui=gui)
+            target = next(o for o in sim.objects if o.color == "blue")
+            other = next(o for o in sim.objects if o.color == "green")
+            opos, _q = sim.get_body_pose(other.body_id)
+            p.resetBasePositionAndOrientation(target.body_id, (opos[0], opos[1], opos[2] + 0.065),
+                                              (0, 0, 0, 1), physicsClientId=sim.client)
+            for _ in range(240):
+                p.stepSimulation(physicsClientId=sim.client)
+            return sim
+
+        withheld = evaluate_scenario("four_object_clutter", seed=0, variation_cm=2.0,
+                                     sim_factory=stacking_factory,
+                                     perception_provider=OracleProvider())
+        self.assertFalse(withheld.success)
+        self.assertEqual(withheld.perception_variant, "scripted-receipt-identity")
+        self.assertIn("withheld by eligibility", withheld.detail)
+        self.assertEqual(withheld.action_count, 0)
 
 
 if __name__ == "__main__":
