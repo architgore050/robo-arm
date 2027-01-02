@@ -588,6 +588,89 @@ class RunArtifactsTests(unittest.TestCase):
                 with self.subTest(text=text):
                     self.assertEqual(sanitize(text), text)
 
+    def test_sanitize_issue204_grouped_residuals(self):
+        # Issue #204 (PR #202 grouped residuals), dispositioned per
+        # sub-item. FIXED here: (1) literal `@` inside the password --
+        # the password scan now settles on the last `@` in the host
+        # segment (it cannot cross `/`, so path/query `@`s and ports
+        # stay safe); (3) Digest semicolon separators and
+        # single-quoted/bracketed parameter values, in both the
+        # exact-key and assignment-tail scanners; (5) `&` scheme-tail
+        # continuations after colon separators (primary and >64-char
+        # rescue alike; `&ok=1` boundaries stay intact); (6) escaped
+        # quotes inside a quoted scheme payload. PINNED accepted
+        # bounds: (2) digit-starting schemes are not valid RFC 3986
+        # schemes (ALPHA first) at any length, and (4) scheme-tail
+        # comma/semicolon tails are list/cookie separators, cut
+        # exactly like the plain-value delimiter bound (#127).
+        planted = "planted-value-12345"
+        digit_start_scheme = "1a" + "1" * 40 + f"://user:{planted}@h.test/p"
+        redacted_forms = [
+            (f"https://user:pa@{planted}@h.test/p",
+             "https://user:[REDACTED]@h.test/p"),
+            ("a" + "1" * 32 + f"://user:pa@{planted}@h.test/p",
+             "a" + "1" * 32 + "://user:[REDACTED]@h.test/p"),
+            ('Authorization: Digest username="u"; response="fake12345"',
+             "Authorization: Digest [REDACTED]"),
+            ("Authorization: Digest username='u', response='fake12345'",
+             "Authorization: Digest [REDACTED]"),
+            ("Authorization: Digest response=[fake12345]",
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Digest username="u"; response="{planted}"',
+             "token=Digest [REDACTED]"),
+            (f"token=Digest username='u'; response=[{planted}]",
+             "token=Digest [REDACTED]"),
+            ("authorization" + "a" * 60 + f": Basic {planted}&tailfake123",
+             "authorization" + "a" * 60 + ": Basic [REDACTED]"),
+            (f"token: Basic {planted}&tailfake123",
+             "token: Basic [REDACTED]"),
+            (f'token=Basic "ab\\"{planted}"', "token=Basic [REDACTED]"),
+            (f"token=Basic {planted}&ok=1", "token=Basic [REDACTED]&ok=1"),
+            (f"token=Basic {planted}, other",
+             "token=Basic [REDACTED], other"),
+            ("https://user:pass@h.test/p@x",
+             "https://user:[REDACTED]@h.test/p@x"),
+        ]
+        preserved = [
+            "https://user@h.test/",
+            "https://user@h.test:8080/path",
+        ]
+        # Accepted bounds (#204 items 2 and 4), pinned exactly.
+        accepted_bounds = [
+            (digit_start_scheme, digit_start_scheme),
+            (f"token=Basic {planted},tail", "token=Basic [REDACTED],tail"),
+            (f"token=Basic {planted};tail", "token=Basic [REDACTED];tail"),
+            (f"Authorization: Basic {planted},tail",
+             "Authorization: Basic [REDACTED],tail"),
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in redacted_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text in preserved:
+                with self.subTest(text=text):
+                    self.assertEqual(sanitize(text), text)
+            for text, expected in accepted_bounds:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            # The greedy last-`@` password scan must stay linear on
+            # long no-`@` runs and repeated password-`@` URLs.
+            timing_cases = [
+                "https://user:" + "p" * 100000,
+                ("https://user:pa@" + planted + "@h.test/p ") * 2000,
+            ]
+            for text in timing_cases:
+                with self.subTest(length=len(text)):
+                    start = time.perf_counter()
+                    cleaned = sanitize(text)
+                    self.assertLess(time.perf_counter() - start, 1.0)
+                    self.assertNotIn(planted, cleaned)
+
     def test_sanitize_issue181_probes_are_linear(self):
         # Issue #181 timing: literal-`@` usernames, digit-heavy schemes,
         # and scheme-word tails must not reintroduce quadratic scans

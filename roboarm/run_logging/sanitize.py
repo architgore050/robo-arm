@@ -140,10 +140,12 @@ _AUTHORIZATION_RE = re.compile(
     # `name=value` parameter list (quoted or bare values, comma/space
     # separated) is consumed as the payload, so a trailing
     # `response="<fake>"` cannot strand past the first token.
+    # Semicolon separators and single-quoted/bracketed parameter
+    # values are consumed whole too (#204 item 3).
     r"(?:(?P<dscheme>Digest)\s+"
     r"(?P<dparams>(?:[A-Za-z][A-Za-z0-9_-]*="
-    r"(?:\"[^\"]*\"|\[REDACTED\]|[^\s,;\"'<>\[\]\)}]+)"
-    r"(?:\s*,\s*|\s+)?)+)"
+    r"(?:\"[^\"]*\"|'[^']*'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+)"
+    r"(?:\s*[,;]\s*|\s+)?)+)"
     r"|(?:(?P<scheme>[A-Za-z][A-Za-z0-9_-]*)\s+)?"
     # The [REDACTED] alternative keeps an already-redacted scheme+payload
     # (Authorization=Basic [REDACTED]) a fixed point instead of letting
@@ -154,8 +156,8 @@ _AUTHORIZATION_RE = re.compile(
 # (padded authorization keys, `token=Digest ...`; issue #181 extends the
 # assignment scanner to consume it -- see _SCHEME_TAIL_RE there).
 _DIGEST_PARAMS_TAIL_RE = re.compile(
-    r"(?:(?:\s*,\s*|\s+)[A-Za-z][A-Za-z0-9_-]*="
-    r"(?:\"[^\"]*\"|\[REDACTED\]|[^\s,;\"'<>\[\]\)}]+))+"
+    r"(?:(?:\s*[,;]\s*|\s+)[A-Za-z][A-Za-z0-9_-]*="
+    r"(?:\"[^\"]*\"|'[^']*'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+))+"
 )
 # Scheme is bounded (issue #124); username is delimiter-bounded only
 # (issue #133): a username scan can only start after a <=32-char scheme
@@ -165,13 +167,19 @@ _DIGEST_PARAMS_TAIL_RE = re.compile(
 # The username class also admits `@` (issue #181): last-`@` parsers read
 # `user@corp.example.com:<fake>@h` as userinfo `user@corp.example.com`,
 # so the scan must be able to cross the literal `@` to reach the
-# `:`password separator; the password class still stops at the first
-# `@` after it, and a port (`user@h:8080/path`, no trailing `@`) or a
-# bare `user@h/` stays preserved because no `@` follows the password.
+# `:`password separator. The password class likewise admits `@`
+# (#204 item 1): it stops at the first `/`, `?`, `#`, or `:` after the
+# password separator, so the greedy scan settles on the LAST `@` in the
+# host segment (`user:pa@<fake>@h.test/p` redacts `pa@<fake>` whole) --
+# the same last-`@` delimiter semantics, and a path/query `@`
+# (`user:pass@h.test/p@x`) can never be reached because the password
+# class cannot cross `/`. A port (`user@h:8080/path`, no trailing `@`)
+# or a bare `user@h/` stays preserved because no `@` follows the
+# password within the host segment.
 _URL_USERINFO_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s/:\"'<>]+:)([^\s/@\"'<>]+)(@)"
+    r"([A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s/:\"'<>]+:)([^\s/:\"'<>?#]+)(@)"
 )
-_USERINFO_TAIL_RE = re.compile(r"[^\s/:\"'<>]+:(?P<pw>[^\s/@\"'<>]+)@")
+_USERINFO_TAIL_RE = re.compile(r"[^\s/:\"'<>]+:(?P<pw>[^\s/:\"'<>?#]+)@")
 _SCHEME_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-"
 )
@@ -188,8 +196,17 @@ _AUTH_SCHEME_WORDS = frozenset({
     "token", "aws4-hmac-sha256",
 })
 _SCHEME_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+# Quoted scheme payloads are escape-aware (#204 item 6): `\"` inside
+# the quotes does not end the payload, so `Basic "ab\"<fake>"` is
+# consumed whole. (The assignment quoted-value escaped-quote bound
+# documented on _CREDENTIAL_ASSIGNMENT_RE is a separate path and
+# stays as pinned.) Bare payloads stop at `,`/`;` (#204 item 4,
+# accepted bound): they are list/cookie separators, consistent with
+# the plain-value delimiter bound -- only immediate `&segment`
+# continuations are consumed (see _extend_scheme_tail).
 _SCHEME_TAIL_RE = re.compile(
-    r"\s+(?P<payload>\"[^\"]*\"|'[^']*'|\[REDACTED\]|[^\s\"',;&<>\[\]\)}]+)"
+    r"\s+(?P<payload>\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'"
+    r"|\[REDACTED\]|[^\s\"',;&<>\[\]\)}]+)"
 )
 # Credential path segments (issues #127): the credential word must be a
 # whole `-`/`_`-separated component of the segment (exact, prefixed such
@@ -308,6 +325,27 @@ def _redact_bare_token(match: re.Match) -> str:
     return match.group(0)
 
 
+def _extend_scheme_tail(text: str, end: int) -> int:
+    """Extend a scheme payload over immediate ``&segment`` continuations.
+
+    A following ``&segment`` with no ``=`` before the next delimiter is
+    a payload continuation, not a new URL parameter (``&ok=1`` keeps
+    its boundary). Applies regardless of the assignment separator
+    (#204 item 5: the rescue scanner's colon form leaked ``&tail``
+    because the extension was ``=``-only there, and the primary
+    scanner's colon form likewise). ``,``/``;`` continuations are NOT
+    consumed -- accepted bound, see _SCHEME_TAIL_RE.
+    """
+    while end < len(text) and text[end] == "&":
+        segment = _AMP_SEGMENT_RE.match(text, end + 1)
+        if segment is None or (
+            segment.end() < len(text) and text[segment.end()] == "="
+        ):
+            break
+        end = segment.end()
+    return end
+
+
 def _credential_assignment_replacement(
     match: re.Match, text: str,
 ) -> tuple[str | None, int]:
@@ -395,18 +433,7 @@ def _credential_assignment_replacement(
                 or "=" in sep
                 or _scheme_payload_is_shaped(tail.group("payload"))
             ):
-                tail_end = tail.end()
-                if "=" in sep:
-                    # `&segment` continuation of the payload, mirroring
-                    # the plain-value extension below.
-                    while tail_end < len(text) and text[tail_end] == "&":
-                        segment = _AMP_SEGMENT_RE.match(text, tail_end + 1)
-                        if segment is None or (
-                            segment.end() < len(text)
-                            and text[segment.end()] == "="
-                        ):
-                            break
-                        tail_end = segment.end()
+                tail_end = _extend_scheme_tail(text, tail.end())
                 return (
                     f"{match.group('prefix')}{key}{match.group('kquote')}{sep}"
                     f"{full_value} {_REDACTED}",
@@ -556,14 +583,8 @@ def _redact_long_credential_assignments(text: str) -> str:
                     or _scheme_payload_is_shaped(tail.group("payload"))
                 ):
                     scheme_tail_end = tail.end()
-            if scheme_tail_end is not None and sep == "=":
-                while scheme_tail_end < length and text[scheme_tail_end] == "&":
-                    segment = _AMP_SEGMENT_RE.match(text, scheme_tail_end + 1)
-                    if segment is None or (
-                        segment.end() < length and text[segment.end()] == "="
-                    ):
-                        break
-                    scheme_tail_end = segment.end()
+            if scheme_tail_end is not None:
+                scheme_tail_end = _extend_scheme_tail(text, scheme_tail_end)
             if scheme_tail_end is not None:
                 parts.append(text[copied_until:content_start])
                 parts.append(value)
@@ -618,6 +639,11 @@ def _redact_long_scheme_userinfo(text: str) -> str:
     delimits them, so total work stays linear even on adversarial
     500KB inputs -- then matches the userinfo tail forward. Schemes of
     <=32 chars are left to the primary regex, which runs first.
+
+    Digit-starting scheme runs (``1a111...://...``) are an accepted
+    bound (#204 item 2, pinned in tests): they are not valid RFC 3986
+    schemes (which must start with ALPHA), and the primary regex
+    imposes the same alphabetic start at every length.
     """
     parts: list[str] = []
     copied_until = 0
