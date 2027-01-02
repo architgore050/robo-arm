@@ -621,11 +621,11 @@ def _object_payload(obj) -> dict:
     return {name: getattr(obj, name, None) for name in fields}
 
 
-def _ee_xy_cm(sim) -> tuple[float, float] | None:
-    """End-effector xy in workspace cm from harness-side kinematics, or None.
+def _ee_xyz_cm(sim) -> tuple[float, float, float] | None:
+    """End-effector (x, y, z-above-table) in workspace cm, or None.
 
-    Guarded: simulators without a ``state()`` EE report yield ``None`` and
-    the session simply runs without ego-motion prediction.
+    Guarded: simulators without a ``read_state()`` EE report yield ``None``
+    and the session simply runs without ego-motion prediction.
     """
     try:
         read_state = getattr(sim, "read_state", None) or getattr(sim, "state", None)
@@ -637,9 +637,29 @@ def _ee_xy_cm(sim) -> tuple[float, float] | None:
         return None
     try:
         return ((float(ee[0]) - WORKSPACE_ORIGIN_M[0]) * 100.0,
-                (float(ee[1]) - WORKSPACE_ORIGIN_M[1]) * 100.0)
+                (float(ee[1]) - WORKSPACE_ORIGIN_M[1]) * 100.0,
+                (float(ee[2]) - TABLE_Z_M) * 100.0)
     except (TypeError, ValueError, IndexError):
         return None
+
+
+def _ee_xy_cm(sim) -> tuple[float, float] | None:
+    xyz = _ee_xyz_cm(sim)
+    return xyz[:2] if xyz is not None else None
+
+
+def _manifest_perception_mode(perception_mode, perception_provider) -> str:
+    """Mode stamped on the run manifest (#257): the provider actually used.
+
+    An injected provider's own ``mode`` always wins over the requested
+    setting (a test double manifests its true mode, never the caller's
+    guess); without injection, the settings-resolved mode stands.
+    """
+    if perception_provider is None:
+        return perception_mode
+    return getattr(perception_provider, "mode", None) \
+        or getattr(perception_provider, "name", None) \
+        or perception_mode
 
 
 def _v2_resolved_body(session, sim, track_id: str) -> int | None:
@@ -664,8 +684,18 @@ def _v2_resolved_body(session, sim, track_id: str) -> int | None:
             except Exception:
                 centre = None
         if centre is None:
-            x_cm, y_cm = getattr(obj, "x_cm", None), getattr(obj, "y_cm", None)
-            centre = (float(x_cm), float(y_cm)) if x_cm is not None and y_cm is not None else (0.0, 0.0)
+            # Spawn fallback (#264): real SimObject fields are spawn_x_cm/
+            # spawn_y_cm. With no usable centre, OMIT the body (its tracks
+            # resolve unresolved) — never invent a phantom (0, 0) centre.
+            x_cm = getattr(obj, "x_cm", None)
+            if x_cm is None:
+                x_cm = getattr(obj, "spawn_x_cm", None)
+            y_cm = getattr(obj, "y_cm", None)
+            if y_cm is None:
+                y_cm = getattr(obj, "spawn_y_cm", None)
+            if x_cm is None or y_cm is None:
+                continue
+            centre = (float(x_cm), float(y_cm))
         centres[body_id] = centre
     view = _replace(session.scoring_view(), sim_body_centres=centres)
     return associate_tracks_to_bodies(view).body_for(track_id)
@@ -830,6 +860,10 @@ def run_episode(
     # keeps this loop on the exact v1 perceive() path).
     selected_perception_mode = (perception_mode if perception_mode is not None
                                 else resolve_perception_mode())
+    # Manifest stamp follows the provider actually used (#257).
+    manifest_perception_mode = _manifest_perception_mode(
+        perception_mode if perception_provider is not None else selected_perception_mode,
+        perception_provider)
 
     episode_started = time.perf_counter()
     scene = make_scenario(scenario, seed, variation_cm)
@@ -853,7 +887,7 @@ def run_episode(
                 target_id=scene.target_id,
                 goal_xy_cm=scene.goal_xy_cm,
                 sim_backend=backend,
-                perception_mode=selected_perception_mode,
+                perception_mode=manifest_perception_mode,
             )
         except Exception as exc:
             print(f"warning: run artifact logging disabled for {artifact_dir}: {exc}")
@@ -1127,9 +1161,11 @@ def run_episode(
             started = time.perf_counter()
             phase = time.perf_counter()
             if perception_session is not None:
+                _ee_xyz = _ee_xyz_cm(sim)
                 perception_session.update_ego_motion(
                     gripper_closed=getattr(sim, "held", None) is not None,
-                    ee_xy_cm=_ee_xy_cm(sim))
+                    ee_xy_cm=_ee_xyz[:2] if _ee_xyz is not None else None,
+                    ee_z_cm=_ee_xyz[2] if _ee_xyz is not None else None)
                 observation = perception_session.perceive(
                     sim.capture(), PerceptionQuery(task_text=task))
             else:

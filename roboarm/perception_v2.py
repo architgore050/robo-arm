@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -421,6 +422,11 @@ def _lift(region: Region, frame, view_name: str) -> _ViewEstimate:
 class DetectorProvider:
     name = "base"
 
+    @property
+    def mode(self) -> str:
+        """Manifest/report tier name: always the provider actually used (#257)."""
+        return self.name
+
     def detect(self, frame, query, view_name="primary") -> tuple[Region, ...]:
         raise NotImplementedError
 
@@ -552,16 +558,18 @@ class StubDetectorProvider(DetectorProvider):
 
 
 class GroundingDinoProvider(DetectorProvider):
-    """Grounding DINO boxes (+ box masks) behind a lazy transformers import.
+    """Grounding DINO boxes (+ depth-trimmed box masks); NO SAM 2 stage (#261).
 
-    The spike tier (design §4 fallback row). Lazy by construction: no
-    torch/transformers import happens until the first ``detect`` call, and
-    GRACEFUL failure names the optional requirements file. Box interiors
-    are trimmed by depth discontinuity where the frame gives one
-    (``mask_quality="box"`` in diagnostics either way).
+    The mode is named ``groundingdino_box`` after what it actually does —
+    the design's ``groundingdino_sam2`` tier (GDINO -> SAM2 masks) is NOT
+    implemented, and no run may claim it via this provider. Lazy by
+    construction: no torch/transformers/PIL import until the first
+    ``detect`` call, and failure names the optional requirements file.
+    Unspiked (spike download never completed, PR #252); compatibility with
+    any specific transformers version is UNKNOWN (residual #268).
     """
 
-    name = "groundingdino_sam2"
+    name = "groundingdino_box"
     _MODEL_ID = "IDEA-Research/grounding-dino-tiny"
 
     def __init__(self, model_id=None, *, box_threshold=0.25, text_threshold=0.25):
@@ -579,7 +587,7 @@ class GroundingDinoProvider(DetectorProvider):
             from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
         except ImportError as exc:
             raise RuntimeError(
-                "groundingdino_sam2 provider needs the optional detector stack: "
+                f"{self.name} provider needs the optional detector stack: "
                 "pip install -r requirements-perception.txt "
                 f"(missing: {exc.name})") from exc
         self._processor = AutoProcessor.from_pretrained(self.model_id)
@@ -588,15 +596,15 @@ class GroundingDinoProvider(DetectorProvider):
     def detect(self, frame, query, view_name="primary") -> tuple[Region, ...]:
         try:
             import torch
+            from PIL import Image
         except ImportError as exc:
             raise RuntimeError(
-                "groundingdino_sam2 provider needs the optional detector stack: "
+                f"{self.name} provider needs the optional detector stack: "
                 "pip install -r requirements-perception.txt "
                 f"(missing: {exc.name})") from exc
         self._load()
         prompts = _prompt_set(query)
         rgb = np.asarray(frame.rgb)
-        from PIL import Image
         image = Image.fromarray(rgb.astype(np.uint8))
         inputs = self._processor(images=image, text=[[f"{p}." for p in prompts]],
                                  return_tensors="pt")
@@ -631,16 +639,25 @@ class GroundingDinoProvider(DetectorProvider):
         return tuple(regions)
 
 
+_PROMPT_COLORS = ("red", "blue", "green", "yellow", "purple", "orange", "pink",
+                  "brown", "grey", "gray", "black", "white", "teal", "magenta", "cyan")
+
+
 def _prompt_set(query) -> list[str]:
-    prompts = []
-    task = getattr(query, "task_text", "") or ""
-    for word in task.replace('"', " ").split():
-        cleaned = word.strip(".,;:()[]")
-        if cleaned and cleaned.lower() not in {p.lower() for p in prompts}:
-            prompts.append(cleaned)
+    """Detector prompts: focus phrases + colour-object phrases + generics (#261).
+
+    Single task words ("move", "the", …) are never fed to the detector;
+    colour words present in the task become ``"<colour> cube"`` phrases.
+    """
+    prompts: list[str] = []
     for phrase in getattr(query, "focus", ()) or ():
-        if phrase not in prompts:
+        if phrase and phrase not in prompts:
             prompts.append(phrase)
+    task = (getattr(query, "task_text", "") or "").lower()
+    words = [w.strip(".,;:()[]\"'") for w in task.split()]
+    for colour in _PROMPT_COLORS:
+        if colour in words and f"{colour} cube" not in prompts:
+            prompts.append(f"{colour} cube")
     for generic in ("object", "cube", "box"):
         if generic not in prompts:
             prompts.append(generic)
@@ -657,7 +674,7 @@ def provider_for_mode(mode: str, *, recorded_path=None, fake_regions=None) -> De
             raise ValueError("recorded perception mode needs recorded_path "
                              "(a JSON fixture of boxes per view)")
         return RecordedProvider(recorded_path)
-    if mode == "groundingdino_sam2":
+    if mode == "groundingdino_box":
         return GroundingDinoProvider()
     if mode in PERCEPTION_MODES:
         return StubDetectorProvider(mode)
@@ -749,6 +766,16 @@ def _static_gate(footprint_diag: float) -> float:
     return min(PERCEPTION_STATIC_GATE_CAP_CM, max(4.0, 0.6 * footprint_diag))
 
 
+def aux_view_name(index: int) -> str:
+    """Canonical auxiliary view names: wrist, wrist1, … (#265)."""
+    return "wrist" if index == 0 else f"wrist{index}"
+
+
+def source_label(view_name: str) -> str:
+    """Schema source_frame label for a view name (primary|wrist)."""
+    return "primary" if view_name == "primary" else "wrist"
+
+
 @dataclass
 class _Fused:
     chosen: _ViewEstimate
@@ -767,16 +794,19 @@ class PerceptionSession:
         self._next_num = 1
         self._turn = 0
         self._ee_xy: tuple[float, float] | None = None
+        self._ee_z_cm: float | None = None
         self._prev_ee_xy: tuple[float, float] | None = None
         self._ee_delta: tuple[float, float] = (0.0, 0.0)
         self._gripper_closed = False
         self._last_masks: dict[str, dict[str, np.ndarray]] = {}
         self._last_frame = None
         self._last_objects: tuple[ObjectEstimateV2, ...] = ()
+        self._last_all_objects: tuple[ObjectEstimateV2, ...] = ()
+        self._last_views_by_track: dict[str, dict[str, _ViewEstimate]] = {}
         self._last_view_estimates: tuple[_ViewEstimate, ...] = ()
 
     # -- ego motion ---------------------------------------------------------
-    def update_ego_motion(self, ee_delta_cm=None, gripper_closed=False, ee_xy_cm=None):
+    def update_ego_motion(self, ee_delta_cm=None, gripper_closed=False, ee_xy_cm=None, ee_z_cm=None):
         if ee_xy_cm is not None:
             ee_xy_cm = (float(ee_xy_cm[0]), float(ee_xy_cm[1]))
             if ee_delta_cm is None and self._ee_xy is not None:
@@ -785,6 +815,8 @@ class PerceptionSession:
             self._ee_xy = ee_xy_cm
         if ee_delta_cm is not None:
             self._ee_delta = (float(ee_delta_cm[0]), float(ee_delta_cm[1]))
+        if ee_z_cm is not None:
+            self._ee_z_cm = float(ee_z_cm)
         self._gripper_closed = bool(gripper_closed)
 
     def _is_gripping(self, track: _Track) -> bool:
@@ -805,8 +837,8 @@ class PerceptionSession:
         self._turn += 1
         started = time.perf_counter()
         views = [("primary", frame)]
-        for aux in getattr(frame, "auxiliary_frames", ()) or ():
-            views.append(("wrist", aux))
+        for index, aux in enumerate(getattr(frame, "auxiliary_frames", ()) or ()):
+            views.append((aux_view_name(index), aux))
         per_view: dict[str, list[_ViewEstimate]] = {}
         detect_s = time.perf_counter()
         for view_name, view_frame in views:
@@ -838,64 +870,90 @@ class PerceptionSession:
                 diagnostics["table_suspect_count"] += 1
                 continue
             if self._ee_xy is not None and not self._any_gripping_near(est.centre_cm) \
+                    and not self._ee_target_exempt(est) \
                     and self._robot_overlap(est) > PERCEPTION_EE_SUPPRESS_FRACTION:
                 diagnostics["robot_suspect_count"] += 1
                 continue
             kept.append(item)
         fused = kept
 
-        objects, changes, masks_now = self._track(fused)
+        objects, changes, masks_now, views_by_track = self._track(fused)
         relations = self._relations(objects, frame)
-        # Display cap for unknowns (§6.4): tracks retained, overflow counted.
+        # Display cap for unknowns (§6.4, #262): task-relevant unknowns first
+        # and bypassing the cap; tracks always retained (resolver searches
+        # _last_all_objects, overflow is counted here).
+        query_text = " ".join([query.task_text or "", *(query.focus or ())]).lower()
+
+        def _relevant(obj) -> bool:
+            if obj.label != "unknown":
+                return True
+            if obj.color_attr and obj.color_attr.lower() in query_text:
+                return True
+            return any(tok in query_text for tok in obj.label.lower().split())
+
         shown = []
         unknowns = []
         for obj in objects:
             (unknowns if obj.label == "unknown" else shown).append(obj)
-        unknowns.sort(key=lambda o: -o.label_score)
-        shown.extend(unknowns[:self.unknown_display_cap])
-        overflow = unknowns[self.unknown_display_cap:]
+        relevant = [o for o in unknowns if _relevant(o)]
+        rest = sorted((o for o in unknowns if not _relevant(o)), key=lambda o: -o.label_score)
+        shown_unknowns = relevant + rest[:max(0, self.unknown_display_cap - len(relevant))]
+        overflow = rest[max(0, self.unknown_display_cap - len(relevant)):]
+        shown.extend(shown_unknowns)
         diagnostics["unknown_overflow_count"] = len(overflow)
         diagnostics["unknown_overflow_ids"] = [o.id for o in overflow]
         shown.sort(key=lambda o: int(o.id[1:]) if o.id[1:].isdigit() else 0)
 
-        annotated = []
-        primary_boxes = [(o.id, o.bbox_px) for o in shown if o.bbox_px]
-        wrist_boxes = [(o.id, None) for o in shown]  # replaced below from view estimates
-        annotated.append(AnnotatedFrame("primary", annotate_frame(np.asarray(frame.rgb), primary_boxes)))
-        wrist_ests = [e for e in per_view.get("wrist", [])]
-        if wrist_ests or any(o.source_frame in ("wrist", "fused") for o in shown):
-            aux = (getattr(frame, "auxiliary_frames", ()) or (None,))[0]
-            if aux is not None:
-                boxes = []
-                for o in shown:
-                    ve = self._view_for(o, wrist_ests)
-                    if ve is not None:
-                        boxes.append((o.id, ve.bbox_px))
-                annotated.append(AnnotatedFrame("wrist", annotate_frame(np.asarray(aux.rgb), boxes)))
+        # Annotation (#256): each view's image carries only boxes computed in
+        # THAT view's pixels — primary boxes from primary-view estimates,
+        # wrist boxes from wrist-view estimates; never cross-drawn.
+        def _boxes_for(view_name):
+            boxes = []
+            for o in shown:
+                ve = views_by_track.get(o.id, {}).get(view_name)
+                if ve is not None and ve.bbox_px:
+                    boxes.append((o.id, ve.bbox_px))
+            return boxes
+
+        annotated = [AnnotatedFrame("primary", annotate_frame(
+            np.asarray(frame.rgb), _boxes_for("primary")))]
+        for index, aux in enumerate(getattr(frame, "auxiliary_frames", ()) or ()):
+            vname = aux_view_name(index)
+            if per_view.get(vname) or _boxes_for(vname):
+                annotated.append(AnnotatedFrame(vname, annotate_frame(
+                    np.asarray(aux.rgb), _boxes_for(vname))))
         self._last_masks = masks_now
         self._last_frame = frame
         self._last_objects = tuple(shown)
+        self._last_all_objects = tuple(objects)
+        self._last_views_by_track = views_by_track
         self._last_view_estimates = tuple(e for v in per_view.values() for e in v)
         return ObservationV2(frame=frame, objects=tuple(shown), relations=tuple(relations),
                              changes=tuple(changes), annotated_frames=tuple(annotated),
                              diagnostics=diagnostics)
 
-    def _view_for(self, obj, estimates):
-        for est in estimates:
-            if est.centre_cm == obj.workspace_cm:
-                return est
-        # nearest wrist estimate to the fused centre
-        best, bd = None, 1e18
-        for est in estimates:
-            d = math.dist(est.centre_cm, obj.workspace_cm)
-            if d < bd:
-                best, bd = est, d
-        return best if bd <= 2.5 else None
-
     def _any_gripping_near(self, centre_cm) -> bool:
         if not self._gripper_closed or self._ee_xy is None:
             return False
         return math.dist(centre_cm, self._ee_xy) <= 5.0
+
+    def _ee_target_exempt(self, est: _ViewEstimate) -> bool:
+        """Grasp-target exemption from robot-suspect suppression (#255).
+
+        An object centred under the EE (approach target, gripper open or
+        closed) is never the robot. When the EE height is known, the
+        exemption also requires the object's top at/below the EE plane —
+        the gripper itself rides at/above the EE plane and stays
+        suppressible. Without a known EE height the xy-centred exemption
+        applies alone (harness always passes z; tests may omit it).
+        """
+        if self._ee_xy is None:
+            return False
+        if math.dist(est.centre_cm, self._ee_xy) > 6.0:
+            return False
+        if self._ee_z_cm is not None and est.height_cm > self._ee_z_cm + 2.0:
+            return False
+        return True
 
     def _robot_overlap(self, est: _ViewEstimate) -> float:
         """Fraction of the winning mask inside a 24px disc at projected EE."""
@@ -923,10 +981,12 @@ class PerceptionSession:
 
     def _fuse(self, per_view) -> list[_Fused]:
         primary = list(per_view.get("primary", ()))
-        wrist = list(per_view.get("wrist", ()))
+        # All auxiliary estimates (wrist, wrist1, …) pair against primary;
+        # greedy nearest-first keeps dense scenes correct (#265).
+        aux = [est for name, ests in per_view.items() if name != "primary" for est in ests]
         pairs = []
         for i, p in enumerate(primary):
-            for j, wst in enumerate(wrist):
+            for j, wst in enumerate(aux):
                 d = math.dist(p.centre_cm, wst.centre_cm)
                 # Cross-view centres of one body differ by the wrist view's
                 # visible-surface bias (several cm); greedy nearest-first
@@ -943,11 +1003,12 @@ class PerceptionSession:
         for i, p in enumerate(primary):
             views = {"primary": p}
             if i in matched:
-                views["wrist"] = wrist[matched[i]]
+                west = aux[matched[i]]
+                views[west.view_name] = west
             fused.append(self._fuse_one(views))
-        for j, wst in enumerate(wrist):
+        for j, wst in enumerate(aux):
             if j not in used_w:
-                fused.append(self._fuse_one({"wrist": wst}))
+                fused.append(self._fuse_one({wst.view_name: wst}))
         return fused
 
     @staticmethod
@@ -965,6 +1026,7 @@ class PerceptionSession:
     def _track(self, fused: list[_Fused]):
         changes: list[ChangeV2] = []
         masks_now: dict[str, dict[str, np.ndarray]] = {}
+        views_by_track: dict[str, dict[str, _ViewEstimate]] = {}
         # Candidate pairs with ByteTrack-style two stages (§6.3).
         remaining_dets = list(range(len(fused)))
         assignments: dict[int, int] = {}  # det index -> track num
@@ -1029,6 +1091,7 @@ class PerceptionSession:
             for view_name, ve in item.views.items():
                 track_masks[view_name] = np.asarray(ve.region.mask, dtype=bool)
             masks_now[track.id] = track_masks
+            views_by_track[track.id] = dict(item.views)
             objects.append(self._to_object(track, item, age=0))
         for track in self._tracks.values():
             if track.num in seen_tracks:
@@ -1045,7 +1108,7 @@ class PerceptionSession:
             track.was_stale = stale_now
             objects.append(self._to_stale_object(track, age))
         objects.sort(key=lambda o: int(o.id[1:]) if o.id[1:].isdigit() else 0)
-        return objects, changes, masks_now
+        return objects, changes, masks_now, views_by_track
 
     def _to_object(self, track: _Track, item: _Fused, age: int) -> ObjectEstimateV2:
         est = item.chosen
@@ -1065,7 +1128,7 @@ class PerceptionSession:
             height_uncertainty_cm=est.height_uncertainty_cm,
             geometry_valid=est.geometry_valid, visibility="visible",
             last_seen_turns_ago=age,
-            source_frame=("fused" if len(item.views) > 1 else est.view_name),
+            source_frame=("fused" if len(item.views) > 1 else source_label(est.view_name)),
             image_xy_1000=(primary.image_xy_1000 if primary else None),
             bbox_px=est.bbox_px, visible_px=est.visible_px,
             depth_valid_fraction=est.depth_valid_fraction,
@@ -1092,14 +1155,21 @@ class PerceptionSession:
         relations = []
         for i, a in enumerate(visible):
             for b in visible[i + 1:]:
-                ua = a.image_xy_1000[0] if a.image_xy_1000 else a.workspace_cm[0]
-                ub = b.image_xy_1000[0] if b.image_xy_1000 else b.workspace_cm[0]
+                # One frame per comparison (#263): both primary image_xy ->
+                # camera frame; otherwise both workspace x -> workspace frame.
+                # Never mix 0-1000 image units with workspace cm, and
+                # delta_cm is always the workspace centre distance (cm).
+                pair_dist = math.dist(a.workspace_cm, b.workspace_cm)
+                if a.image_xy_1000 and b.image_xy_1000:
+                    cmp_frame, ua, ub = "camera", a.image_xy_1000[0], b.image_xy_1000[0]
+                else:
+                    cmp_frame, ua, ub = "workspace", a.workspace_cm[0], b.workspace_cm[0]
                 if ua != ub:
                     left, right = (a, b) if ua < ub else (b, a)
-                    relations.append(RelationV2(left.id, "left_of", right.id, "camera",
-                                                abs(ua - ub) / 10.0, 0.8, False))
-                    relations.append(RelationV2(right.id, "right_of", left.id, "camera",
-                                                abs(ua - ub) / 10.0, 0.8, False))
+                    relations.append(RelationV2(left.id, "left_of", right.id, cmp_frame,
+                                                pair_dist, 0.8, False))
+                    relations.append(RelationV2(right.id, "right_of", left.id, cmp_frame,
+                                                pair_dist, 0.8, False))
                 da, db = math.dist(a.workspace_cm, eye_cm), math.dist(b.workspace_cm, eye_cm)
                 if abs(da - db) > 1.0:
                     behind, front = (a, b) if da > db else (b, a)
@@ -1128,23 +1198,29 @@ class PerceptionSession:
 
     # -- resolver (§6.3 R2) --------------------------------------------------
     def resolve(self, expr: str) -> Resolution:
-        objects = [o for o in self._last_objects if o.visibility == "visible"]
+        # Search ALL tracks (incl. cap-overflow unknowns), visible only (#262).
+        pool_all = self._last_all_objects or self._last_objects
+        objects = [o for o in pool_all if o.visibility == "visible"]
         text = " ".join(str(expr).lower().split())
         if not text:
             return Resolution(None, "none", (), "empty-expression")
+        # Strip a leading article so design R2 phrasings resolve (#258).
+        bare = re.sub(r"^(the|a|an)\s+", "", text)
         superlatives = ("leftmost", "rightmost", "tallest", "nearest", "farthest")
         for word in superlatives:
-            if text.startswith(f"{word} ") or text == word:
-                rest = text[len(word):].strip()
+            if bare.startswith(f"{word} ") or bare == word:
+                rest = bare[len(word):].strip()
                 if any(w in text for w in (" between ", "second")):
                     return Resolution(None, "none", (), "outside-grammar")
                 pool = [o for o in objects if self._matches(o, rest)] if rest else list(objects)
                 if not pool:
                     return Resolution(None, f"superlative:{word}", (), "no-match")
-                if word == "leftmost":
-                    chosen = min(pool, key=lambda o: o.image_xy_1000[0] if o.image_xy_1000 else o.workspace_cm[0])
-                elif word == "rightmost":
-                    chosen = max(pool, key=lambda o: o.image_xy_1000[0] if o.image_xy_1000 else o.workspace_cm[0])
+                if word in ("leftmost", "rightmost"):
+                    # Single frame for the whole pool (#263): image u only
+                    # when every candidate has it, else workspace x.
+                    use_image = all(o.image_xy_1000 for o in pool)
+                    keyfn = (lambda o: o.image_xy_1000[0]) if use_image else (lambda o: o.workspace_cm[0])
+                    chosen = (min if word == "leftmost" else max)(pool, key=keyfn)
                 elif word == "tallest":
                     chosen = max(pool, key=lambda o: o.height_cm)
                 else:
@@ -1208,8 +1284,11 @@ class PerceptionSession:
 
     def _satisfies(self, subj: ObjectEstimateV2, anchor: ObjectEstimateV2, predicate: str) -> bool:
         if predicate in ("left_of", "right_of"):
-            su = subj.image_xy_1000[0] if subj.image_xy_1000 else subj.workspace_cm[0]
-            au = anchor.image_xy_1000[0] if anchor.image_xy_1000 else anchor.workspace_cm[0]
+            # One frame per comparison (#263): image u iff both have it.
+            if subj.image_xy_1000 and anchor.image_xy_1000:
+                su, au = subj.image_xy_1000[0], anchor.image_xy_1000[0]
+            else:
+                su, au = subj.workspace_cm[0], anchor.workspace_cm[0]
             return su < au if predicate == "left_of" else su > au
         if predicate in ("behind", "front_of"):
             eye = (0.0, 0.0)
@@ -1232,21 +1311,12 @@ class PerceptionSession:
         if self._last_frame is not None:
             oracle_seg["primary"] = np.asarray(self._last_frame.segmentation_ids)
             for i, aux in enumerate(getattr(self._last_frame, "auxiliary_frames", ()) or ()):
-                oracle_seg["wrist" if i == 0 else f"wrist{i}"] = np.asarray(aux.segmentation_ids)
-        centres = {o.id: o.workspace_cm for o in self._last_objects_all()}
+                oracle_seg[aux_view_name(i)] = np.asarray(aux.segmentation_ids)
+        # All tracks incl. cap-overflow unknowns (#262); pre-first-perceive
+        # this is empty and association trivially resolves nothing.
+        centres = {o.id: o.workspace_cm for o in (self._last_all_objects or self._last_objects)}
         return ScoringView(internal_masks={k: dict(v) for k, v in self._last_masks.items()},
                            oracle_seg=oracle_seg, sim_body_centres={}, track_centres=centres)
-
-    def _last_objects_all(self):
-        # Track-level view (includes capped unknowns): rebuild cheaply from tracks.
-        objs = []
-        for track in sorted(self._tracks.values(), key=lambda t: t.num):
-            age = self._turn - track.last_seen_turn
-            if age == 0:
-                continue  # visible receipts already carry these; scoring uses masks
-            objs.append(self._to_stale_object(track, age))
-        # Visible objects come from the last receipt list.
-        return list(self._last_objects) + objs
 
 
 # --------------------------------------------------------------------------
@@ -1366,29 +1436,42 @@ def spike_metrics(gt_centres, est_centres, *, gt_heights=None, est_heights=None,
     }
 
 
+# §9 spike-gate rows (#259): each row reads its OWN metric key (catalog and
+# probe recall are distinct slices, never one number passing both). Legacy
+# single-key `recall` from spike_metrics feeds ONLY the catalog row.
 _SPIKE_GATES = (
-    ("recall_catalog", "recall", 0.90, True),
-    ("recall_probe", "recall", 0.80, True),  # caller may slice; row present only if key given
+    ("recall_catalog", "recall_catalog", 0.90, True),
+    ("recall_probe", "recall_probe", 0.80, True),
     ("precision", "precision", 0.85, True),
     ("centre_median", "centre_median_cm", 1.0, False),
     ("centre_p90", "centre_p90_cm", 2.5, False),
     ("height_median", "height_median_cm", 0.7, False),
-    ("height_p90", "height_p90_cm", 1.5, False),
+    ("height_p90_clean", "height_p90_cm", 1.5, False),
+    ("height_p90_noise_sigma1", "height_noise_p90_cm", 2.5, False),
+    ("identity_switches_max", "identity_switches_max", 2.0, False),
+    ("resolver_correct_rate", "resolver_correct_rate", 0.90, True),
     ("latency_p95_s", "latency_p95_s", 2.0, False),
     ("peak_vram_gib", "peak_vram_gib", 12.0, False),
 )
 
 
 def spike_gate_report(metrics: dict) -> dict:
-    """§9 numeric threshold table: a row passes iff its metric is present and in bound."""
+    """§9 numeric threshold table (#259): every row always present.
+
+    A row passes iff its own metric key is present, measured, and in bound;
+    missing keys report ``measured: False`` (never silently omitted, never
+    borrowed from a sibling slice). ``recall`` (legacy spike_metrics key)
+    maps to the catalog row only.
+    """
+    resolved = dict(metrics)
+    if "recall_catalog" not in resolved and "recall" in resolved:
+        resolved["recall_catalog"] = resolved["recall"]
     report = {}
     for row, key, threshold, at_least in _SPIKE_GATES:
-        if key not in metrics or metrics[key] is None:
-            if row == "recall_probe":
-                continue  # probe slice is optional context, not a silent miss
+        if key not in resolved or resolved[key] is None:
             report[row] = {"value": None, "threshold": threshold, "pass": False, "measured": False}
             continue
-        value = float(metrics[key])
+        value = float(resolved[key])
         ok = value >= threshold if at_least else value <= threshold
         report[row] = {"value": value, "threshold": threshold, "pass": bool(ok), "measured": True}
     return report

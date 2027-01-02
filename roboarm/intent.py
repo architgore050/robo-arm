@@ -85,12 +85,24 @@ def _v2_object_dict(o) -> dict:
     }
 
 
+def _action_schema_text() -> str:
+    """Exact action shapes shared by the v1 and v2 prompts (#254)."""
+    return (
+        '{"kind":"move","x_cm":number,"y_cm":number,"z_cm":number}, '
+        '{"kind":"gripper","state":"open"|"closed"}, or '
+        f'{{"actions":[{{"kind":"move","x_cm":number,"y_cm":number,"z_cm":number}}, '
+        f'{{"kind":"gripper","state":"open"|"closed"}}, ...]}} with 1 to {MAX_BATCH_ACTIONS} actions'
+    )
+
+
 def _v2_prompt(force_single: bool) -> str:
     return "".join([
         "Choose actions for the simulated Franka Panda using the camera views and the perception receipt. ",
         "Images follow image_order: clean workspace camera, annotated workspace camera (S# labels drawn on the "
         "objects they name), then clean auxiliary (wrist) cameras. ",
-        f"Return JSON only: a move, gripper, done, or batch action as in the action schema. ",
+        f"Return JSON only: {_action_schema_text()}. A batch is executed in order without another model call or image "
+        "between its actions, so batch only short, predictable steps that do not need an intervening visual check. "
+        "Use one action when uncertain or when you need to inspect the result. ",
         "Object ids are S# labels from THIS receipt and are drawn on the annotated image; refer to objects by "
         "their S# id. Do not invent object coordinates: use workspace_cm from the receipt. ",
         "Only objects with visibility \"visible\" and geometry_valid true may be grasped or named in done; "
@@ -368,12 +380,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "image_order": ["workspace_camera", *[f"auxiliary_camera_{index}" for index in range(len(auxiliary_frames))]],
         "additional_cameras": auxiliary_cameras,
         "action_limits": {"x_cm": [0, int(WORKSPACE_WIDTH_CM)], "y_cm": [0, int(WORKSPACE_HEIGHT_CM)], "z_cm": [0, int(WORKSPACE_MAX_Z_CM)]}}
-    action_schema = (
-        '{"kind":"move","x_cm":number,"y_cm":number,"z_cm":number}, '
-        '{"kind":"gripper","state":"open"|"closed"}, or '
-        f'{{"actions":[{{"kind":"move","x_cm":number,"y_cm":number,"z_cm":number}}, '
-        f'{{"kind":"gripper","state":"open"|"closed"}}, ...]}} with 1 to {MAX_BATCH_ACTIONS} actions'
-    )
+    action_schema = _action_schema_text()
     prompt = "".join([
         "Choose actions for the simulated Franka Panda using the current camera view(s) and sensor summary. ",
         "Images follow image_order: the fixed workspace camera first, then each additional (auxiliary) camera in order. ",

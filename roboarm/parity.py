@@ -182,8 +182,11 @@ class OutcomeRecord:
     def as_task_outcome(self, actions: Iterable[ActionRecord] = ()) -> TaskOutcome:
         """The ``TaskOutcome`` these fields describe, with ``actions`` as its event trace."""
         events = tuple(ActionEvent.record(r.index, r.action, ActionResult(r.accepted, r.detail)) for r in actions)
+        # Parity traces always record the oracle-pinned scripted baseline
+        # (§8.3), so the reconstructed outcome stamps that variant/mode (#260).
         return TaskOutcome(self.scenario, self.seed, self.target_id, self.success, self.grasped, self.released,
-                           self.placed, self.terminated, self.action_count, self.distance_cm, self.detail, events)
+                           self.placed, self.terminated, self.action_count, self.distance_cm, self.detail, events,
+                           perception_variant="scripted-oracle-identity", perception_mode="oracle")
 
 
 @dataclass(frozen=True)
