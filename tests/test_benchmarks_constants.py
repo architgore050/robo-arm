@@ -9,8 +9,10 @@ third-party ``benchmarks/upstream/`` checkout is excluded):
 
 - no string literal may contain the prompt-version stem or the catalog host
   (checked after simple constant folding of ``+`` concatenation, bytes
-  literals, and f-string literal pieces, including a stem split across
-  f-string pieces separated by formatted values);
+  literals, f-string literal pieces, ``str * int`` repeats, ``%``-format
+  and ``str.format``/``format_map`` templates, and ``"".join([...])`` over
+  literal lists, including a stem split across pieces separated by
+  formatted values);
 - no tuple/list/set/dict literal -- including ``+``-concatenated
   containers and dict values -- may enumerate three or more canonical
   scenario names (single-scenario defaults in the converted adapters are
@@ -18,7 +20,8 @@ third-party ``benchmarks/upstream/`` checkout is excluded):
   ``scenario_names()``);
 - in ``benchmarks/converted/`` adapters, no tolerance-named assignment
   (including signature defaults, augmented assignment, tuple-unpacked and
-  composed ``float(...)``/arithmetic RHS), dict entry, or keyword may take a
+  composed ``float(...)``/``int(...)``/``abs(...)``/``round(...)``/arithmetic
+  RHS incl. ``**``), dict entry, or keyword may take a
   numeric literal, and no string may carry
   a hardcoded ``within N cm`` placement prose (the canonical value renders
   through an f-string instead). A bare ``3.0`` ban is deliberately *not*
@@ -34,6 +37,11 @@ string piece -- ``chr()``/``bytes()`` joins, ``getattr`` tricks, names built
 at runtime -- is not folded and remains allowed; this guard targets
 accidental copy-back and simple split/concatenation reintroductions, not
 adversarial concealment. Comments are likewise invisible to the AST.
+Bounded folding (#208): ``str * int`` repeats fold only for a static
+non-negative count up to ``_MAX_STATIC_REPEAT`` and ``**`` folds only for
+bounded exponents/results, so a planted absurd form cannot make the guard
+allocate unbounded strings/ints; starred tuple-unpack assignments remain
+skipped as documented at ``_numeric_assignments``.
 
 Prose scenario counts in docs/README are deliberately not guarded: a cheap
 regex cannot tell a total ("all seven scenarios") from a subset instruction
@@ -56,6 +64,11 @@ FORBIDDEN_SUBSTRINGS = ("bounded-rgbd-next-action", "opencode.ai")
 TOLERANCE_NAMES = frozenset({"tolerance_cm", "max_goal_distance_cm"})
 _TOLERANCE_PROSE = re.compile(r"\bwithin\s+\d+(?:\.\d+)?\s*cm\b")
 _MIN_SCENARIO_ENUMERATION = 3
+_MAX_STATIC_REPEAT = 1000
+_PERCENT_SPEC_RE = re.compile(
+    r"%(?:\([^)]*\))?[#0\- +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[diouxXeEfFgGcrsa%]"
+)
+_BRACE_FIELD_RE = re.compile(r"\{\{|\}\}|\{[^{}]*\}")
 
 
 def _docstring_constant_ids(tree: ast.AST) -> frozenset[int]:
@@ -74,12 +87,15 @@ def _docstring_constant_ids(tree: ast.AST) -> frozenset[int]:
 
 
 def _numeric_constant(node: ast.expr | None) -> int | float | None:
-    """Fold a purely numeric literal expression (#195), else ``None``.
+    """Fold a purely numeric literal expression (#195/#208), else ``None``.
 
-    Covers direct constants, ``+x``/``-x``, single-arg ``float(x)``/``int(x)``
-    wraps, and arithmetic (``+ - * / // %``) over numeric literals. Anything
-    referencing a name (e.g. the canonical tolerance constant) is not a
-    literal and returns ``None``.
+    Covers direct constants, ``+x``/``-x``, single-arg ``float(x)``/``int(x)``/
+    ``abs(x)`` wraps and ``round(x[, ndigits])``, and arithmetic
+    (``+ - * / // % **``) over numeric literals. Anything referencing a name
+    (e.g. the canonical tolerance constant) is not a literal and returns
+    ``None``, so ``abs(STRICT...)``/``round(STRICT..., 2)`` stay allowed.
+    ``**`` is bounded (absurd exponents/results return ``None``) so a planted
+    form cannot make the guard build an enormous int.
     """
     if node is None:
         return None
@@ -93,14 +109,33 @@ def _numeric_constant(node: ast.expr | None) -> int | float | None:
     if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id in ("float", "int")
-        and len(node.args) == 1
+        and node.func.id in ("float", "int", "abs", "round")
         and not node.keywords
+        and 1 <= len(node.args) <= 2
     ):
+        if node.func.id != "round" and len(node.args) != 1:
+            return None
         value = _numeric_constant(node.args[0])
-        return None if value is None else (float(value) if node.func.id == "float" else int(value))
+        if value is None:
+            return None
+        if node.func.id == "float":
+            return float(value)
+        if node.func.id == "int":
+            return int(value)
+        if node.func.id == "abs":
+            return abs(value)
+        # round(x) / round(x, ndigits) with a folded integer ndigits.
+        if len(node.args) == 1:
+            return round(value)
+        ndigits = _numeric_constant(node.args[1])
+        if ndigits is None or not isinstance(ndigits, int) or isinstance(ndigits, bool):
+            return None
+        try:
+            return round(value, ndigits)
+        except (TypeError, ValueError, OverflowError):
+            return None
     if isinstance(node, ast.BinOp) and isinstance(
-        node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)
+        node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)
     ):
         left = _numeric_constant(node.left)
         right = _numeric_constant(node.right)
@@ -117,8 +152,17 @@ def _numeric_constant(node: ast.expr | None) -> int | float | None:
                 return left / right
             if isinstance(node.op, ast.FloorDiv):
                 return left // right
+            if isinstance(node.op, ast.Pow):
+                if isinstance(right, int) and abs(right) > 1024 and abs(left) > 1:
+                    return None
+                if (
+                    isinstance(left, int) and isinstance(right, int) and right > 0
+                    and right * max(1, abs(left).bit_length()) > 16384
+                ):
+                    return None
+                return left**right
             return left % right
-        except ZeroDivisionError:
+        except (ZeroDivisionError, OverflowError):
             return None
     return None
 
@@ -212,14 +256,43 @@ def _static_formatted_value(node: ast.FormattedValue) -> str | None:
         return None
 
 
+def _split_template_pieces(
+    pieces: list[str | None], pattern: re.Pattern, double_map: dict[str, str],
+) -> list[str | None]:
+    """Split literal pieces at format specs, each spec becoming a gap.
+
+    ``%%``/``{{``/``}}`` escapes become their single literal character;
+    every other ``%``/``{}`` spec is a ``None`` gap, exactly like an
+    f-string formatted value.
+    """
+    split: list[str | None] = []
+    for piece in pieces:
+        if piece is None:
+            split.append(None)
+            continue
+        position = 0
+        for match in pattern.finditer(piece):
+            if match.start() > position:
+                split.append(piece[position:match.start()])
+            split.append(double_map.get(match.group(0), None))
+            position = match.end()
+        if position < len(piece) or position == 0:
+            split.append(piece[position:])
+    return split
+
+
 def _str_pieces(node: ast.expr) -> list[str | None] | None:
     """Literal pieces of a str/bytes expression, ``None`` marking a gap.
 
     Covers constants (str and bytes), f-strings (a statically known
-    formatted value is a literal piece, anything else is a gap), and
-    ``+`` concatenation of such expressions (a non-static operand of a
+    formatted value is a literal piece, anything else is a gap), ``+``
+    concatenation of such expressions (a non-static operand of a
     concatenation that otherwise involves a string form is likewise a
-    gap). Returns ``None`` for expressions with no string-form operand.
+    gap), ``str * int`` repeats of a static count (#208), ``%``-format
+    and ``str.format``/``format_map`` templates (specs are gaps), and
+    ``sep.join([...])`` over a literal list/tuple/set with a static
+    separator. Returns ``None`` for expressions with no string-form
+    operand.
     """
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return [node.value]
@@ -243,6 +316,54 @@ def _str_pieces(node: ast.expr) -> list[str | None] | None:
         # A non-static operand between literal pieces is a gap, exactly
         # like a formatted value in an f-string (``"a-" + x + "b"``).
         return (left if left is not None else [None]) + (right if right is not None else [None])
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        # ``"bounded-rgbd-" * 1`` / ``1 * "bounded-rgbd-"`` (#208): a
+        # string form repeated by a folded integer count. Counts beyond
+        # _MAX_STATIC_REPEAT are not folded (accepted bound, see module
+        # docstring); a negative count is the empty string at runtime.
+        for pieces_node, count_node in ((node.left, node.right), (node.right, node.left)):
+            pieces = _str_pieces(pieces_node)
+            if pieces is None:
+                continue
+            count = _numeric_constant(count_node)
+            if isinstance(count, int) and not isinstance(count, bool):
+                if count < 0:
+                    return []
+                if count <= _MAX_STATIC_REPEAT:
+                    return pieces * count
+            return None
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        # ``"bounded-rgbd-%s-next-action" % x`` (#208): the template's
+        # literal pieces with each % spec as a gap.
+        template = _str_pieces(node.left)
+        if template is None:
+            return None
+        return _split_template_pieces(template, _PERCENT_SPEC_RE, {"%%": "%"})
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        if node.func.attr == "join" and len(node.args) == 1 and not node.keywords:
+            separator_pieces = _str_pieces(node.func.value)
+            container = node.args[0]
+            if (
+                separator_pieces is not None
+                and all(piece is not None for piece in separator_pieces)
+                and isinstance(container, (ast.List, ast.Tuple, ast.Set))
+            ):
+                separator = "".join(piece for piece in separator_pieces if piece is not None)
+                pieces = []
+                for index, element in enumerate(container.elts):
+                    if index and separator:
+                        pieces.append(separator)
+                    element_pieces = _str_pieces(element)
+                    pieces.extend(element_pieces if element_pieces is not None else [None])
+                return pieces
+            return None
+        if node.func.attr in ("format", "format_map"):
+            template = _str_pieces(node.func.value)
+            if template is None:
+                return None
+            return _split_template_pieces(
+                template, _BRACE_FIELD_RE, {"{{": "{", "}}": "}"})
     return None
 
 
@@ -329,12 +450,16 @@ def _scenario_names_in(node: ast.expr, scenario_set: frozenset[str]) -> set[str]
             names.update(_scenario_names_in(value, scenario_set))
     elif isinstance(node, ast.Starred):
         names.update(_scenario_names_in(node.value, scenario_set))
-    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mult, ast.Mod)):
         folded = _static_str(node)
         if folded is not None and folded in scenario_set:
             names.add(folded)
         names.update(_scenario_names_in(node.left, scenario_set))
         names.update(_scenario_names_in(node.right, scenario_set))
+    elif isinstance(node, ast.Call):
+        folded = _static_str(node)
+        if folded is not None and folded in scenario_set:
+            names.add(folded)
     elif isinstance(node, ast.JoinedStr):
         folded = _static_str(node)
         if folded is not None and folded in scenario_set:
@@ -394,10 +519,15 @@ def violations_for_source(source: str, *, converted: bool) -> list[str]:
             pieces = _str_pieces(node)
             if pieces is not None:
                 check_string_pieces(node, pieces)
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mult, ast.Mod)):
             pieces = _str_pieces(node)
             if pieces is not None:
                 check_string_pieces(node, pieces)
+        if isinstance(node, ast.Call):
+            pieces = _str_pieces(node)
+            if pieces is not None:
+                check_string_pieces(node, pieces)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             names = _scenario_names_in(node, scenario_set)
             if len(names) >= _MIN_SCENARIO_ENUMERATION:
                 violations.append(
@@ -461,7 +591,9 @@ def violations_for_source(source: str, *, converted: bool) -> list[str]:
                     f"line {node.lineno}: {node.arg} given numeric literal "
                     f"{_numeric_constant(node.value)!r}; use STRICT_PLACEMENT_TOLERANCE_CM"
                 )
-    return violations
+    # Nested forms can be reported by both an outer and an inner walk
+    # node with the identical message; collapse exact duplicates.
+    return list(dict.fromkeys(violations))
 
 
 def benchmark_python_files() -> list[Path]:
@@ -521,6 +653,15 @@ class BenchmarksConstantsTests(unittest.TestCase):
             "tolerance nested tuple-unpack RHS": ("(tolerance_cm, x), y = (2.5, 1), 2\n", True),
             "tolerance dict composed literal": ('RESULT = {"tolerance_cm": 2.0 + 1.0}\n', True),
             "tolerance keyword composed literal": ("check(tolerance_cm=float(3.0))\n", True),
+            # #208: abs/round wraps and Pow arithmetic folding.
+            "tolerance abs-wrapped RHS": ("tolerance_cm = abs(3.0)\n", True),
+            "tolerance abs-wrapped default": ("def f(tolerance_cm=abs(-3.0)): pass\n", True),
+            "tolerance abs-wrapped keyword": ("check(tolerance_cm=abs(3.0))\n", True),
+            "tolerance round-wrapped RHS": ("tolerance_cm = round(3.0)\n", True),
+            "tolerance round-ndigits RHS": ("tolerance_cm = round(2.55, 1)\n", True),
+            "tolerance pow RHS": ("tolerance_cm = 2**1\n", True),
+            "tolerance pow float RHS": ("tolerance_cm = 3.0**1\n", True),
+            "tolerance nested abs-round RHS": ("tolerance_cm = abs(round(-3.0))\n", True),
         }
         names = scenario_names()
         cases.update({
@@ -545,6 +686,25 @@ class BenchmarksConstantsTests(unittest.TestCase):
             "split scenario name in tuple": (
                 f"CHOICES = ({names[0][:5]!r} + {names[0][5:]!r}, {names[1]!r}, {names[2]!r})\n", False),
             "tolerance prose binop concat": ('RULE = "within " + "3 cm"\n', True),
+            # #208: str-repeat, %-format, join, and str.format splits.
+            "prompt-version str-repeat split": (
+                'P = ("bounded-rgbd-" * 1) + "next-action"\n', False),
+            "prompt-version str-repeat reversed split": (
+                'P = (1 * "bounded-rgbd-") + "next-action"\n', False),
+            "prompt-version bytes repeat split": (
+                'P = (b"bounded-rgbd-" * 1) + b"next-action"\n', False),
+            "prompt-version percent-format split": (
+                'P = "bounded-rgbd-%s-next-action" % x\n', False),
+            "prompt-version percent-format tuple split": (
+                'P = "bounded-rgbd-%s%s-next-action" % (x, y)\n', False),
+            "prompt-version join split": (
+                'P = "".join(["bounded-rgbd-", "next-action"])\n', False),
+            "prompt-version join separator split": (
+                'P = "-".join(["bounded-rgbd", "next", "action"])\n', False),
+            "prompt-version format split": (
+                'P = "bounded-rgbd-{}-next-action".format(x)\n', False),
+            "prompt-version format-map split": (
+                'P = "bounded-rgbd-{part}-next-action".format_map(m)\n', False),
         })
         for label, (source, converted) in cases.items():
             with self.subTest(label=label):
@@ -585,6 +745,22 @@ class BenchmarksConstantsTests(unittest.TestCase):
                 "tolerance_cm, x = STRICT_PLACEMENT_TOLERANCE_CM, 1\n", True),
             "tolerance canonical-derived RHS": (
                 "tolerance_cm = STRICT_PLACEMENT_TOLERANCE_CM + offset\n", True),
+            # #208 negative controls: abs/round/Pow stay allowed off
+            # tolerance names and on canonical/variable operands.
+            "non-tolerance abs RHS": ("speed_cm = abs(-2.0)\nx = abs(3.0)\n", True),
+            "non-tolerance round RHS": ("variation_cm = round(2.0)\n", True),
+            "tolerance abs canonical RHS": (
+                "tolerance_cm = abs(STRICT_PLACEMENT_TOLERANCE_CM)\n", True),
+            "tolerance abs variable RHS": ("tolerance_cm = abs(offset)\n", True),
+            "tolerance round canonical RHS": (
+                "tolerance_cm = round(STRICT_PLACEMENT_TOLERANCE_CM, 2)\n", True),
+            "non-tolerance pow RHS": ("width = 2**3\nspeed = 2.0**2\n", True),
+            "tolerance pow variable exponent": ("tolerance_cm = 2**exponent\n", True),
+            "tolerance pow canonical base": (
+                "tolerance_cm = STRICT_PLACEMENT_TOLERANCE_CM ** 1\n", True),
+            # Starred unpack stays skipped (documented accepted bound).
+            "tolerance starred unpack (accepted residual)": (
+                "tolerance_cm, *rest = 2.5, 1, 2\n", True),
         }
         cases.update({
             # #196 negative controls: partial stems, runtime-built
@@ -600,6 +776,17 @@ class BenchmarksConstantsTests(unittest.TestCase):
             "two scenario dict values": (
                 f'PAIR = {{"a": {names[0]!r}, "b": {names[1]!r}}}\n', False),
             "non-scenario dict values": ('RESULT = {"a": "alpha", "b": "beta", "c": "gamma"}\n', False),
+            # #208 negative controls: partial stems and ordinary
+            # repeat/format/join uses never form a forbidden stem.
+            "partial stem str-repeat split": (
+                'P = ("bounded-" * 1) + "something-else"\n', False),
+            "harmless str repeats": ('P = "ab" * 3\nQ = ("x-" * 2) + "y"\n', False),
+            "percent-format harmless": ('P = "hello %s world" % name\n', False),
+            "percent-format partial stem": ('P = "bounded-%s" % x\n', False),
+            "join harmless": ('P = "".join(["alpha", "beta"])\n', False),
+            "join partial stem": ('P = "".join(["bounded-", "something"])\n', False),
+            "format harmless": ('P = "hello {} world".format(name)\n', False),
+            "format partial stem": ('P = "bounded-{}-other".format(x)\n', False),
         })
         for label, (source, converted) in cases.items():
             with self.subTest(label=label):
