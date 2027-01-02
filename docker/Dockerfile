@@ -1,7 +1,9 @@
 # Single-stage Docker image built on top of a CoppeliaSim container image.
 # Uses the community image by default; override with any local image built from
 # https://github.com/CoppeliaRobotics/docker-image-coppeliasim via:
-#   docker build --build-arg COPPELIASIM_BASE_IMAGE=<your-coppeliasim-image> -t robo-arm-coppelia .
+#   docker build -f docker/Dockerfile --build-arg COPPELIASIM_BASE_IMAGE=<your-coppeliasim-image> -t robo-arm-coppelia .
+# Or via Docker Compose:
+#   docker compose -f docker/docker-compose.yml up --build
 ARG COPPELIASIM_BASE_IMAGE=murilomarinho/coppeliasim:latest
 FROM ${COPPELIASIM_BASE_IMAGE}
 

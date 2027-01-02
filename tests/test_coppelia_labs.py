@@ -226,13 +226,24 @@ class DualArmLabSpecTests(unittest.TestCase):
 
 class DockerConfigTests(unittest.TestCase):
     def test_single_stage_dockerfile_uses_coppeliasim_and_no_pybullet(self) -> None:
-        dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+        dockerfile_path = REPO_ROOT / "docker" / "Dockerfile"
+        self.assertTrue(dockerfile_path.is_file())
+        self.assertFalse((REPO_ROOT / "Dockerfile").exists())
+        dockerfile = dockerfile_path.read_text(encoding="utf-8")
         from_lines = [line for line in dockerfile.splitlines() if line.strip().startswith("FROM ")]
         self.assertEqual(len(from_lines), 1, f"expected single-stage Dockerfile, got: {from_lines}")
         self.assertIn("COPPELIASIM_BASE_IMAGE", from_lines[0])
         self.assertIn("requirements-coppelia.txt", dockerfile)
         self.assertNotIn("requirements-pybullet.txt", dockerfile)
         self.assertIn("EXPOSE 23000", dockerfile)
+
+    def test_docker_compose_lives_in_docker_dir_and_targets_docker_dockerfile(self) -> None:
+        compose_path = REPO_ROOT / "docker" / "docker-compose.yml"
+        self.assertTrue(compose_path.is_file())
+        self.assertFalse((REPO_ROOT / "docker-compose.yml").exists())
+        compose = compose_path.read_text(encoding="utf-8")
+        self.assertIn("context: ..", compose)
+        self.assertIn("dockerfile: docker/Dockerfile", compose)
 
     def test_entrypoint_syntax_is_valid(self) -> None:
         entrypoint = REPO_ROOT / "docker" / "entrypoint.sh"

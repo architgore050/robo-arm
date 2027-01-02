@@ -39,6 +39,13 @@ from .chat_history import (
 )
 from .diagnostics import DIAGNOSTICS_SCHEMA_VERSION, label_diagnostic
 from .media import save_png, save_sensor_npz
+from .provenance import (
+    PROVENANCE_LEGEND,
+    PROVENANCE_SCHEMA_VERSION,
+    done_claim_contradiction,
+    provenance_for_event,
+    unattributed_estimate_warnings,
+)
 from .sanitize import json_default, sanitize
 
 from .. import settings
@@ -342,6 +349,10 @@ class RunLogger:
         # tips from pre-PR#73 joint origins recorded under ``fingertips``
         # (see diagnostics.py schema notes).
         manifest["diagnostics_schema_version"] = DIAGNOSTICS_SCHEMA_VERSION
+        # Provenance schema stamp (provenance.py), likewise writer-owned
+        # and force-assigned: absent from manifests written before the
+        # tagging existed, where events/chat carry no `provenance` keys.
+        manifest["provenance_schema_version"] = PROVENANCE_SCHEMA_VERSION
         # The manifest policy snapshot is resolved at episode start; each
         # per-turn trace also repeats the resolved values
         # (request_timeout_seconds/max_attempts/backoff_*), which is the
@@ -387,6 +398,11 @@ class RunLogger:
         self._synthesized_model_events = 0
         self._critic_counts: dict[str, int] = {}
         self._critic_error_count = 0
+        self._estimate_as_fact_count = 0
+        # Turns whose contradicted `done` claim already produced an
+        # estimate_as_fact event (verification + rejection report the
+        # same claim twice; dedupe to one warning per turn).
+        self._done_contradiction_turns: set[int] = set()
         self._events_sync_degraded = False
         try:
             self._events = self.events_path.open("w", encoding="utf-8")
@@ -414,6 +430,23 @@ class RunLogger:
         labelled = label_diagnostic(diagnostic)
         if labelled is not None:
             event["diagnostic_ground_truth"] = labelled
+        # Provenance tags (provenance.py): writer-owned and stamped on
+        # EVERY event kind (#249) -- an empty mapping when nothing in
+        # the payload is taggable (episode_start,
+        # post_action_image_failed, ...). A caller-supplied
+        # `provenance` in the payload is replaced, never merged (#250).
+        # GT sections get per-section dotted paths from the labelled
+        # payload's own mapping, so its `commanded` section reads
+        # `diagnostic_ground_truth.commanded: commanded` (#247) instead
+        # of a wholesale-measured claim on the container.
+        computed = provenance_for_event(kind, payload)
+        if isinstance(labelled, Mapping):
+            nested = labelled.get("provenance")
+            if isinstance(nested, Mapping):
+                for section, tag in nested.items():
+                    computed[f"diagnostic_ground_truth.{section}"] = tag
+        event["provenance"] = computed
+        event["provenance_schema_version"] = PROVENANCE_SCHEMA_VERSION
         event_line = json.dumps(sanitize(event), sort_keys=True, default=json_default, allow_nan=False) + "\n"
         self._events.write(event_line)
         self._event_count += 1
@@ -436,6 +469,25 @@ class RunLogger:
         if not self._events.closed:
             self._sync_events()
             self._events.close()
+
+    # -- estimate-as-fact warnings (provenance.py) ---------------------------
+    def _emit_estimate_as_fact(self, turn: int | None, payloads: Any) -> None:
+        """Append ``estimate_as_fact`` warning events (best-effort).
+
+        Detector output is advice about the recorded payloads, never a
+        reason to fail logging: a malformed payload or a failed append
+        is swallowed here (the underlying event was already recorded).
+        """
+        if not isinstance(payloads, (list, tuple)):
+            payloads = [payloads] if payloads else []
+        for payload in payloads:
+            if not payload:
+                continue
+            try:
+                self._append("estimate_as_fact", turn, payload)
+                self._estimate_as_fact_count += 1
+            except Exception:
+                pass
 
     # -- coarse-grained log commands (the caller-facing facade) ------------
     def log_observation(self, turn: int, payload: Mapping[str, Any], *,
@@ -506,6 +558,11 @@ class RunLogger:
         if isinstance(frame_id, int):
             self._images_by_frame[frame_id] = images
         self._append("observation", turn, event_payload, diagnostic)
+        try:
+            self._emit_estimate_as_fact(turn, unattributed_estimate_warnings(
+                event_payload["objects"], context="observation.objects"))
+        except Exception:  # detector is best-effort; never break logging
+            pass
         return {"images": images, "sensor_file": sensor_file, "sensor_error": sensor_error}
 
     def log_model_call(self, turn: int | None, trace: Mapping[str, Any], *,
@@ -606,6 +663,14 @@ class RunLogger:
             "finish_reason": trace.get("response_finish_reason", trace.get("finish_reason")),
         })
         self._append("model_request", turn, event_payload, diagnostic)
+        try:
+            summary = trace.get("sensor_summary")
+            objects = (summary.get("objects_from_rgbd_segmentation")
+                       if isinstance(summary, Mapping) else None)
+            self._emit_estimate_as_fact(turn, unattributed_estimate_warnings(
+                objects, context="sensor_summary.objects_from_rgbd_segmentation"))
+        except Exception:  # detector is best-effort; never break logging
+            pass
         return {"call_id": call_id, "chat_file": chat_file, "chat_error": chat_error}
 
     def _record_cost(self, trace: Mapping[str, Any]) -> None:
@@ -896,6 +961,17 @@ class RunLogger:
             "reason": reason,
             "feedback_to_model": feedback,
         }, diagnostic)
+        # A rejected `done` claim is a commanded completion belief the
+        # oracle/task state contradicted (provenance check 1). Deduped
+        # against log_verification's warning for the same turn/claim.
+        try:
+            if turn not in self._done_contradiction_turns:
+                warning = done_claim_contradiction(action, reason=reason)
+                if warning is not None:
+                    self._done_contradiction_turns.add(turn)
+                    self._emit_estimate_as_fact(turn, warning)
+        except Exception:  # detector is best-effort; never break logging
+            pass
 
     def log_critic_alert(self, turn: int, alert: Any, *,
                          diagnostic: Mapping[str, Any] | None = None) -> None:
@@ -962,6 +1038,31 @@ class RunLogger:
             payload["distance_cm"] = data.get("distance_cm")
             payload["detail"] = data.get("detail")
         self._append("verification", turn, payload, diagnostic)
+        # Oracle verdict contradicts a `done` claim (provenance check
+        # 1): the claimed goal stays `commanded`, the verdict/distance
+        # are `measured` -- never merge them into one "fact".
+        try:
+            # Same per-turn dedupe guard as log_rejection (#248): at
+            # most one done_claim_contradicted warning per turn,
+            # regardless of whether verification or rejection reports
+            # the claim first, or a verification repeats.
+            if turn not in self._done_contradiction_turns:
+                if isinstance(data, Mapping):
+                    success = data.get("success")
+                    detail = data.get("detail")
+                    distance = data.get("distance_cm")
+                else:
+                    success = getattr(verification, "success", None)
+                    detail = getattr(verification, "detail", None)
+                    distance = getattr(verification, "distance_cm", None)
+                warning = done_claim_contradiction(
+                    action, verification_success=success,
+                    verification_detail=detail, verification_distance_cm=distance)
+                if warning is not None:
+                    self._done_contradiction_turns.add(turn)
+                    self._emit_estimate_as_fact(turn, warning)
+        except Exception:  # detector is best-effort; never break logging
+            pass
 
     # -- terminal summary ---------------------------------------------------
     def finish(self, *, success: bool, outcome_kind: str, verification: Any = None,
@@ -1026,6 +1127,7 @@ class RunLogger:
                 "post_action_images": self._post_action_image_count,
                 "post_action_image_failures": len(self._post_action_image_failures),
                 "synthesized_model_events": self._synthesized_model_events,
+                "estimate_as_fact_events": self._estimate_as_fact_count,
             },
             "cost": self._cost_summary(),
             "timings": {
@@ -1072,6 +1174,10 @@ class RunLogger:
         # its finally, so the file exists here exactly when teed).
         if (self.directory / "console.log").is_file():
             summary["console_file"] = "console.log"
+        # Provenance schema (provenance.py): summary-level tags for the
+        # oracle fields; per-event/chat tags ride in their own files.
+        summary["provenance_schema_version"] = PROVENANCE_SCHEMA_VERSION
+        summary["provenance"] = provenance_for_event("episode_end", summary)
         sanitized_summary = sanitize(summary)
         _write_json(self.directory / "summary.json", sanitized_summary, already_sanitized=True)
         (self.directory / "summary.md").write_text(
@@ -1187,6 +1293,11 @@ class RunLogger:
                 f"- Runtime critic errors (shadow critics failed; episode "
                 f"unaffected, critic_error events in events.jsonl): "
                 f"{summary['critic_errors']}")
+        if counts.get("estimate_as_fact_events"):
+            lines.append(
+                f"- Estimate-as-fact warnings (commanded/inferred value "
+                f"presented as verified fact; see legend below): "
+                f"{counts.get('estimate_as_fact_events')}")
         lines += [
             "",
             "## Cost and usage",
@@ -1232,6 +1343,7 @@ class RunLogger:
             "included in the model prompt or sensor summary; its `fingertips` are true AABB "
             "tips (`finger_joint_origins` are joint origins) -- see `diagnostics_schema_version` "
             "in `manifest.json` for that schema.",
+            f"- {PROVENANCE_LEGEND}",
         ]
         if summary.get("console_file"):
             lines.append(
