@@ -795,6 +795,11 @@ class IntentHarnessTests(unittest.TestCase):
         urlopen.return_value = response({"kind": "move", "x_cm": 20, "y_cm": 20, "z_cm": 15})
         action = intent.choose_action("move", observation())
         self.assertEqual((action.tilt_deg, action.heading_deg, action.roll_deg), (0.0, 0.0, 0.0))
+        # Null rotation fields are the same as omitting them: all-zero default.
+        urlopen.return_value = response({"kind": "move", "x_cm": 20, "y_cm": 20, "z_cm": 15,
+                                         "tilt_deg": None, "heading_deg": None, "roll_deg": None})
+        action = intent.choose_action("move", observation())
+        self.assertEqual((action.tilt_deg, action.heading_deg, action.roll_deg), (0.0, 0.0, 0.0))
         for heading, expected in ((450, 90.0), (-90, 270.0), (360, 0.0), (359.5, 359.5)):
             urlopen.return_value = response({"kind": "move", "x_cm": 20, "y_cm": 20, "z_cm": 15,
                                              "heading_deg": heading})
@@ -861,10 +866,11 @@ class IntentHarnessTests(unittest.TestCase):
         )
         events = []
         intent.choose_action("pick up the blue cube", observation(objects), on_request=events.append)
-        # v7 distinguishes traces carrying the tip-pivot angle contract
-        # (tilt/heading/roll pivot about the fingertip midpoint) from v6.
-        self.assertEqual(intent.PROMPT_VERSION, "bounded-rgbd-next-action-v7")
-        self.assertEqual(events[0]["prompt_version"], "bounded-rgbd-next-action-v7")
+        # v8 distinguishes traces carrying the optional-rotation contract
+        # (rotation fields optional, omitted/null = default straight-down)
+        # from v7's tip-pivot angle contract.
+        self.assertEqual(intent.PROMPT_VERSION, "bounded-rgbd-next-action-v8")
+        self.assertEqual(events[0]["prompt_version"], "bounded-rgbd-next-action-v8")
         prompt = events[0]["system_prompt"]
         self.assertIn("height_cm is the estimated object top", prompt)
         self.assertIn("median_surface_cm well below height_cm", prompt)
@@ -888,9 +894,15 @@ class IntentHarnessTests(unittest.TestCase):
         self.assertIn("back off and re-observe if it is lost", prompt)
         self.assertIn("settled and retried internally a bounded number of times by the simulator", prompt)
         self.assertIn("instead of repeating the same target unchanged", prompt)
-        # v7 angle contract: compass anchors, composition order, wrist
-        # reading, tip-pivot/grasp_z rule, batch rule, repeat-angles rule,
-        # tilted-finger budget and recovery rule.
+        # v8 optional-rotation contract (plus the v7 angle contract:
+        # compass anchors, composition order, wrist reading,
+        # tip-pivot/grasp_z rule, batch rule, repeat-angles rule,
+        # tilted-finger budget and recovery rule).
+        self.assertIn("Rotation is optional on move actions", prompt)
+        self.assertIn("omit tilt_deg, heading_deg and roll_deg entirely", prompt)
+        self.assertIn("exact default straight-down behaviour with no rotation, unchanged", prompt)
+        self.assertIn('rotation fields "tilt_deg":number', prompt)
+        self.assertIn("omitted/null means 0 and the default straight-down move, unchanged", prompt)
         self.assertIn("Heading has no effect when tilt_deg is 0", prompt)
         self.assertIn("roll_deg 90 makes the line run along x", prompt)
         self.assertIn("then rotate about the leaning pointing direction by roll_deg", prompt)

@@ -35,7 +35,7 @@ _SESSION_ID = os.getenv("OPENCODE_SESSION_ID", "").strip() or str(uuid.uuid4())
 # (60 s per attempt, 3 attempts, jittered exponential backoff; ~183 s/turn worst).
 REQUEST_TIMEOUT_SECONDS = MODEL_REQUEST_TIMEOUT_SECONDS
 MAX_REQUEST_ATTEMPTS = MODEL_REQUEST_MAX_ATTEMPTS
-PROMPT_VERSION = "bounded-rgbd-next-action-v7"
+PROMPT_VERSION = "bounded-rgbd-next-action-v8"
 MAX_BATCH_ACTIONS = 5
 
 
@@ -223,14 +223,18 @@ def _parse_action(result: dict, observation: Observation) -> Action:
         x, y, z = (float(result[k]) for k in ("x_cm", "y_cm", "z_cm"))
         if not (0 <= x <= WORKSPACE_WIDTH_CM and 0 <= y <= WORKSPACE_HEIGHT_CM and 0 <= z <= WORKSPACE_MAX_Z_CM):
             raise ValueError("model action is outside the simulation workspace")
-        # Optional approach angles (omitted = 0 = straight down). Any in-range
-        # number is accepted -- the prompt asks for multiples of 15, but the
-        # validator does not enforce granularity. Heading is normalised mod
-        # 360; finiteness is checked explicitly because float("nan") succeeds.
+        # Optional rotation fields: omitted (or null) = 0 = the default
+        # straight-down move, unchanged. Any in-range number is accepted --
+        # the prompt asks for multiples of 15, but the validator does not
+        # enforce granularity. Heading is normalised mod 360; finiteness is
+        # checked explicitly because float("nan") succeeds.
         angles = {}
         for name in ("tilt_deg", "heading_deg", "roll_deg"):
+            raw = result.get(name)
+            if raw is None:
+                raw = 0.0
             try:
-                value = float(result.get(name, 0.0))
+                value = float(raw)
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"{name} must be a number, got {result.get(name)!r}") from exc
             if not math.isfinite(value):
@@ -310,12 +314,13 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                           "z_cm": [0, int(WORKSPACE_MAX_Z_CM)], "tilt_deg": [0, 60],
                           "heading_deg": [0, 359], "roll_deg": [-90, 90]}}
     action_schema = (
-        '{"kind":"move","x_cm":number,"y_cm":number,"z_cm":number,'
-        '"tilt_deg":number,"heading_deg":number,"roll_deg":number}, '
+        '{"kind":"move","x_cm":number,"y_cm":number,"z_cm":number}, '
         '{"kind":"gripper","state":"open"|"closed"}, or '
-        f'{{"actions":[{{"kind":"move","x_cm":number,"y_cm":number,"z_cm":number,'
-        f'"tilt_deg":number,"heading_deg":number,"roll_deg":number}}, '
-        f'{{"kind":"gripper","state":"open"|"closed"}}, ...]}} with 1 to {MAX_BATCH_ACTIONS} actions'
+        f'{{"actions":[{{"kind":"move","x_cm":number,"y_cm":number,"z_cm":number}}, '
+        f'{{"kind":"gripper","state":"open"|"closed"}}, ...]}} with 1 to {MAX_BATCH_ACTIONS} actions. '
+        'On any move, the rotation fields "tilt_deg":number, "heading_deg":number and '
+        '"roll_deg":number are OPTIONAL: omit them (or send null) unless a rotation is '
+        'needed; omitted/null means 0 and the default straight-down move, unchanged.'
     )
     prompt = "".join([
         "Choose actions for the simulated Franka Panda using the current camera view(s) and sensor summary. ",
@@ -351,9 +356,11 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "it can be rejected, so a move rejection means the target was not reached within 2 cm even ",
         "after retries: approach from a different staging pose (for example a higher hover, then ",
         "descend) instead of repeating the same target unchanged. ",
-        "Angle fields on move actions (all optional; omit them for a normal straight-down move, the default "
-        "- stay at zero angles unless a side approach, a turned finger line, or clearing the forearm from "
-        "the fixed camera would help): \"tilt_deg\" (0-60) leans the gripper away from straight-down toward "
+        "Rotation is optional on move actions: omit tilt_deg, heading_deg and roll_deg entirely "
+        "(null also means omitted) for every normal move - omitted/null is treated as 0, i.e. the "
+        "exact default straight-down behaviour with no rotation, unchanged. Only add rotation fields "
+        "when a side approach, a turned finger line, or clearing the forearm from "
+        "the fixed camera would help: \"tilt_deg\" (0-60) leans the gripper away from straight-down toward "
         "\"heading_deg\" - in the fixed image, clockwise from above: 0 is the top edge (+y), 90 the right "
         "edge (+x), 180 the bottom (-y), 270 the left (-x). Heading has no effect when tilt_deg is 0. "
         "\"roll_deg\" (-90..90) rotates the gripper about its pointing direction: first lean by tilt_deg, "
