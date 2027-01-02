@@ -37,11 +37,15 @@ string piece -- ``chr()``/``bytes()`` joins, ``getattr`` tricks, names built
 at runtime -- is not folded and remains allowed; this guard targets
 accidental copy-back and simple split/concatenation reintroductions, not
 adversarial concealment. Comments are likewise invisible to the AST.
-Bounded folding (#208): ``str * int`` repeats fold only for a static
-non-negative count up to ``_MAX_STATIC_REPEAT`` and ``**`` folds only for
-bounded exponents/results, so a planted absurd form cannot make the guard
-allocate unbounded strings/ints; starred tuple-unpack assignments remain
-skipped as documented at ``_numeric_assignments``.
+Bounded folding (#208/#229): ``str * int`` repeats fold only for a static
+non-negative count up to ``_MAX_STATIC_REPEAT`` and only while the total
+folded piece count stays within that cap (nested repeats return a gap
+instead of compounding), ``**`` folds only for bounded
+exponents/results, and the split matcher is iterative -- so a planted
+absurd form cannot make the guard allocate unbounded strings/ints,
+build unbounded piece lists, or recurse without bound; starred
+tuple-unpack assignments remain skipped as documented at
+``_numeric_assignments``.
 
 Prose scenario counts in docs/README are deliberately not guarded: a cheap
 regex cannot tell a total ("all seven scenarios") from a subset instruction
@@ -321,6 +325,9 @@ def _str_pieces(node: ast.expr) -> list[str | None] | None:
         # string form repeated by a folded integer count. Counts beyond
         # _MAX_STATIC_REPEAT are not folded (accepted bound, see module
         # docstring); a negative count is the empty string at runtime.
+        # The cap bounds total folded pieces, not just each count
+        # (#229): nested repeats (`("x" * 100) * 100`) stop compounding
+        # once `len(pieces) * count` would exceed _MAX_STATIC_REPEAT.
         for pieces_node, count_node in ((node.left, node.right), (node.right, node.left)):
             pieces = _str_pieces(pieces_node)
             if pieces is None:
@@ -329,7 +336,8 @@ def _str_pieces(node: ast.expr) -> list[str | None] | None:
             if isinstance(count, int) and not isinstance(count, bool):
                 if count < 0:
                     return []
-                if count <= _MAX_STATIC_REPEAT:
+                if count <= _MAX_STATIC_REPEAT \
+                        and len(pieces) * count <= _MAX_STATIC_REPEAT:
                     return pieces * count
             return None
         return None
@@ -394,34 +402,36 @@ def _forbidden_split_across_pieces(pieces: list[str | None], forbidden: str) -> 
     segment (a short final segment may complete it). Requiring segments
     of at least three characters keeps ordinary f-strings -- whose
     fragments can share single letters -- from false-positiving.
+
+    Evaluated as an iterative suffix DP over (piece index, forbidden
+    offset) instead of recursing per piece (#229): a repeat-folded
+    piece list can hold up to ``_MAX_STATIC_REPEAT`` literals, whose
+    recursion depth would exceed the interpreter stack.
     """
     literals = [piece for piece in pieces if piece]
     if len(literals) < 2:
         return False
-    memo: dict[tuple[int, int], bool] = {}
-
-    def can_match(index: int, pos: int) -> bool:
-        if pos == len(forbidden):
-            return True
-        if index >= len(literals):
-            return False
-        key = (index, pos)
-        if key in memo:
-            return memo[key]
-        result = can_match(index + 1, pos)  # skip this piece entirely
-        if not result:
-            remaining = len(forbidden) - pos
+    width = len(forbidden)
+    # dp_next[pos]: literals[index+1:] can supply forbidden[pos:].
+    # Base row (past the last literal): only the empty remainder.
+    dp_next = [pos == width for pos in range(width + 1)]
+    for index in range(len(literals) - 1, -1, -1):
+        piece = literals[index]
+        dp_cur = [False] * (width + 1)
+        dp_cur[width] = True
+        for pos in range(width):
+            if dp_next[pos]:  # skip this piece entirely
+                dp_cur[pos] = True
+                continue
+            remaining = width - pos
             lengths = [remaining] if remaining < 3 else range(3, remaining + 1)
-            for length in lengths:
-                if forbidden[pos : pos + length] in literals[index] and can_match(
-                    index + 1, pos + length
-                ):
-                    result = True
-                    break
-        memo[key] = result
-        return result
-
-    return can_match(0, 0)
+            dp_cur[pos] = any(
+                forbidden[pos:pos + length] in piece
+                and dp_next[pos + length]
+                for length in lengths
+            )
+        dp_next = dp_cur
+    return dp_next[0]
 
 
 def _scenario_names_in(node: ast.expr, scenario_set: frozenset[str]) -> set[str]:
@@ -791,6 +801,34 @@ class BenchmarksConstantsTests(unittest.TestCase):
         for label, (source, converted) in cases.items():
             with self.subTest(label=label):
                 self.assertEqual(violations_for_source(source, converted=converted), [])
+
+    def test_guard_repeat_folding_is_bounded(self):
+        # Issue #229: the per-node repeat cap did not bound total
+        # folded pieces, and the split matcher recursed per literal,
+        # so max/nested repeats (`"x" * 1000`, `(("bounded-rgbd-" *
+        # 100) * 100)`) crashed the guard with RecursionError. Total
+        # pieces are capped in _str_pieces and the matcher is
+        # iterative now; these forms must return promptly (a verdict,
+        # never a raise), while the *1 split positive control is
+        # still caught.
+        import time
+
+        cases = [
+            ('P = ("bounded-rgbd-" * 1000)\n', False, []),
+            ('P = (("bounded-rgbd-" * 100) * 100)\n', False, []),
+            ('P = "x" * 1000\n', False, []),
+            ('P = "ab" * 600\n', False, []),
+            ('P = ("bounded-rgbd-" * 1) + "next-action"\n', False, "caught"),
+        ]
+        for source, converted, expected in cases:
+            with self.subTest(source=source.strip()):
+                start = time.perf_counter()
+                violations = violations_for_source(source, converted=converted)
+                self.assertLess(time.perf_counter() - start, 2.0)
+                if expected == "caught":
+                    self.assertNotEqual(violations, [])
+                else:
+                    self.assertEqual(violations, expected)
 
     def test_catalog_url_is_pinned(self):
         # The single allowed CATALOG_URL literal pin: a typo in settings.py
