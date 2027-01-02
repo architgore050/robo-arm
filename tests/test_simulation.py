@@ -10,7 +10,14 @@ import numpy as np
 from roboarm import intent
 from roboarm.constants import WORKSPACE_ORIGIN_M
 from roboarm.perception import perceive
-from roboarm.sim import TableSim, _approach_orientation, _move_accepted, _orientation_error_deg
+from roboarm.sim import (
+    TableSim,
+    _TIP_OFFSET_LOCAL_M,
+    _angled_ee_target,
+    _approach_orientation,
+    _move_accepted,
+    _orientation_error_deg,
+)
 from roboarm.scenarios import Scenario, evaluate_placement, make_scenario, scenario_names
 from roboarm.evaluation import evaluate_scenario, run_catalog
 from roboarm.verification import verify_placement
@@ -839,6 +846,81 @@ class ApproachAngleTests(unittest.TestCase):
                 self.assertAlmostEqual(actual, expected, places=9)
         for heading in (0, 90, 200, 359):
             self.assertEqual(_approach_orientation(0, heading, 0, self.BASE), self.BASE)
+
+    def test_tip_pivot_target_identities(self):
+        # Pure geometry of _angled_ee_target: the EE target is offset so the
+        # tip point (midpoint between fingertip ends, _TIP_OFFSET_LOCAL_M
+        # past the EE origin along local +Z) lands where it would
+        # straight-down at the same workspace command.
+        workspace_target = (0.45, 0.0, 0.805)
+        tip_down = (workspace_target[0], workspace_target[1],
+                    workspace_target[2] - _TIP_OFFSET_LOCAL_M[2])
+        d = _TIP_OFFSET_LOCAL_M[2]
+        for heading in (0, 90, 200, 359):
+            # Zero tilt/roll: identity for every heading (legacy path).
+            self.assertEqual(
+                _angled_ee_target(workspace_target, self.BASE,
+                                  _approach_orientation(0, heading, 0, self.BASE)),
+                workspace_target)
+        for roll in (-90, -45, 45, 90):
+            # Roll-only: the tip offset lies on the pointing axis a roll
+            # rotates about, so the EE target is unchanged (the wrist joint
+            # and the tip share that axis line; roll needs no compensation).
+            for actual, expected in zip(
+                    _angled_ee_target(workspace_target, self.BASE,
+                                      _approach_orientation(0, 90, roll, self.BASE)),
+                    workspace_target):
+                self.assertAlmostEqual(actual, expected, places=9)
+        for tilt, heading in ((30, 0), (30, 90), (30, 180), (30, 270), (45, 45)):
+            commanded = _approach_orientation(tilt, heading, 30, self.BASE)
+            ee_target = _angled_ee_target(workspace_target, self.BASE, commanded)
+            # Tip placed by the compensated EE target at the commanded
+            # orientation equals the straight-down tip location.
+            columns = _rotation_columns(commanded)
+            tip_placed = tuple(ee_target[i] + d * columns[2][i] for i in range(3))
+            for actual, expected in zip(tip_placed, tip_down):
+                self.assertAlmostEqual(actual, expected, places=9)
+            # ...and the EE target itself moved off the workspace target by
+            # d * (down - pointing): opposite the lean, slightly down.
+            t, h = math.radians(tilt), math.radians(heading)
+            pointing = (math.sin(t) * math.sin(h), math.sin(t) * math.cos(h), -math.cos(t))
+            for i in range(3):
+                self.assertAlmostEqual(ee_target[i] - workspace_target[i],
+                                       d * ((0, 0, -1)[i] - pointing[i]), places=9)
+
+    def _tip_world(self, sim):
+        """World position of the tip point (midpoint between fingertip ends)."""
+        p = sim.p
+        state = p.getLinkState(sim.robot, sim.ee_link, computeForwardKinematics=True,
+                               physicsClientId=sim.client)
+        tip, _ = p.multiplyTransforms(state[4], state[5], _TIP_OFFSET_LOCAL_M, (0, 0, 0, 1))
+        return tip
+
+    def test_angled_moves_keep_tip_at_commanded_point_in_sim(self):
+        # Real TableSim tip-pivot proof: from a straight-down hover, an
+        # angled move to a fixed commanded (30, 30, 20) must place the tip
+        # midpoint at its straight-down location for that command
+        # (workspace x/y, z_cm - 3.13 cm above the table) within 0.5 cm.
+        # Before tip-pivot compensation the same probes deviated 0.6-1.0 cm
+        # (the EE origin, 1.13 cm behind the tip, was the pivot instead).
+        expected_tip = (WORKSPACE_ORIGIN_M[0] + 0.30, WORKSPACE_ORIGIN_M[1] + 0.30,
+                        TableSim.table_z + 0.20 - 0.02 - _TIP_OFFSET_LOCAL_M[2])
+        for angles in ({},
+                       {"tilt_deg": 30, "heading_deg": 0},
+                       {"tilt_deg": 30, "heading_deg": 90},
+                       {"tilt_deg": 45, "heading_deg": 90},
+                       {"roll_deg": 45},
+                       {"roll_deg": -45}):
+            sim = TableSim()
+            try:
+                self.assertTrue(sim.execute(Action("move", 30, 30, 25)).accepted)
+                result = sim.execute(Action("move", 30, 30, 20, **angles))
+                self.assertTrue(result.accepted, f"{angles}: {result.detail}")
+                deviation_m = math.dist(self._tip_world(sim), expected_tip)
+                self.assertLess(deviation_m, 0.005,
+                                f"{angles}: tip deviation {deviation_m * 100:.2f} cm")
+            finally:
+                sim.close()
 
     def _finger_axis(self, sim):
         p = sim.p

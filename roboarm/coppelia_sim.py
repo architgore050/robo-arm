@@ -43,6 +43,7 @@ from .sim import (
     SimObject,
     _aabbs_overlap,
     _action_angles,
+    _angled_ee_target,
     _approach_orientation,
     _move_accepted,
     _orientation_error_deg,
@@ -108,6 +109,7 @@ PAD_COLOR_RGB = (0.9, 0.9, 0.2)
 # 7 mm into the table.  With the centre at 0.089 the scripted grasp (EE z 0.661) puts the pads at
 # world z 0.650..0.704: across the 5 cm cube's side faces (0.625..0.675) and 2.5 cm above the table.
 PAD_TIP_PAST_EE_M = 0.011               # fingertip (lowest pad point) sits 1.1 cm past the EE plane
+TIP_OFFSET_LOCAL_M = (0.0, 0.0, PAD_TIP_PAST_EE_M)  # tip-pivot point in the EE frame (see sim._angled_ee_target)
 PAD_CENTRE_IN_HAND_M = EE_IN_HAND_M[2] + PAD_TIP_PAST_EE_M - PAD_SIZES_M[2] / 2   # 0.089
 GRASP_SENSOR_IN_HAND_M = (0.0, 0.0, 0.05)
 
@@ -1281,8 +1283,21 @@ class CoppeliaTableSim:
                 f"target is outside the {WORKSPACE_WIDTH_CM:g} x {WORKSPACE_HEIGHT_CM:g} "
                 f"x {WORKSPACE_MAX_Z_CM:g} cm workspace"]
             return verdict
+        angles = _action_angles(action)
+        if angles is None:
+            verdict["feasible"], verdict["would_reject"] = False, True
+            verdict["reachable"] = False
+            verdict["reasons"] = ["move rejected: tilt_deg must be within 0..60, heading_deg finite "
+                                  "(normalised mod 360), roll_deg within -90..90"]
+            return verdict
+        tilt_deg, heading_deg, roll_deg = angles
         target = workspace_target_m(x, y, z, self.table_z)
-        orientation = self._orientation
+        angled = tilt_deg != 0.0 or roll_deg != 0.0
+        orientation = (_approach_orientation(tilt_deg, heading_deg, roll_deg, self._orientation)
+                       if angled else self._orientation)
+        # Mirror execute: angled moves pivot about the tip point.
+        target = (_angled_ee_target(target, self._orientation, orientation, TIP_OFFSET_LOCAL_M)
+                  if angled else target)
         try:
             joints = self._solve_ik(target, orientation)
             if len(joints) < len(self.arm_joints):
@@ -1362,10 +1377,14 @@ class CoppeliaTableSim:
             target = workspace_target_m(x, y, z, self.table_z)
             # Same contract as TableSim: all-zero angles (heading alone is a
             # no-op at tilt 0) keep the calibrated straight-down orientation
-            # exactly; angled moves compose tilt-then-roll on that base.
+            # exactly; angled moves compose tilt-then-roll on that base and
+            # pivot about the tip point (TIP_OFFSET_LOCAL_M in the EE frame,
+            # this backend's own 1.1 cm past the EE plane).
             angled = tilt_deg != 0.0 or roll_deg != 0.0
             orientation = (_approach_orientation(tilt_deg, heading_deg, roll_deg, self._orientation)
                            if angled else self._orientation)
+            target = (_angled_ee_target(target, self._orientation, orientation, TIP_OFFSET_LOCAL_M)
+                      if angled else target)
             prev_round_err_m = None
             error = math.inf
             orientation_error = math.inf

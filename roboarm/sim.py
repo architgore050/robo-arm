@@ -102,6 +102,52 @@ def _approach_orientation(tilt_deg, heading_deg, roll_deg, base_quaternion):
         _quaternion_axis_angle((0.0, 0.0, 1.0), roll_deg))
 
 
+# Tip point in the EE (link-11 panda_grasptarget) frame: the midpoint
+# between the two fingertip ends, 1.13 cm past the grasptarget origin along
+# the pointing (+Z local) axis. Measured straight-down in TableSim from the
+# finger-link AABBs (EE-local z span [-0.0505, +0.0113]; EE world z minus
+# finger AABB bottom = 0.0113 m), hence tips sit z_cm - 3.13 (prompt: 3.1).
+# The Coppelia backend's pads are built with the same far end at 0.011 m
+# (PAD_TIP_PAST_EE_M) and pass their own offset to the helper below.
+_TIP_OFFSET_LOCAL_M = (0.0, 0.0, 0.0113)
+
+
+def _quaternion_rotate_vector(quaternion, vector):
+    """``R(quaternion) @ vector`` for a unit xyzw quaternion (Hamilton form)."""
+    x, y, z = vector
+    rotated = _quaternion_multiply(
+        _quaternion_multiply(quaternion, (x, y, z, 0.0)),
+        (-quaternion[0], -quaternion[1], -quaternion[2], quaternion[3]))
+    return rotated[:3]
+
+
+def _angled_ee_target(workspace_target, base_quaternion, commanded_quaternion,
+                      tip_offset_local=_TIP_OFFSET_LOCAL_M):
+    """EE-link IK target for an angled move: rotate about the TIP, not the EE.
+
+    ``workspace_target`` is the legacy straight-down EE target for the
+    commanded (x_cm, y_cm, z_cm). The commanded point for an angled move is
+    the TIP point (midpoint between the fingertip ends) at the location it
+    would occupy straight-down at the same command, i.e.
+    ``tip_target = workspace_target + R_base @ tip_offset``; the EE origin
+    IK target is then ``tip_target - R_commanded @ tip_offset``. The hand
+    therefore swings (mostly the wrist/hand origin, 10.5 cm behind the EE)
+    around a tip point that does not move when only angles change.
+
+    Degenerate cases reduce exactly: tilt = roll = 0 gives
+    ``workspace_target`` (callers keep the legacy branch for byte identity
+    anyway), and a roll-only move also gives ``workspace_target`` because
+    the tip offset lies on the pointing axis, which a roll about that axis
+    leaves invariant -- roll already pivots about the tip/axis line through
+    the EE origin. The tip guard still sees the real candidate pose, so a
+    tilted low finger (off-axis) is certified separately.
+    """
+    base_offset = _quaternion_rotate_vector(base_quaternion, tip_offset_local)
+    commanded_offset = _quaternion_rotate_vector(commanded_quaternion, tip_offset_local)
+    return tuple(workspace_target[i] + base_offset[i] - commanded_offset[i]
+                 for i in range(3))
+
+
 def _action_angles(action) -> tuple[float, float, float] | None:
     """``(tilt_deg, heading_deg, roll_deg)`` for a move action, or None if invalid.
 
@@ -418,7 +464,22 @@ class TableSim:
                 f"x {WORKSPACE_MAX_Z_CM:g} cm workspace"]
             return verdict
         target = (WORKSPACE_ORIGIN_M[0] + x / 100, WORKSPACE_ORIGIN_M[1] + y / 100, self.table_z + z / 100 - 0.02)
-        orientation = p.getQuaternionFromEuler((math.pi, 0, 0))
+        angles = _action_angles(action)
+        if angles is None:
+            verdict["feasible"], verdict["would_reject"] = False, True
+            verdict["reachable"] = False
+            verdict["reasons"] = ["move rejected: tilt_deg must be within 0..60, heading_deg finite "
+                                  "(normalised mod 360), roll_deg within -90..90"]
+            return verdict
+        tilt_deg, heading_deg, roll_deg = angles
+        base_orientation = p.getQuaternionFromEuler((math.pi, 0, 0))
+        angled = tilt_deg != 0.0 or roll_deg != 0.0
+        orientation = (_approach_orientation(tilt_deg, heading_deg, roll_deg, base_orientation)
+                       if angled else base_orientation)
+        # Mirror execute: angled moves pivot about the tip point, so the EE
+        # IK target (not the workspace target) is what IK must reach.
+        target = (_angled_ee_target(target, base_orientation, orientation)
+                  if angled else target)
         try:
             joints = p.calculateInverseKinematics(self.robot, self.ee_link, target, orientation,
                                                   maxNumIterations=100, residualThreshold=1e-4,
@@ -497,21 +558,30 @@ class TableSim:
                 return ActionResult(False, "move rejected: tilt_deg must be within 0..60, heading_deg finite "
                                            "(normalised mod 360), roll_deg within -90..90")
             tilt_deg, heading_deg, roll_deg = angles
-            # z semantics are unchanged by tilt/roll (target below); what changes
-            # is where the fingers sit relative to it, so grasp_z_cm's straight-
-            # down fingertip budget does not hold under tilt -- the per-round tip
-            # guard below certifies the actual candidate pose either way.
+            # Commanded (x, y, z) keeps its legacy meaning below, but an angled
+            # move pivots the hand about the TIP point (midpoint between the
+            # fingertip ends, _TIP_OFFSET_LOCAL_M past the EE origin), not
+            # about the EE/wrist: the EE IK target is offset back along the
+            # commanded pointing axis so the tip lands exactly where it would
+            # straight-down at the same command (see _angled_ee_target).
+            # grasp_z_cm therefore still places the fingertip midpoint
+            # 3.1 cm below z_cm when angled; only the off-axis low finger
+            # drops further, which the per-round tip guard below certifies on
+            # the actual candidate pose.
             target = (WORKSPACE_ORIGIN_M[0] + x / 100, WORKSPACE_ORIGIN_M[1] + y / 100, self.table_z + z / 100 - 0.02)
             # Keep today's exact orientation path when no angle is in effect
             # (tilt and roll both 0; heading alone is a no-op at tilt 0), so the
             # default behaviour -- IK seeding included -- is byte-identical.
-            # Otherwise compose tilt-then-roll on the same straight-down base.
-            # IK stays seeded from the current joints (PyBullet default);
-            # sequential seeding was materially more reliable in probes.
+            # Otherwise compose tilt-then-roll on the same straight-down base
+            # and pivot about the tip. IK stays seeded from the current joints
+            # (PyBullet default); sequential seeding was materially more
+            # reliable in probes.
             angled = tilt_deg != 0.0 or roll_deg != 0.0
             base_orientation = p.getQuaternionFromEuler((math.pi, 0, 0))
             orientation = (_approach_orientation(tilt_deg, heading_deg, roll_deg, base_orientation)
                            if angled else base_orientation)
+            target = (_angled_ee_target(target, base_orientation, orientation)
+                      if angled else target)
             prev_round_err_m = None
             error = math.inf
             orientation_error = math.inf

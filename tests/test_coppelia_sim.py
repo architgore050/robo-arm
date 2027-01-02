@@ -1600,6 +1600,42 @@ class MoveTests(unittest.TestCase):
         self.assertTrue(result.accepted, result.detail)
         expected = cs._approach_orientation(30, 90, -45, self.sim._orientation)
         np.testing.assert_allclose(self.sim._ee_pose()[1], expected, atol=1e-5)
+        # Tip pivot: the EE (dummy) pose is offset from the workspace target
+        # so the tip point (TIP_OFFSET_LOCAL_M in the EE frame, this
+        # backend's fingertip end 1.1 cm past the EE plane) lands at its
+        # straight-down location for the same command.
+        expected_target = cs._angled_ee_target(
+            cs.workspace_target_m(35, 16, 15.6), self.sim._orientation, expected,
+            cs.TIP_OFFSET_LOCAL_M)
+        np.testing.assert_allclose(self.sim._ee_pose()[0], expected_target, atol=1e-4)
+        self.assertFalse(np.allclose(expected_target, cs.workspace_target_m(35, 16, 15.6)))
+
+    def test_roll_only_move_keeps_workspace_target(self):
+        # Roll rotates about the pointing axis, on which the tip offset
+        # lies, so a roll-only move needs no tip-pivot compensation: the EE
+        # target is the plain workspace target (same as TableSim).
+        self.assertTrue(self.sim.execute(Action("move", 35, 16, 15.6)).accepted)
+        result = self.sim.execute(Action("move", 35, 16, 15.6, roll_deg=45))
+        self.assertTrue(result.accepted, result.detail)
+        # atol is the fake settle accuracy for a rolled pose (the 2 cm
+        # acceptance gate is what execute enforces); cm-level would fail.
+        np.testing.assert_allclose(self.sim._ee_pose()[0],
+                                   cs.workspace_target_m(35, 16, 15.6), atol=5e-3)
+        # Fake settle lands within the 10 deg orientation gate, not exact.
+        self.assertLess(cs._orientation_error_deg(
+            self.sim._ee_pose()[1],
+            cs._approach_orientation(0, 0, 45, self.sim._orientation)), 10.0)
+
+    def test_preview_move_angled_uses_tip_pivot_target(self):
+        verdict = self.sim.preview_move(
+            Action("move", 35, 16, 20, tilt_deg=30, heading_deg=90, roll_deg=-45))
+        self.assertTrue(verdict["supported"])
+        self.assertTrue(verdict["feasible"], verdict)
+        expected_orientation = cs._approach_orientation(30, 90, -45, self.sim._orientation)
+        expected_target = cs._angled_ee_target(
+            cs.workspace_target_m(35, 16, 20), self.sim._orientation,
+            expected_orientation, cs.TIP_OFFSET_LOCAL_M)
+        np.testing.assert_allclose(verdict["candidate_ee_world_m"], expected_target, atol=1e-4)
 
     def test_fingertip_guard_bracket(self):
         for z_cm in (0, 3, 3.2):
