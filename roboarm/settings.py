@@ -86,6 +86,34 @@ COPPELIA_ENGINES = ("mujoco", "bullet")
 # optional client is not installed).
 COPPELIA_CLIENT_PACKAGE = "coppeliasim-zmqremoteapi-client"
 
+# Perception v2 provider selection (docs/PERCEPTION_V2_DESIGN.md §6.1/§8.3).
+# Call-time resolved like the simulator backend; an explicit mode argument
+# always wins. The default stays "oracle" through P1 (design §8.2) — the P2
+# flip is a separate PR — so existing consumers and parity fixtures are
+# unchanged unless ROBOARM_PERCEPTION_MODE (or an explicit argument) says so.
+PERCEPTION_MODE_ENV = "ROBOARM_PERCEPTION_MODE"
+PERCEPTION_MODE_DEFAULT = "oracle"
+PERCEPTION_MODES = ("oracle", "fake", "recorded", "sam3", "groundingdino_sam2", "owl_yolo")
+# Geometry-derived grasp eligibility thresholds (§7.1, #232/#233).
+PERCEPTION_BOTTOM_MAX_CM = 3.5
+PERCEPTION_MIN_THICKNESS_CM = 2.0
+PERCEPTION_MAX_POSE_UNCERTAINTY_CM = 2.0
+# Tracker / receipt thresholds (§6.3/§6.4).
+PERCEPTION_UNKNOWN_DISPLAY_CAP = 8
+PERCEPTION_MOVE_THRESHOLD_CM = 1.0
+PERCEPTION_STALE_TURNS = 3
+PERCEPTION_STATIC_GATE_CAP_CM = 7.5
+PERCEPTION_CARRIED_GATE_CM = 15.0
+# Scoring-side association thresholds (§7.3, #221).
+PERCEPTION_ASSOC_MIN_IOU = 0.30
+PERCEPTION_ASSOC_MIN_MARGIN = 0.10
+PERCEPTION_ASSOC_CENTRE_MAX_CM = 3.0
+PERCEPTION_ASSOC_CENTRE_MARGIN_CM = 2.0
+# Arm/table suspect suppression (§6.2/§6.7).
+PERCEPTION_TABLE_SUSPECT_SPAN_CM = 30.0
+PERCEPTION_TABLE_SUSPECT_MAX_HEIGHT_CM = 1.0
+PERCEPTION_EE_SUPPRESS_FRACTION = 0.5
+
 
 @dataclass(frozen=True)
 class ModelRequestPolicy:
@@ -304,6 +332,17 @@ def sim_backend() -> str:
     """
     load_local_env()
     return _env_choice(SIM_BACKEND_ENV, SIM_BACKEND_DEFAULT, SIM_BACKENDS)
+
+
+def perception_mode() -> str:
+    """Resolve the perception provider mode, honouring ``ROBOARM_PERCEPTION_MODE``.
+
+    Defaults to ``"oracle"`` (the labelled renderer-segmentation provider)
+    until the design's P2 flip; fleet-wide env overrides apply from the
+    next episode, mirroring :func:`sim_backend`.
+    """
+    load_local_env()
+    return _env_choice(PERCEPTION_MODE_ENV, PERCEPTION_MODE_DEFAULT, PERCEPTION_MODES)
 
 
 def coppelia_settings() -> CoppeliaSettings:
