@@ -278,15 +278,17 @@ everything downstream (lifting → tracking → receipt → prompt) is tested wi
   `label="robot_suspect"` and excluded from the receipt (counted in diagnostics). A fuller
   FK-projected link-mask exclusion is P1 work if layer (2) proves insufficient at the spike;
   renderer seg is never used for this in detector mode (that would reintroduce GT, §7.3 barrier);
-  (3) **table-plane filter:** regions with `bottom_cm ≈ 0`, height < 1 cm, and span > settings
+  (3) **table-plane filter:** regions with fused `bottom_cm ≈ 0` (§7.1 estimator), height < 1 cm, and span > settings
   threshold (default 30 cm) are `table_suspect`, excluded likewise. Suspect regions are logged
   with counts so suppression failures are visible in Stage A precision, not hidden.
 - **Depth is for lifting only.** Masks come from RGB; depth (simulator metric, or Depth Anything
   metric fallback on a real RGB-only camera, D2) unprojects mask pixels to workspace cm with the
   existing inverse-projection math (kept, §8.1), hardened:
   - valid = finite, strictly inside (near, far) — existing rule kept;
-  - outlier trim (decision rule, #225): per axis, `scale = 1.4826 * MAD`; threshold =
-    `max(3 * scale, 0.5 cm)`; drop points outside median ± threshold, one pass. **MAD = 0 case:**
+  - outlier trim (decision rule, #225; scope narrowed by #232 probe): per axis, `scale = 1.4826 * MAD`; threshold =
+    `max(3 * scale, 0.5 cm)`; drop points outside median ± threshold, one pass — **xy-centre
+    statistics only**; z-percentile estimators (top95, bottom band) use raw range-valid points
+    (§7.1). **MAD = 0 case:**
     the 0.5 cm floor keeps the trim defined (constant-depth masks lose nothing — pinned by a
     fake-provider test); **< 20 valid points:** trim is skipped entirely (spread unestimable on
     slivers — the ≥5 px emission floor still applies, geometry flagged by `geometry_quality`);
@@ -303,6 +305,11 @@ everything downstream (lifting → tracking → receipt → prompt) is tested wi
     (`roboarm/evaluation.py:110`, which consumes `height_cm` as top-above-table) keep their
     contract unchanged (§7.1, #220). The object's own thickness on a support is reported
     separately as `thickness_cm = height_cm - bottom_cm`, never substituted into the grasp recipe;
+  - bottom (support) = **min over contributing views of bbox-bottom-band p1(z)** on raw
+    range-valid points (lowest 25% of mask-bbox image rows per view) — estimator, probe
+    distributions, and the 3.5 cm eligibility threshold are specified in §7.1 (#232). The MAD
+    trim above applies to xy-centre statistics only; applying it to z collapses top-down views
+    to their top face (MAD≈0) and destroys the support signal (probe, §7.1);
   - yaw = principal axis of top-view inlier xy (PCA), reported with a `yaw_confident` flag false
     for near-square footprints (sign/axis ambiguity stated, not hidden);
   - uncertainties: `pose_uncertainty_cm` from inlier spread + view sliver factor;
@@ -446,7 +453,9 @@ ObjectEstimateV2
   centre_source: "aabb"|"median"  # which centre estimator won (§6.2 full_view test, #225)
   geometry_quality: float      # defined metric (§6.3); replaces v1 pixel-count confidence
   height_cm: float             # V1 SEMANTICS KEPT: visible top ABOVE TABLE (top95 estimator, #220)
-  bottom_cm: float             # lowest inlier surface above table (5th-percentile z; ~0 on table)
+  bottom_cm: float             # SUPPORT estimate (#232): min over contributing views of the
+                               # bbox-bottom-band p1(z) on RAW range-valid points (no MAD trim);
+                               # ~0 for table-resting objects (probe distributions §7.1)
   thickness_cm: float          # height_cm - bottom_cm (informational; NEVER the grasp_z input)
   size_cm: [dx, dy]            # percentile AABB extents
   yaw_deg: float | None        # principal axis; None when footprint ~square / unreliable
@@ -497,14 +506,39 @@ its base 5 cm above the table and top at 12 cm ⇒ `height_cm=12`, `grasp_z=max(
 (tips ≈8.9 cm, inside the object's 5–12 cm span); the withdrawn formula would have given
 `height=7 ⇒ grasp_z=7` (tips ≈3.9 cm, below the base, into the support).
 
-**`grasp_z_cm` eligibility is geometry-derived, not a label classifier** (review question under
-#220): emitted iff `geometry_valid` AND `visibility="visible"` AND `bottom_cm ≤ 1.0` (object rests
-on/near the table, so the table-relative recipe is the right one) AND `thickness_cm ≥ 2.0` AND
-`pose_uncertainty_cm ≤ 2.0`; thresholds are settings values pinned by fake-provider tests in P0.
-All other objects (supported/stacked, unknown-thin, uncertain) get `None` — the prompt already
-forbids substituting `height_cm` for `grasp_z_cm`, and P3 grasp candidates are the eventual
-replacement for the `None` cases. No label list is consulted, so a novel label never changes
-whether the recipe is offered.
+**`bottom_cm` estimator and `grasp_z_cm` eligibility (#232, probe-verified).** The round-1
+estimator (p5 of visible-surface z, threshold ≤1.0 cm) is withdrawn — it does not measure
+support. Root cause, measured on sim frames (author probe, all 7 catalog scenarios × seeds
+0/1/2 at var 2, initial captures, 72 objects, oracle masks measuring the *proposed estimator*;
+reviewer probe numbers reproduced exactly for `four_object_clutter` s0): from the healthy
+primary top-down view, a table-resting cube's visible points are overwhelmingly its top face
+plus an upper side-face strip — the bottom edge is occluded by the cube itself and sampled by
+almost no pixels — so raw p5(z) sits at 2.03–3.48 cm for that scene (catalog primary raw p5:
+median 1.49, max 9.97; 0% ≤1.0 once the §6.2 MAD trim is applied, because MAD≈0 on the dominant
+top face collapses the trim to "top face only", trim-p5 median 6.0). The wrist view, seeing side
+faces down to the table, reads raw p5 median 0.64 cm. **Replacement estimator:** `bottom_cm` =
+**min over contributing views of p1(z) restricted to the lowest 25% image rows of the mask
+bbox**, computed on raw range-valid points (MAD trim applies to xy-centre statistics only, never
+to z/bottom/top95 percentiles). Probe distributions for this estimator: fused (min primary/wrist)
+catalog resting cubes — n=66, median 0.17, p95 0.75, **max 2.89 cm, 100% ≤3.5**; the 6 objects
+invisible to the wrist at initial pose pass on primary alone (band-p1 0.21–1.43). A synthetic
+stacked cube (h5 blue teleported onto h8 green in `four_object_clutter` s0, settled) reads
+primary band-p1 **9.74 cm** (true base 8.0) — cleanly separated from resting. Primary-preferred
+fusion therefore still supplies fused centre/height as before, but `bottom_cm` is explicitly the
+min-over-views support estimate, whichever view saw lowest.
+
+**Eligibility (geometry-derived, not a label classifier):** `grasp_z_cm` emitted iff
+`geometry_valid` AND `visibility="visible"` AND **`bottom_cm ≤ 3.5`** (fused support estimate:
+table-resting objects pass from either view — probe max 2.89 — stacked/supported fail at ≈9.7)
+AND `thickness_cm ≥ 2.0` AND `pose_uncertainty_cm ≤ 2.0`; thresholds are settings values.
+All other objects (supported/stacked, unknown-thin, uncertain, or support unobserved from every
+view) get `None` — the prompt already forbids substituting `height_cm` for `grasp_z_cm`, and P3
+grasp candidates are the eventual replacement for the `None` cases. No label list is consulted,
+so a novel label never changes whether the recipe is offered. Note the worked example above:
+the stacked cube's recipe *arithmetic* (grasp_z=12) is sound, but eligibility correctly withholds
+it (`bottom_cm≈9.7 > 3.5`) — arithmetic and eligibility are separate gates (§220 semantics vs
+#232 support estimation). Fake-provider tests alone cannot pin this (they set `bottom_cm`
+synthetically); the real-frame oracle-provider fixture in §9 Stage A item 5 is the pin.
 
 Numeric values vs max-z v1 on identical clean scenes differ slightly (top95 ≤ max-z); that is an
 estimator change, not a semantic one. Consumers that keep working *because semantics are kept*:
@@ -598,7 +632,7 @@ any track labelled end-to-end (it survives only in the explicitly-labelled
 
 | Phase | Content | Default changes | Tests/fixtures that pin it | Effort/risk *(estimate)* |
 |---|---|---|---|---|
-| **P0 — Schema & providers** | `ObjectEstimateV2`/`ObservationV2`, `DetectorProvider` protocol, `fake`+`oracle` providers, `PerceptionSession` skeleton with oracle masks feeding existing lifting (percentile top + MAD trim behind the new schema); §6.3 resolver v1; §7.3 scoring association function; settings `perception_mode()` resolution + `evaluate_scenario(perception_mode=…)` threading with parity oracle pin (§8.3). v1 path untouched. | None (additive) | New unit tests (fake provider) pinning every §6.2/§6.3 decision rule (#225: MAD=0, <20px trim skip, `centre_source` both branches, held-cube EE-delta id retention, dense-cluster no-switch, `geometry_quality` ordering), resolver grammar, association thresholds incl. ambiguous/unmatched/occluded, and the GT-barrier absence test (§7.3); existing 46 perception tests still green on v1. | 3–5 days. Low risk: no behaviour change. |
+| **P0 — Schema & providers** | `ObjectEstimateV2`/`ObservationV2`, `DetectorProvider` protocol, `fake`+`oracle` providers, `PerceptionSession` skeleton with oracle masks feeding existing lifting (percentile top; MAD trim xy-only + bbox-band fused `bottom_cm` per §7.1/#232); §6.3 resolver v1; §7.3 scoring association function; settings `perception_mode()` resolution + `evaluate_scenario(perception_mode=…)` threading with parity oracle pin (§8.3). v1 path untouched. | None (additive) | New unit tests (fake provider) pinning every §6.2/§6.3 decision rule (#225: MAD=0, <20px trim skip, `centre_source` both branches, held-cube EE-delta id retention, dense-cluster no-switch, `geometry_quality` ordering), resolver grammar, association thresholds incl. ambiguous/unmatched/occluded, the GT-barrier absence test (§7.3), **and the §9 Stage-A item-5 real-frame oracle-provider eligibility fixture (#232: named catalog scenes primary+wrist expected `bottom_cm` ranges/outcomes + stacked-cube ineligible)**; existing 46 perception tests still green on v1. | 3–5 days. Low risk: no behaviour change. |
 | **P1 — Detector receipt (opt-in)** | `recorded` provider + real tier (SAM 3 first choice, GDINO+SAM2 fallback) behind settings flag; annotated-frame renderer; intent summary v2 + prompt rewrite; harness done-resolution via scoring-side association; run-logging/manifest fields. Spike gate: detector must pass the §9 numeric threshold table on TinyRenderer/Coppelia frames (or carry recorded owner sign-off for named misses) before P1 merges as *available* (merge behind flag-off is still fine if the spike fails — decision D1; spike report records checkpoint ids/versions + peak VRAM). | `perception_mode` default stays `oracle` until P2 | Recorded-fixture tests (deterministic detector replay); novel-colour/texture/shape probe scenes from the audit (§9) as tests; intent summary snapshot tests. | 1–2 weeks. **Highest risk phase** (sim-render detector quality, checkpoint size/licence, latency). |
 | **P2 — Flip default** | Settings default `perception_mode=sam3` (or winning tier); oracle demoted to explicit flag; palette gate deleted; `perceive()` v1 removed **only after** every §7.3 consumer is migrated (smokes, harness payload/print, intent plumbing, `test_simulation`/`test_coppelia_sim`/`test_evaluation_suite` session helper); Coppelia path verified detector-only (its `capture()` already returns pixel-aligned RGB/depth, `coppelia_sim.py:1196-1211` — seg becomes scoring-only; `instance_colors` no longer feeds perception). Parity fixtures: **no regeneration expected** because record/replay pass the explicit oracle pin (§8.3) — regenerated only if the flip PR deliberately changes scripted-baseline inputs, with the diff quoted per AGENTS.md. | Detector default | Full suite + parity gate in oracle-pinned mode; new detector-mode characterisation (recorded, not CI-live). | 2–4 days. Medium risk: prompt behaviour shift for live model. |
 | **P3 — Query tools & parts (K1-faithful)** | Intra-turn tools: `find_regions`, `inspect_region`, `measure_depth(point)`, optional grasp-point/part queries (RoboPoint-class or SAM part prompts); model may query before acting. Requires harness/intent loop change (multi-step per turn) — separate design review. | Opt-in per episode config | Fake-provider tool-loop tests; recorded tool traces. | 1–2 weeks. Medium-high risk: turn-budget/latency model changes. |
@@ -639,6 +673,17 @@ any track labelled end-to-end (it survives only in the explicitly-labelled
    truth from scoring-side association; mis-resolution (wrong id) and unresolved are reported
    separately (gate in the §9 threshold table).
 4. *Recorded replay:* `recorded` provider fixtures pin end-to-end receipt JSON.
+5. *Support/eligibility real-frame fixture (#232, oracle provider, P0):* initial captures pinned
+   per object — `four_object_clutter` s0/var2 (all 4 eligible; fused `bottom_cm` ≤0.5 expected,
+   probe: blue 0.08 / red 0.14 / green 0.27 / yellow 0.25 via wrist band-p1, primary band-p1
+   3.34/2.90/3.48/2.11 — primary alone would fail the old ≤1.0 gate, which is the regression this
+   pins against); `tall_and_short` s0/var2 (3/3 eligible); `dense_cluster` s2/var2 yellow
+   (worst resting case: fused 2.89, still ≤3.5 eligible); `edge_to_edge` s0/var2 red+green
+   (primary-only, wrist-invisible: band-p1 1.43/0.37 eligible from primary alone); and the
+   stacked synthetic (`four_object_clutter` s0 with blue teleported onto green + settled: blue
+   `bottom_cm` ≈9.7 ⇒ **not** eligible, green/red/yellow eligible). Expected ranges are asserted
+   with ±1.0 cm tolerance in the fixture; eligibility outcomes asserted exactly. Detector-tier
+   fixtures mirror the same scenes at the P1 spike.
 
 **P1 spike gate — numeric thresholds (#223).** The spike (real detector tier on captured sim
 frames, local GPU, no model calls) passes iff **all** rows pass; any miss may still proceed only
