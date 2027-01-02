@@ -1,5 +1,11 @@
 # Repository Guidelines
 
+## Orchestrator Role
+
+- The main/orchestrator session is an orchestrator, not an implementation agent: delegate coding, testing, research, and investigation to subagents; do not take on coding work itself.
+- Do not read large files or do deep code/report reading — file investigation is subagent work. Minimal coordination checks (git status/branch, launching subagents, relaying results) are the orchestrator's only direct repo operations.
+- Subagents must save deep answers/full reports in a document file (stating the artifact/report path in their return) and return only a concise summary to the orchestrator — never long reports dumped into chat. The orchestrator relays summaries and doc paths to the owner.
+
 ## Project Structure
 
 `roboarm/` contains the Python package: simulation, virtual camera, perception, intent/model handling, verification, scenarios, settings, and CLI. `tests/` contains `unittest` coverage for those modules and evaluation flows. `benchmarks/` holds native evaluation runners and lightweight adapters; benchmark-specific upstream checkouts are local references and are git-ignored. `docs/` contains model evaluation notes. Runtime outputs belong in `artifacts/` (also ignored).
