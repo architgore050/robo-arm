@@ -7,8 +7,12 @@ under ``benchmarks/`` was caught only by review/grep. This guard is that grep
 as an automated, AST-based test over ``benchmarks/**/*.py`` (the git-ignored
 third-party ``benchmarks/upstream/`` checkout is excluded):
 
-- no string literal may contain the prompt-version stem or the catalog host;
-- no tuple/list/set/dict literal may enumerate three or more canonical
+- no string literal may contain the prompt-version stem or the catalog host
+  (checked after simple constant folding of ``+`` concatenation, bytes
+  literals, and f-string literal pieces, including a stem split across
+  f-string pieces separated by formatted values);
+- no tuple/list/set/dict literal -- including ``+``-concatenated
+  containers and dict values -- may enumerate three or more canonical
   scenario names (single-scenario defaults in the converted adapters are
   legitimate and stay allowed; a catalog enumeration must call
   ``scenario_names()``);
@@ -24,6 +28,12 @@ third-party ``benchmarks/upstream/`` checkout is excluded):
 
 Docstrings are exempt (prose mentions are not code constants), as are docs
 and ``tests/`` -- this file holds the single ``CATALOG_URL`` pin below.
+
+Accepted residual (#196): deliberate obfuscation that never forms a static
+string piece -- ``chr()``/``bytes()`` joins, ``getattr`` tricks, names built
+at runtime -- is not folded and remains allowed; this guard targets
+accidental copy-back and simple split/concatenation reintroductions, not
+adversarial concealment. Comments are likewise invisible to the AST.
 
 Prose scenario counts in docs/README are deliberately not guarded: a cheap
 regex cannot tell a total ("all seven scenarios") from a subset instruction
@@ -169,39 +179,243 @@ def _argument_default_pairs(arguments: ast.arguments) -> list[tuple[ast.arg, ast
     return pairs
 
 
+def _decode_bytes(value: bytes) -> str:
+    return value.decode("utf-8", "ignore")
+
+
+def _static_formatted_value(node: ast.FormattedValue) -> str | None:
+    """Fold one f-string formatted value if it is statically known."""
+    raw: object
+    if isinstance(node.value, ast.Constant) and isinstance(
+        node.value.value, (str, bytes, int, float)
+    ) and not isinstance(node.value.value, bool):
+        raw = _decode_bytes(node.value.value) if isinstance(node.value.value, bytes) else node.value.value
+    else:
+        folded = _static_str(node.value)
+        if folded is None:
+            return None
+        raw = folded
+    if node.conversion == 114:  # !r
+        raw = repr(raw)
+    elif node.conversion == 97:  # !a
+        raw = ascii(raw)
+    elif node.conversion == 115:  # !s (also -1, the default)
+        raw = str(raw)
+    elif node.conversion != -1:
+        return None
+    spec = "" if node.format_spec is None else _static_str(node.format_spec)
+    if spec is None:
+        return None
+    try:
+        return format(raw, spec)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def _str_pieces(node: ast.expr) -> list[str | None] | None:
+    """Literal pieces of a str/bytes expression, ``None`` marking a gap.
+
+    Covers constants (str and bytes), f-strings (a statically known
+    formatted value is a literal piece, anything else is a gap), and
+    ``+`` concatenation of such expressions (a non-static operand of a
+    concatenation that otherwise involves a string form is likewise a
+    gap). Returns ``None`` for expressions with no string-form operand.
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, ast.Constant) and isinstance(node.value, bytes):
+        return [_decode_bytes(node.value)]
+    if isinstance(node, ast.JoinedStr):
+        pieces: list[str | None] = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                pieces.append(value.value)
+            elif isinstance(value, ast.FormattedValue):
+                pieces.append(_static_formatted_value(value))
+            else:  # pragma: no cover - JoinedStr only holds the above
+                pieces.append(None)
+        return pieces
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _str_pieces(node.left)
+        right = _str_pieces(node.right)
+        if left is None and right is None:
+            return None
+        # A non-static operand between literal pieces is a gap, exactly
+        # like a formatted value in an f-string (``"a-" + x + "b"``).
+        return (left if left is not None else [None]) + (right if right is not None else [None])
+    return None
+
+
+def _static_str(node: ast.expr | None) -> str | None:
+    """Fold a fully static str/bytes expression (#196), else ``None``."""
+    if node is None:
+        return None
+    pieces = _str_pieces(node)
+    if pieces is None or any(piece is None for piece in pieces):
+        return None
+    return "".join(piece for piece in pieces if piece is not None)
+
+
+def _static_prefix(pieces: list[str | None]) -> str:
+    prefix: list[str] = []
+    for piece in pieces:
+        if piece is None:
+            break
+        prefix.append(piece)
+    return "".join(prefix)
+
+
+def _forbidden_split_across_pieces(pieces: list[str | None], forbidden: str) -> bool:
+    """Whether ``forbidden`` segments across literal pieces in order (#196).
+
+    A formatted-value gap may supply nothing between pieces, so the stem
+    is caught when successive literal pieces each supply a ``>=3``-char
+    segment (a short final segment may complete it). Requiring segments
+    of at least three characters keeps ordinary f-strings -- whose
+    fragments can share single letters -- from false-positiving.
+    """
+    literals = [piece for piece in pieces if piece]
+    if len(literals) < 2:
+        return False
+    memo: dict[tuple[int, int], bool] = {}
+
+    def can_match(index: int, pos: int) -> bool:
+        if pos == len(forbidden):
+            return True
+        if index >= len(literals):
+            return False
+        key = (index, pos)
+        if key in memo:
+            return memo[key]
+        result = can_match(index + 1, pos)  # skip this piece entirely
+        if not result:
+            remaining = len(forbidden) - pos
+            lengths = [remaining] if remaining < 3 else range(3, remaining + 1)
+            for length in lengths:
+                if forbidden[pos : pos + length] in literals[index] and can_match(
+                    index + 1, pos + length
+                ):
+                    result = True
+                    break
+        memo[key] = result
+        return result
+
+    return can_match(0, 0)
+
+
+def _scenario_names_in(node: ast.expr, scenario_set: frozenset[str]) -> set[str]:
+    """Canonical scenario names named anywhere inside ``node`` (#196).
+
+    Flattens nested tuple/list/set literals, ``+``-concatenated
+    containers, dict keys *and* values, starred elements, and statically
+    folded str/bytes pieces (so ``"dense_" + "cluster"`` counts).
+    """
+    names: set[str] = set()
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        if node.value in scenario_set:
+            names.add(node.value)
+    elif isinstance(node, ast.Constant) and isinstance(node.value, bytes):
+        decoded = _decode_bytes(node.value)
+        if decoded in scenario_set:
+            names.add(decoded)
+    elif isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        for element in node.elts:
+            names.update(_scenario_names_in(element, scenario_set))
+    elif isinstance(node, ast.Dict):
+        for key in node.keys:
+            if key is not None:
+                names.update(_scenario_names_in(key, scenario_set))
+        for value in node.values:
+            names.update(_scenario_names_in(value, scenario_set))
+    elif isinstance(node, ast.Starred):
+        names.update(_scenario_names_in(node.value, scenario_set))
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        folded = _static_str(node)
+        if folded is not None and folded in scenario_set:
+            names.add(folded)
+        names.update(_scenario_names_in(node.left, scenario_set))
+        names.update(_scenario_names_in(node.right, scenario_set))
+    elif isinstance(node, ast.JoinedStr):
+        folded = _static_str(node)
+        if folded is not None and folded in scenario_set:
+            names.add(folded)
+    return names
+
+
 def violations_for_source(source: str, *, converted: bool) -> list[str]:
     """Return literal-reintroduction violations in one benchmarks source text."""
     tree = ast.parse(source)
     docstring_ids = _docstring_constant_ids(tree)
     scenario_set = frozenset(scenario_names())
     violations: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstring_ids:
+
+    def check_string_pieces(node: ast.expr, pieces: list[str | None]) -> None:
+        # #196: folded full-static string, static prefix up to the first
+        # gap, and (for forbidden stems only) a split across literal
+        # pieces separated by formatted-value gaps. Tolerance prose is
+        # checked on folded/prefix text only, so the legitimate
+        # f"within {STRICT_PLACEMENT_TOLERANCE_CM:g} cm" rendering --
+        # whose numeric part comes from the canonical constant -- is
+        # not flagged.
+        candidates: list[str] = []
+        if all(piece is not None for piece in pieces):
+            candidates.append("".join(piece for piece in pieces if piece is not None))
+        prefix = _static_prefix(pieces)
+        if prefix and prefix not in candidates:
+            candidates.append(prefix)
+        for text in candidates:
             for forbidden in FORBIDDEN_SUBSTRINGS:
-                if forbidden in node.value:
+                if forbidden in text:
                     violations.append(f"line {node.lineno}: hardcoded {forbidden!r} literal")
-            if converted and _TOLERANCE_PROSE.search(node.value):
-                violations.append(f"line {node.lineno}: hardcoded tolerance prose {node.value!r}")
-        elif isinstance(node, (ast.Tuple, ast.List, ast.Set)):
-            names = {
-                element.value
-                for element in node.elts
-                if isinstance(element, ast.Constant) and isinstance(element.value, str)
-            } & scenario_set
+            if converted and _TOLERANCE_PROSE.search(text):
+                violations.append(f"line {node.lineno}: hardcoded tolerance prose {text!r}")
+        for forbidden in FORBIDDEN_SUBSTRINGS:
+            if any(forbidden in text for text in candidates):
+                continue
+            if _forbidden_split_across_pieces(pieces, forbidden):
+                violations.append(
+                    f"line {node.lineno}: hardcoded {forbidden!r} literal "
+                    "split across string pieces"
+                )
+
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, (str, bytes))
+            and id(node) not in docstring_ids
+        ):
+            text = node.value if isinstance(node.value, str) else _decode_bytes(node.value)
+            for forbidden in FORBIDDEN_SUBSTRINGS:
+                if forbidden in text:
+                    violations.append(f"line {node.lineno}: hardcoded {forbidden!r} literal")
+            if converted and _TOLERANCE_PROSE.search(text):
+                violations.append(f"line {node.lineno}: hardcoded tolerance prose {text!r}")
+        if isinstance(node, ast.JoinedStr):
+            pieces = _str_pieces(node)
+            if pieces is not None:
+                check_string_pieces(node, pieces)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            pieces = _str_pieces(node)
+            if pieces is not None:
+                check_string_pieces(node, pieces)
+            names = _scenario_names_in(node, scenario_set)
             if len(names) >= _MIN_SCENARIO_ENUMERATION:
                 violations.append(
                     f"line {node.lineno}: hardcoded scenario enumeration {sorted(names)}; "
                     "use scenario_names()"
                 )
-        elif isinstance(node, ast.Dict):
-            keys = {
-                key.value
-                for key in node.keys
-                if isinstance(key, ast.Constant) and isinstance(key.value, str)
-            }
-            if len(keys & scenario_set) >= _MIN_SCENARIO_ENUMERATION:
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            names = _scenario_names_in(node, scenario_set)
+            if len(names) >= _MIN_SCENARIO_ENUMERATION:
                 violations.append(
-                    f"line {node.lineno}: hardcoded scenario enumeration {sorted(keys & scenario_set)}; "
+                    f"line {node.lineno}: hardcoded scenario enumeration {sorted(names)}; "
+                    "use scenario_names()"
+                )
+        if isinstance(node, ast.Dict):
+            names = _scenario_names_in(node, scenario_set)
+            if len(names) >= _MIN_SCENARIO_ENUMERATION:
+                violations.append(
+                    f"line {node.lineno}: hardcoded scenario enumeration {sorted(names)}; "
                     "use scenario_names()"
                 )
             if converted:
@@ -216,7 +430,7 @@ def violations_for_source(source: str, *, converted: bool) -> list[str]:
                             f"line {key.lineno}: {key.value} given numeric literal "
                             f"{_numeric_constant(value)!r}; use STRICT_PLACEMENT_TOLERANCE_CM"
                         )
-        elif converted and isinstance(node, (ast.Assign, ast.AnnAssign)):
+        if converted and isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
                 for name, numeric in _numeric_assignments(target, node.value):
@@ -225,7 +439,7 @@ def violations_for_source(source: str, *, converted: bool) -> list[str]:
                             f"line {node.lineno}: {name} assigned numeric literal "
                             f"{numeric!r}; use STRICT_PLACEMENT_TOLERANCE_CM"
                         )
-        elif converted and isinstance(node, ast.AugAssign):
+        if converted and isinstance(node, ast.AugAssign):
             for name in _assigned_names(node.target):
                 numeric = _numeric_constant(node.value)
                 if _is_tolerance_assignment(name) and numeric is not None:
@@ -233,7 +447,7 @@ def violations_for_source(source: str, *, converted: bool) -> list[str]:
                         f"line {node.lineno}: {name} assigned numeric literal "
                         f"{numeric!r}; use STRICT_PLACEMENT_TOLERANCE_CM"
                     )
-        elif converted and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        if converted and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             for arg, default in _argument_default_pairs(node.args):
                 numeric = _numeric_constant(default)
                 if _is_tolerance_assignment(arg.arg) and numeric is not None:
@@ -241,7 +455,7 @@ def violations_for_source(source: str, *, converted: bool) -> list[str]:
                         f"line {default.lineno}: {arg.arg} given numeric literal "
                         f"{numeric!r}; use STRICT_PLACEMENT_TOLERANCE_CM"
                     )
-        elif converted and isinstance(node, ast.keyword):
+        if converted and isinstance(node, ast.keyword):
             if node.arg in TOLERANCE_NAMES and _numeric_constant(node.value) is not None:
                 violations.append(
                     f"line {node.lineno}: {node.arg} given numeric literal "
@@ -308,6 +522,30 @@ class BenchmarksConstantsTests(unittest.TestCase):
             "tolerance dict composed literal": ('RESULT = {"tolerance_cm": 2.0 + 1.0}\n', True),
             "tolerance keyword composed literal": ("check(tolerance_cm=float(3.0))\n", True),
         }
+        names = scenario_names()
+        cases.update({
+            # #196: split/concat/bytes forms of the forbidden strings,
+            # concatenated scenario containers, and dict-value scenarios.
+            "prompt-version binop concat": ('P = "bounded-rgbd-" + "next-action-v99"\n', False),
+            "prompt-version binop variable split": ('P = "bounded-rgbd-" + x + "next-action"\n', False),
+            "catalog-host binop concat": ('URL = "https://open" + "code.ai/x"\n', False),
+            "prompt-version f-string split": ('P = f"bounded-rgbd-{x}-next-action"\n', False),
+            "prompt-version f-string prefix": ('P = f"bounded-rgbd-next-action-{x}"\n', False),
+            "prompt-version f-string static": ("P = f\"{'bounded-rgbd-next-action-v99'}\"\n", False),
+            "prompt-version bytes literal": ('P = b"bounded-rgbd-next-action"\n', False),
+            "prompt-version bytes concat": ('P = b"bounded-rgbd-" + b"next-action"\n', False),
+            "scenario tuple concat 2+2": (
+                f"CHOICES = ({names[0]!r}, {names[1]!r}) + ({names[2]!r}, {names[3]!r})\n", False),
+            "scenario list concat 2+2": (
+                f"CHOICES = [{names[0]!r}, {names[1]!r}] + [{names[2]!r}, {names[3]!r}]\n", False),
+            "scenario dict values": (
+                f'CHOICES = {{"a": {names[0]!r}, "b": {names[1]!r}, "c": {names[2]!r}}}\n', False),
+            "forbidden dict-value concat": ('RESULT = {"k": "bounded-rgbd-" + "next-action"}\n', False),
+            "forbidden dict-value bytes": ('RESULT = {"k": b"bounded-rgbd-next-action"}\n', False),
+            "split scenario name in tuple": (
+                f"CHOICES = ({names[0][:5]!r} + {names[0][5:]!r}, {names[1]!r}, {names[2]!r})\n", False),
+            "tolerance prose binop concat": ('RULE = "within " + "3 cm"\n', True),
+        })
         for label, (source, converted) in cases.items():
             with self.subTest(label=label):
                 self.assertNotEqual(violations_for_source(source, converted=converted), [])
@@ -348,6 +586,21 @@ class BenchmarksConstantsTests(unittest.TestCase):
             "tolerance canonical-derived RHS": (
                 "tolerance_cm = STRICT_PLACEMENT_TOLERANCE_CM + offset\n", True),
         }
+        cases.update({
+            # #196 negative controls: partial stems, runtime-built
+            # strings (accepted residual), and sub-threshold totals.
+            "partial stem binop concat": ('P = "bounded-" + "something-else"\n', False),
+            "variable binop concat": ('P = "prefix-" + suffix + "-suffix"\n', False),
+            "ordinary f-string": ('P = f"version-{x}-next"\n', False),
+            "harmless bytes literal": ('P = b"hello"\n', False),
+            "runtime chr join (accepted residual)": (
+                'P = "".join(chr(c) for c in [98, 111])\n', False),
+            "scenario concat below threshold": (
+                f"PAIR = ({names[0]!r},) + ({names[1]!r},)\n", False),
+            "two scenario dict values": (
+                f'PAIR = {{"a": {names[0]!r}, "b": {names[1]!r}}}\n', False),
+            "non-scenario dict values": ('RESULT = {"a": "alpha", "b": "beta", "c": "gamma"}\n', False),
+        })
         for label, (source, converted) in cases.items():
             with self.subTest(label=label):
                 self.assertEqual(violations_for_source(source, converted=converted), [])
