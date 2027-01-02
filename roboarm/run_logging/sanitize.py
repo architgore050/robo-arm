@@ -18,7 +18,12 @@ redacted), while other token-shaped dicts stay wholesale-redacted.
 Non-finite float leaves (``NaN``/``±Infinity``) become the string
 markers ``"NaN"``/``"Infinity"``/``"-Infinity"`` in detail subtrees and
 generic numeric keeps alike (#153), so sanitized output survives
-``json.dumps(..., allow_nan=False)`` as strict JSON.
+``json.dumps(..., allow_nan=False)`` as strict JSON. The exported
+``json_default`` fallback applies the same mapping in its ndarray /
+``as_dict()`` / dataclass branches (#192), so direct strict dumps of
+unsanitized values through it stay strict too (a bare ``np.float64``
+still bypasses ``json_default`` entirely -- the encoder treats the
+float subclass natively; only ``sanitize()`` converts those).
 Cyclic containers and nesting deeper than ``_MAX_SANITIZE_DEPTH`` collapse
 to ``[REDACTED]`` instead of recursing without bound (issue #154).
 """
@@ -807,17 +812,52 @@ def sanitize(
     return redact_text(str(value))
 
 
-def json_default(value: Any) -> Any:
-    """``json.dumps`` fallback for values sanitize() may have passed through."""
-    if hasattr(value, "as_dict"):
-        return value.as_dict()
-    if is_dataclass(value) and not isinstance(value, type):
-        return asdict(value)
+def _strict_json_safe(value: Any) -> Any:
+    """Marker-map non-finite floats anywhere in a ``json_default`` result.
+
+    The encoder only calls ``json_default`` for the outermost unknown
+    object; floats nested inside the returned structure are encoded
+    natively (``allow_nan=True`` would emit ``NaN``/``Infinity`` tokens,
+    ``allow_nan=False`` would raise), so the ndarray / ``as_dict()`` /
+    dataclass branches must map them before returning (#192). Mirrors
+    ``intent._strict_json_safe``; finite values pass through unchanged
+    and container shapes are preserved (tuples become lists, exactly
+    as the encoder would render them).
+    """
+    if isinstance(value, float):
+        # Covers np.float64 leaves nested in a returned structure; a
+        # bare top-level np.float64 never reaches json_default at all.
+        return _finite_float_or_marker(value)
     if isinstance(value, np.generic):
         item = value.item()
         return _finite_float_or_marker(item) if isinstance(item, float) else item
     if isinstance(value, np.ndarray):
-        return value.tolist()
+        return _strict_json_safe(value.tolist())
+    if isinstance(value, Mapping):
+        return {key: _strict_json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_strict_json_safe(item) for item in value]
+    if is_dataclass(value) and not isinstance(value, type):
+        return _strict_json_safe(
+            {field.name: getattr(value, field.name) for field in fields(value)})
+    if hasattr(value, "as_dict"):
+        return _strict_json_safe(value.as_dict())
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
+def json_default(value: Any) -> Any:
+    """``json.dumps`` fallback for values sanitize() may have passed through."""
+    if hasattr(value, "as_dict"):
+        return _strict_json_safe(value.as_dict())
+    if is_dataclass(value) and not isinstance(value, type):
+        return _strict_json_safe(asdict(value))
+    if isinstance(value, np.generic):
+        item = value.item()
+        return _finite_float_or_marker(item) if isinstance(item, float) else item
+    if isinstance(value, np.ndarray):
+        return _strict_json_safe(value.tolist())
     if isinstance(value, Path):
         return str(value)
     raise TypeError(f"cannot serialize {type(value).__name__}")

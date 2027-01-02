@@ -26,6 +26,7 @@ from roboarm.run_logging import (
     RunLogger,
     create_run_logger,
     default_run_dir,
+    json_default,
     sanitize,
 )
 from roboarm.run_logging.diagnostics import DIAGNOSTICS_SCHEMA_VERSION
@@ -880,6 +881,64 @@ class RunArtifactsTests(unittest.TestCase):
                                      expected)
                     # Markers are fixed points, incl. under *_tokens keys.
                     self.assertEqual(sanitize(cleaned), cleaned)
+
+    def test_json_default_branches_map_non_finite_floats(self):
+        # Issue #192: json_default's ndarray/as_dict/dataclass branches
+        # returned raw non-finite floats, so a direct strict dump
+        # (allow_nan=False, default=json_default) failed and recorder-
+        # style dumps emitted NaN/Infinity tokens. Every branch now
+        # applies the #153 marker mapping. (A bare np.float64 still
+        # bypasses json_default -- the encoder natively encodes float
+        # subclasses -- so it is not asserted here; sanitize() is the
+        # path that converts those.)
+        def reject_constant(value):
+            raise ValueError(f"non-strict JSON constant: {value}")
+
+        @dataclass
+        class Inner:
+            score: float = float("-inf")
+
+        @dataclass
+        class Outer:
+            value: float = float("nan")
+            samples: object = None
+            array: object = None
+            inner: object = None
+            count: object = None
+
+        class AsDictValue:
+            def as_dict(self):
+                return {
+                    "x": float("inf"), "arr": np.array([float("nan"), 1.0]),
+                    "deep": {"y": float("-inf")}, "scalar": np.float32(float("nan")),
+                    "count": np.int64(7), "inner": Inner(), "ok": 2.5,
+                }
+
+        outer = Outer(
+            samples=[float("inf"), 2], array=np.array([[float("nan")], [3.0]]),
+            inner=Inner(), count=np.int64(4))
+        cases = [
+            (np.array([float("nan"), float("inf"), float("-inf"), 1.5]),
+             ["NaN", "Infinity", "-Infinity", 1.5]),
+            (outer,
+             {"value": "NaN", "samples": ["Infinity", 2], "array": [["NaN"], [3.0]],
+              "inner": {"score": "-Infinity"}, "count": 4}),
+            (AsDictValue(),
+             {"x": "Infinity", "arr": ["NaN", 1.0], "deep": {"y": "-Infinity"},
+              "scalar": "NaN", "count": 7, "inner": {"score": "-Infinity"},
+              "ok": 2.5}),
+            (np.float32(float("nan")), "NaN"),
+            (np.array([1.0, 2.0]), [1.0, 2.0]),
+        ]
+        for given, expected in cases:
+            with self.subTest(given=repr(given)[:60]):
+                mapped = json_default(given)
+                self.assertEqual(mapped, expected)
+                dumped = json.dumps({"v": given}, allow_nan=False,
+                                    default=json_default)
+                self.assertEqual(
+                    json.loads(dumped, parse_constant=reject_constant),
+                    {"v": expected})
 
     def test_non_finite_usage_details_strict_artifacts_and_cost_totals(self):
         # Issue #153 end-to-end: events/chat artifacts strict-parse and
