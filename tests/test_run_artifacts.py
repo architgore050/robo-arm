@@ -480,8 +480,13 @@ class RunArtifactsTests(unittest.TestCase):
                     self.assertEqual(sanitize(text), text)
             # Space-delimiter tail stays cut (accepted bound): the word
             # after the space is narrative-separator text, not consumed.
+            # Digit-heavy/digit-start plain values are not scheme words
+            # (#212 gate pin; see test_sanitize_issue212_*).
             self.assertEqual(
                 sanitize("password=abc12345678 word"),
+                "password=[REDACTED] word")
+            self.assertEqual(
+                sanitize("password=1234abcd5678 word"),
                 "password=[REDACTED] word")
             # Inherited substring false positives keep the structured
             # path's semantics in free text (accepted bound, #127 item 5).
@@ -588,6 +593,82 @@ class RunArtifactsTests(unittest.TestCase):
                 with self.subTest(text=text):
                     self.assertEqual(sanitize(text), text)
 
+    def test_sanitize_issue212_bare_basic_and_digest_escapes(self):
+        # Issue #212 items 1+3. (1) Bare `Basic <fake>` fragments
+        # (no Authorization key) now redact under a stricter shape
+        # gate than _is_credential_shaped: the pure-length tier is
+        # absent, so narrative words after "Basic" survive and a
+        # pure-alpha token of any length is the pinned accepted
+        # remainder (indistinguishable from narrative). (3) Digest
+        # quoted parameters and quoted scheme payloads are
+        # escape-aware (including backslash-newline), so an escaped
+        # quote no longer strands the rest of the secret. The plain
+        # assignment quoted-value escaped-quote bound documented on
+        # _CREDENTIAL_ASSIGNMENT_RE is unchanged and pinned here.
+        planted = "planted-value-12345"
+        redacted_forms = [
+            (f"Basic {planted}", "Basic [REDACTED]"),
+            (f"Basic {planted} and more", "Basic [REDACTED] and more"),
+            (f'Basic "{planted}"', "Basic [REDACTED]"),
+            (f"Basic [{planted}]", "Basic [REDACTED]"),
+            ("Basic hunter2", "Basic [REDACTED]"),
+            (f"Authorization: Digest response='ab\\'{planted}'",
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Digest response="ab\\"{planted}"',
+             "token=Digest [REDACTED]"),
+            (f'Authorization: Digest response="ab\\"{planted}"',
+             "Authorization: Digest [REDACTED]"),
+            ("authorization" + "a" * 60 + f'=Digest response="ab\\"{planted}"',
+             "authorization" + "a" * 60 + "=Digest [REDACTED]"),
+            (f'token=Basic "ab\\"{planted}"', "token=Basic [REDACTED]"),
+            (f'token=Basic "ab\\\n{planted}"', "token=Basic [REDACTED]"),
+        ]
+        preserved = [
+            "Basic authentication is used here",
+            "Basic settings page",
+            "Basic steps: do x",
+            # Pinned accepted remainder: pure-alpha payloads.
+            "Basic abcdefghijkl",
+            "Basic dXNlcjpwYXNz",
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in redacted_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text in preserved:
+                with self.subTest(text=text):
+                    self.assertEqual(sanitize(text), text)
+            # Accepted bound (documented on _CREDENTIAL_ASSIGNMENT_RE):
+            # a plain assignment quoted value still ends at an escaped
+            # quote -- only Digest parameters/scheme payloads above
+            # became escape-aware.
+            self.assertEqual(
+                sanitize(f'token="ab\\"{planted}"'),
+                f'token="[REDACTED]\\"{planted}"')
+            # Leak-safe scheme-word bound (#212, carried from the
+            # abandoned #209 refinement): digit-heavy/long credential
+            # values are NOT scheme words, so the value itself redacts
+            # and the following word survives. These forms pass under
+            # both the alphabetic gate here and PR #213's shape gate
+            # (short/no-long-digit-run), so the pin survives the
+            # rebase onto #213 unchanged.
+            plain_value_forms = [
+                (f"token={planted} word", "token=[REDACTED] word"),
+                ("password=abc12345678 word", "password=[REDACTED] word"),
+                ("token=Plant58Task111aa api_key=Plant58Key222bb",
+                 "token=[REDACTED] api_key=[REDACTED]"),
+                ("token" + "a" * 60 + f"={planted} tailword",
+                 "token" + "a" * 60 + "=[REDACTED] tailword"),
+            ]
+            for text, expected in plain_value_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
     def test_sanitize_issue204_grouped_residuals(self):
         # Issue #204 (PR #202 grouped residuals), dispositioned per
         # sub-item. FIXED here: (1) literal `@` inside the password --
@@ -1150,6 +1231,107 @@ class RunArtifactsTests(unittest.TestCase):
                     json.loads(dumped, parse_constant=reject_constant),
                     {"v": expected})
 
+    def test_json_default_issue212_containers_keys_cycles(self):
+        # Issue #212 item 2: beyond #192's branches, plain containers
+        # and mapping keys nested inside a json_default result are
+        # marker-walked (sets/frozensets serialize as lists,
+        # non-finite and numpy-scalar keys become valid JSON keys),
+        # and cyclic dataclass / as_dict() / plain-container values
+        # collapse to "[REDACTED]" at the repeat point instead of
+        # RecursionError (#154 parity: ancestor-only seen set, so
+        # shared siblings still walk normally; depth past the cap
+        # collapses the same way). PINNED accepted bound: plain
+        # list/tuple/dict structures passed straight to json.dumps
+        # never reach json_default (the encoder handles them
+        # natively; allow_nan=False raises), exactly like a bare
+        # np.float64 -- sanitize() is the path that converts those.
+        def reject_constant(value):
+            raise ValueError(f"non-strict JSON constant: {value}")
+
+        @dataclass
+        class Holder:
+            value: object = None
+            keymap: object = None
+
+        class AsDictValue:
+            def __init__(self, result):
+                self._result = result
+
+            def as_dict(self):
+                return self._result
+
+        class SelfReferential:
+            def as_dict(self):
+                return self
+
+        @dataclass
+        class Cyclic:
+            me: object = None
+            score: float = float("nan")
+
+        cyclic = Cyclic()
+        cyclic.me = cyclic
+        cyclic_dict = {"x": float("inf")}
+        cyclic_dict["self"] = cyclic_dict
+        cyclic_list = []
+        cyclic_list.append(cyclic_list)
+        shared = [float("inf")]
+        deep = float("inf")
+        for _ in range(600):
+            deep = [deep]
+
+        cases = [
+            (Holder(value=(float("nan"),), keymap=None),
+             {"value": ["NaN"], "keymap": None}),
+            (Holder(value={float("-inf")}, keymap=None),
+             {"value": ["-Infinity"], "keymap": None}),
+            (Holder(value=[shared, shared], keymap=None),
+             {"value": [["Infinity"], ["Infinity"]], "keymap": None}),
+            (Holder(value=None,
+                    keymap={float("inf"): 1, np.int64(5): 2,
+                            np.float32(float("nan")): 3}),
+             {"value": None, "keymap": {"Infinity": 1, 5: 2, "NaN": 3}}),
+            (AsDictValue({float("inf"): 1, "ok": (float("nan"),)}),
+             {"Infinity": 1, "ok": ["NaN"]}),
+            (AsDictValue(cyclic_dict),
+             {"x": "Infinity", "self": "[REDACTED]"}),
+            (Holder(value=cyclic_list, keymap=None),
+             {"value": ["[REDACTED]"], "keymap": None}),
+            (cyclic, {"me": "[REDACTED]", "score": "NaN"}),
+            (SelfReferential(), "[REDACTED]"),
+        ]
+        for given, expected in cases:
+            with self.subTest(given=repr(given)[:60]):
+                mapped = json_default(given)
+                self.assertEqual(mapped, expected)
+                dumped = json.dumps({"v": given}, allow_nan=False,
+                                    default=json_default)
+                # Parsed form: JSON object keys are strings (int key
+                # 5 above parses back as "5").
+                parsed_expected = json.loads(
+                    json.dumps(expected, allow_nan=False),
+                    parse_constant=reject_constant)
+                self.assertEqual(
+                    json.loads(dumped, parse_constant=reject_constant),
+                    {"v": parsed_expected})
+        # Deep (acyclic) nesting past the depth cap collapses instead
+        # of raising, and the dump still strict-parses.
+        dumped = json.dumps({"v": Holder(value=deep)}, allow_nan=False,
+                            default=json_default)
+        parsed = json.loads(dumped, parse_constant=reject_constant)
+        self.assertIn("[REDACTED]", dumped)
+        self.assertEqual(parsed["v"]["keymap"], None)
+        # Direct set/frozenset values reach json_default (not native).
+        self.assertEqual(json_default({float("inf")}), ["Infinity"])
+        self.assertEqual(json_default(frozenset({1})), [1])
+        # Accepted bound: encoder-native plain containers bypass
+        # json_default entirely, so a direct strict dump still raises.
+        with self.assertRaises(ValueError):
+            json.dumps({"v": (float("nan"),)}, allow_nan=False,
+                       default=json_default)
+        with self.assertRaises(ValueError):
+            json.dumps({"v": [float("nan")]}, allow_nan=False,
+                       default=json_default)
     def test_sanitize_numpy_scalar_token_counts_are_kept(self):
         # Issue #193 item 3: np.int64/np.float32 token counts redacted
         # under *_tokens keys (isinstance gate saw only int/float)
@@ -1302,6 +1484,61 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(
                 len([e for e in events if e["kind"] == "model_request"]), 2)
 
+    def test_run_logger_skips_huge_int_float_conversions(self):
+        # Issue #212 item 4 (cost side): huge ints pass _numeric by
+        # design (#193) but overflow float(); backoff/allowance
+        # conversion sites now skip them via _finite_float instead
+        # of raising out of _record_cost (previously caught by the
+        # log_model_call wrapper, silently dropping the call's usage
+        # rollup that followed the backoff loop).
+        def reject_constant(value):
+            raise ValueError(f"non-strict JSON constant: {value}")
+
+        base_trace = {
+            "model": "muse-ember-1.1", "frame_id": 1, "raw_response": "{}",
+            "parsed_actions": [], "error": None,
+            "response_message": {"role": "assistant", "content": "{}"},
+            "sensor_summary": {"recent_turns": []}}
+        huge = {
+            **base_trace, "attempts": 2, "retry_count": 1,
+            "latency_seconds": 10**400,
+            "attempt_records": [
+                {"outcome": "ok", "backoff_s_after": 10**400},
+                {"outcome": "ok", "backoff_s_after": 0.5}],
+            "usage": {
+                "prompt_tokens": 100, "completion_tokens": 50,
+                "total_tokens": 150,
+                "opencode": {"allowance": 10**400}}}
+        finite = {
+            **base_trace, "attempts": 2, "retry_count": 1,
+            "latency_seconds": 0.5,
+            "usage": {
+                "prompt_tokens": 50, "completion_tokens": 25,
+                "total_tokens": 75, "opencode": {"allowance": 0.25}}}
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue",
+                                       model_id="muse-ember-1.1")
+            logger.log_observation(1, _observation_payload(make_observation(1)))
+            logger.log_model_call(1, huge)
+            logger.log_model_call(1, finite)
+            summary = logger.finish(
+                success=True, outcome_kind="verified_success", wall_seconds=0.1,
+                timings={"diagnostic_captures_s": [10**400, 0.002]})
+            self.assertEqual(summary["counts"]["model_requests"], 2)
+            self.assertEqual(summary["timings"]["total_model_latency_s"], 0.5)
+            self.assertEqual(summary["timings"]["diagnostic_captures_s"], [0.002])
+            self.assertEqual(summary["timings"]["diagnostic_s"], 0.002)
+            cost = summary["cost"]
+            # Huge backoff record skipped, finite sibling counted;
+            # both calls' usage rolled up; huge allowance skipped.
+            self.assertEqual(cost["backoff_total_s"], 0.5)
+            self.assertEqual(cost["prompt_tokens"], 150)
+            self.assertEqual(cost["completion_tokens"], 75)
+            self.assertEqual(cost["total_tokens"], 225)
+            self.assertEqual(cost["allowance"], 0.25)
+            json.loads((directory / "summary.json").read_text(),
+                       parse_constant=reject_constant)
     def test_sanitize_cyclic_structures_collapse_to_redacted(self):
         # Issue #154(a): ancestor cycles collapse to "[REDACTED]" in both
         # plain and usage-detail recursion instead of raising
@@ -2336,6 +2573,12 @@ class RunArtifactsTests(unittest.TestCase):
              [0.001, 0.004, 0.002], 3, 0.004, 0.007),
             ("empty list fills scalar zero", {"diagnostic_captures_s": []},
              [], 0, None, 0.0),
+            # Issue #212 item 4: huge ints pass _numeric by design
+            # (#193) but overflow float(); they are skipped like
+            # non-finite captures instead of raising out of finish().
+            ("huge-int captures skipped",
+             {"diagnostic_captures_s": [10**400, 0.001, 0.004]},
+             [0.001, 0.004], 2, 0.004, 0.005),
         ]
         for name, timings, expected_list, expected_count, expected_max, expected_s in cases:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tempdir:

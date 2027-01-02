@@ -20,19 +20,25 @@ markers ``"NaN"``/``"Infinity"``/``"-Infinity"`` in detail subtrees and
 generic numeric keeps alike (#153), so sanitized output survives
 ``json.dumps(..., allow_nan=False)`` as strict JSON. The exported
 ``json_default`` fallback applies the same mapping in its ndarray /
-``as_dict()`` / dataclass branches (#192), so direct strict dumps of
-unsanitized values through it stay strict too (a bare ``np.float64``
-still bypasses ``json_default`` entirely -- the encoder treats the
-float subclass natively; only ``sanitize()`` converts those).
-Cyclic containers and nesting deeper than ``_MAX_SANITIZE_DEPTH`` collapse
-to ``[REDACTED]`` instead of recursing without bound (issue #154).
+``as_dict()`` / dataclass / set branches (#192/#212), walking plain
+containers and mapping keys nested inside those results, so direct
+strict dumps of unsanitized values through it stay strict too. Two
+encoder-native bypasses remain accepted bounds (#212): a bare
+``np.float64`` and plain list/tuple/dict structures passed straight
+to ``json.dumps`` never reach ``json_default`` at all -- the encoder
+handles those types itself (``allow_nan=False`` raises on a nested
+non-finite float); only ``sanitize()`` converts those first, as every
+recorder path does. Cyclic containers (including cyclic dataclass /
+``as_dict()`` results) and nesting deeper than
+``_MAX_SANITIZE_DEPTH`` collapse to ``[REDACTED]`` instead of
+recursing without bound (issues #154/#212).
 """
 from __future__ import annotations
 
 import math
 import os
 import re
-from dataclasses import asdict, fields, is_dataclass
+from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -83,6 +89,13 @@ _TOKEN_DETAILS_SUFFIX = "_tokens_details"
 _TOKEN_COUNT_KEYS = {"tokens", "token_count", "max_tokens"}
 
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
+# Bare `Basic <value>` fragments without an Authorization key (#212):
+# unlike Bearer (a word that is almost always the scheme), "Basic" is
+# common narrative, so the payload must pass a stricter shape gate
+# (see _redact_bare_basic) before anything redacts.
+_BARE_BASIC_RE = re.compile(
+    r"(?i)\bBasic(\s+)"
+    r"(\"[^\"]*\"|'[^']*'|\[[^\]]*\]|[^\s\"',;&<>\[\]\)}]+)")
 _SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
 # Bare "token <value>" in free text (e.g. exception messages). Bounded to
 # credential-shaped values (contains a digit, '-'/'_'/'.', or is long) so
@@ -149,13 +162,14 @@ _AUTHORIZATION_RE = re.compile(
     # values are consumed whole too (#204 item 3).
     r"(?:(?P<dscheme>Digest)\s+"
     r"(?P<dparams>(?:[A-Za-z][A-Za-z0-9_-]*="
-    r"(?:\"[^\"]*\"|'[^']*'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+)"
+    r"(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+)"
     # `&param=value`/`&segment` continuations (#210) are folded into
     # each parameter iteration (including the first) so the params
     # loop stays the outermost consumer -- a separate trailing group
-    # let the `value` alternative win by backtracking.
-    r"(?:&(?:\"[^\"]*\"|'[^']*'|[^\s\"',;&<>\[\]\)}=]+"
-    r"(?:=(?:\"[^\"]*\"|'[^']*'|\[[^\]]*\]|[^\s\"',;&<>\[\]\)}]+))?))*"
+    # let the `value` alternative win by backtracking. Quoted
+    # alternatives are escape-aware like the parameter values (#212).
+    r"(?:&(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',;&<>\[\]\)}=]+"
+    r"(?:=(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|\[[^\]]*\]|[^\s\"',;&<>\[\]\)}]+))?))*"
     r"(?:\s*[,;]\s*|\s+)?)+)"
     r"|(?:(?P<scheme>[A-Za-z][A-Za-z0-9_-]*)\s+)?"
     # The [REDACTED] alternative keeps an already-redacted scheme+payload
@@ -168,7 +182,7 @@ _AUTHORIZATION_RE = re.compile(
 # assignment scanner to consume it -- see _SCHEME_TAIL_RE there).
 _DIGEST_PARAMS_TAIL_RE = re.compile(
     r"(?:(?:\s*[,;]\s*|\s+)[A-Za-z][A-Za-z0-9_-]*="
-    r"(?:\"[^\"]*\"|'[^']*'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+))+"
+    r"(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+))+"
 )
 # Scheme is bounded (issue #124); username is delimiter-bounded only
 # (issue #133): a username scan can only start after a <=32-char scheme
@@ -207,16 +221,19 @@ _AUTH_SCHEME_WORDS = frozenset({
     "token", "aws4-hmac-sha256",
 })
 _SCHEME_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
-# Quoted scheme payloads are escape-aware (#204 item 6): `\"` inside
-# the quotes does not end the payload, so `Basic "ab\"<fake>"` is
-# consumed whole. (The assignment quoted-value escaped-quote bound
-# documented on _CREDENTIAL_ASSIGNMENT_RE is a separate path and
-# stays as pinned.) Bare payloads stop at `,`/`;` (#204 item 4,
-# accepted bound): they are list/cookie separators, consistent with
-# the plain-value delimiter bound -- only immediate `&segment`
-# continuations are consumed (see _extend_scheme_tail).
+# Quoted scheme payloads are escape-aware (#204 item 6, #212):
+# `\"` inside the quotes does not end the payload, so
+# `Basic "ab\"<fake>"` is consumed whole, including a
+# backslash-newline escape (`\\[\s\S]`, not `\\.`). Digest quoted
+# parameters use the same escape-aware form (#212). (The assignment
+# quoted-value escaped-quote bound documented on
+# _CREDENTIAL_ASSIGNMENT_RE is a separate path and stays as pinned.)
+# Bare payloads stop at `,`/`;` (#204 item 4, accepted bound): they
+# are list/cookie separators, consistent with the plain-value
+# delimiter bound -- only immediate `&segment` continuations are
+# consumed (see _extend_scheme_tail).
 _SCHEME_TAIL_RE = re.compile(
-    r"\s+(?P<payload>\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'"
+    r"\s+(?P<payload>\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'"
     r"|\[REDACTED\]|[^\s\"',;&<>\[\]\)}]+)"
 )
 # Credential path segments (issues #127): the credential word must be a
@@ -353,6 +370,37 @@ def _redact_url_params(text: str) -> str:
             return f"{match.group(1)}{param}={_REDACTED}"
         return match.group(0)
     return _URL_PARAM_RE.sub(replace, text)
+
+
+def _bare_basic_payload_is_shaped(payload: str) -> bool:
+    """Stricter shape gate for a bare ``Basic`` payload (#212).
+
+    Surrounding quotes/brackets are stripped; the pure-length tier of
+    ``_is_credential_shaped`` is deliberately absent, so a long pure-
+    alpha narrative word after "Basic" (``Basic authentication ...``)
+    survives while credential-shaped tokens (mixed alnum, or carrying
+    ``-_./+=``) redact. A pure-alpha token of any length is the pinned
+    accepted remainder -- indistinguishable from narrative.
+    """
+    if len(payload) >= 2 and (
+        (payload[0] == '"' and payload[-1] == '"')
+        or (payload[0] == "'" and payload[-1] == "'")
+        or (payload[0] == "[" and payload[-1] == "]")
+    ):
+        payload = payload[1:-1]
+    core = payload.rstrip(".")
+    if len(core) >= 8 and (
+        any(ch.isdigit() for ch in core) or any(c in core for c in "-_./+=")
+    ):
+        return True
+    return len(core) >= 4 and any(ch.isdigit() for ch in core) \
+        and any(ch.isalpha() for ch in core)
+
+
+def _redact_bare_basic(match: re.Match) -> str:
+    if _bare_basic_payload_is_shaped(match.group(2)):
+        return f"Basic{match.group(1)}{_REDACTED}"
+    return match.group(0)
 
 
 def _redact_bare_token(match: re.Match) -> str:
@@ -775,6 +823,7 @@ def redact_text(text: str) -> str:
     text = _redact_credential_assignments(text)
     text = _AUTHORIZATION_RE.sub(_redact_authorization, text)
     text = _BEARER_RE.sub(f"Bearer {_REDACTED}", text)
+    text = _BARE_BASIC_RE.sub(_redact_bare_basic, text)
     text = _SK_RE.sub(_REDACTED, text)
     text = _TOKEN_VALUE_RE.sub(_redact_bare_token, text)
     text = _redact_url_params(text)
@@ -964,18 +1013,59 @@ def sanitize(
     return redact_text(str(value))
 
 
-def _strict_json_safe(value: Any) -> Any:
+def _strict_json_key(key: Any, _seen: set[int], _depth: int) -> Any:
+    """JSON-safe form of a mapping key inside a ``json_default`` result (#212).
+
+    Valid JSON key types (``str``/``int``/finite ``float``/``bool``/
+    ``None``) pass through; non-finite floats become their marker
+    strings and numpy scalar keys unwrap (``np.int64(5)`` -> ``5``,
+    the encoder otherwise raises ``TypeError``/``ValueError`` on
+    them). Any other key type is walked and, if the walk does not
+    yield a scalar key, stringified. Key collisions after mapping
+    (e.g. ``inf`` and ``"Infinity"``) collapse last-wins, matching
+    dict construction.
+    """
+    if isinstance(key, str):
+        return key
+    if key is None or isinstance(key, (bool, int)):
+        return key
+    if isinstance(key, float):
+        return _finite_float_or_marker(key)
+    if isinstance(key, np.generic):
+        return _strict_json_key(key.item(), _seen, _depth + 1)
+    if isinstance(key, Path):
+        return str(key)
+    walked = _strict_json_safe(key, _seen, _depth + 1)
+    if walked is None or isinstance(walked, (str, int, float, bool)):
+        return walked
+    return str(walked)
+
+
+def _strict_json_safe(
+    value: Any, _seen: set[int] | None = None, _depth: int = 0,
+) -> Any:
     """Marker-map non-finite floats anywhere in a ``json_default`` result.
 
     The encoder only calls ``json_default`` for the outermost unknown
     object; floats nested inside the returned structure are encoded
     natively (``allow_nan=True`` would emit ``NaN``/``Infinity`` tokens,
     ``allow_nan=False`` would raise), so the ndarray / ``as_dict()`` /
-    dataclass branches must map them before returning (#192). Mirrors
-    ``intent._strict_json_safe``; finite values pass through unchanged
-    and container shapes are preserved (tuples become lists, exactly
-    as the encoder would render them).
+    dataclass / set branches must map them before returning (#192).
+    Plain containers and mapping keys nested in those results are
+    walked too (#212). Finite values pass through unchanged and
+    container shapes follow the encoder (tuples/sets become lists).
+
+    Cycle/depth safety (#154 parity, #212): ``_seen`` holds ids of
+    ancestor containers/objects only (removed on branch exit), so a
+    cyclic dataclass, self-referential ``as_dict()`` result, or
+    cyclic plain container collapses to ``[REDACTED]`` at the repeat
+    point instead of recursing to ``RecursionError``; nesting past
+    ``_MAX_SANITIZE_DEPTH`` collapses the same way.
     """
+    if _depth > _MAX_SANITIZE_DEPTH:
+        return _REDACTED
+    if _seen is None:
+        _seen = set()
     if isinstance(value, float):
         # Covers np.float64 leaves nested in a returned structure; a
         # bare top-level np.float64 never reaches json_default at all.
@@ -983,17 +1073,57 @@ def _strict_json_safe(value: Any) -> Any:
     if isinstance(value, np.generic):
         item = value.item()
         return _finite_float_or_marker(item) if isinstance(item, float) else item
-    if isinstance(value, np.ndarray):
-        return _strict_json_safe(value.tolist())
     if isinstance(value, Mapping):
-        return {key: _strict_json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_strict_json_safe(item) for item in value]
+        marker = id(value)
+        if marker in _seen:
+            return _REDACTED
+        _seen.add(marker)
+        try:
+            return {
+                _strict_json_key(key, _seen, _depth + 1):
+                    _strict_json_safe(item, _seen, _depth + 1)
+                for key, item in value.items()
+            }
+        finally:
+            _seen.discard(marker)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        marker = id(value)
+        if marker in _seen:
+            return _REDACTED
+        _seen.add(marker)
+        try:
+            return [_strict_json_safe(item, _seen, _depth + 1) for item in value]
+        finally:
+            _seen.discard(marker)
     if is_dataclass(value) and not isinstance(value, type):
-        return _strict_json_safe(
-            {field.name: getattr(value, field.name) for field in fields(value)})
+        marker = id(value)
+        if marker in _seen:
+            return _REDACTED
+        _seen.add(marker)
+        try:
+            return _strict_json_safe(
+                {field.name: getattr(value, field.name) for field in fields(value)},
+                _seen, _depth + 1)
+        finally:
+            _seen.discard(marker)
     if hasattr(value, "as_dict"):
-        return _strict_json_safe(value.as_dict())
+        marker = id(value)
+        if marker in _seen:
+            return _REDACTED
+        _seen.add(marker)
+        try:
+            return _strict_json_safe(value.as_dict(), _seen, _depth + 1)
+        finally:
+            _seen.discard(marker)
+    if isinstance(value, np.ndarray):
+        marker = id(value)
+        if marker in _seen:
+            return _REDACTED
+        _seen.add(marker)
+        try:
+            return _strict_json_safe(value.tolist(), _seen, _depth + 1)
+        finally:
+            _seen.discard(marker)
     if isinstance(value, Path):
         return str(value)
     return value
@@ -1004,12 +1134,19 @@ def json_default(value: Any) -> Any:
     if hasattr(value, "as_dict"):
         return _strict_json_safe(value.as_dict())
     if is_dataclass(value) and not isinstance(value, type):
-        return _strict_json_safe(asdict(value))
+        # Walk the dataclass directly (fields -> _strict_json_safe)
+        # instead of dataclasses.asdict(): asdict recurses into nested
+        # dataclasses itself, so a cyclic dataclass would exhaust the
+        # stack before the cycle guard could see it (#212). For
+        # acyclic values the result is identical (tuples become lists).
+        return _strict_json_safe(value)
     if isinstance(value, np.generic):
         item = value.item()
         return _finite_float_or_marker(item) if isinstance(item, float) else item
     if isinstance(value, np.ndarray):
         return _strict_json_safe(value.tolist())
+    if isinstance(value, (set, frozenset)):
+        return _strict_json_safe(value)
     if isinstance(value, Path):
         return str(value)
     raise TypeError(f"cannot serialize {type(value).__name__}")

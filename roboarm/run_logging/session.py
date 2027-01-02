@@ -166,6 +166,23 @@ def _numeric(value: Any) -> float | int | None:
         return value
 
 
+def _finite_float(value: Any) -> float | None:
+    """``float(value)`` for a ``_numeric`` result, or ``None`` to skip it (#212).
+
+    ``_numeric`` passes huge ints (``10**400``) through by design
+    (#193), but ``float()`` on them raises ``OverflowError``; every
+    float-conversion site in the logger degrades such values to a
+    skip (like non-finite floats) instead of raising out of logging.
+    """
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _diagnostic_timing_fields(timings: Mapping[str, Any] | None) -> dict[str, Any]:
     """Per-capture diagnostic timings (#96): count/max derived, scalar kept/filled.
 
@@ -185,10 +202,13 @@ def _diagnostic_timing_fields(timings: Mapping[str, Any] | None) -> dict[str, An
         return {}
     values: list[float] = []
     for value in raw:
-        if _numeric(value) is None:
+        numeric = _numeric(value)
+        if numeric is None:
             continue
-        number = float(value)
-        if math.isfinite(number) and number >= 0:
+        # Huge ints pass _numeric by design (#193) but overflow
+        # float(); skip them like non-finite values (#212).
+        number = _finite_float(numeric)
+        if number is not None and number >= 0:
             values.append(round(number, 6))
     fields: dict[str, Any] = {
         "diagnostic_captures_s": values,
@@ -577,7 +597,10 @@ class RunLogger:
             for key in _BACKOFF_KEYS:
                 value = _numeric(record.get(key))
                 if value is not None:
-                    call_backoff = (call_backoff or 0.0) + float(value)
+                    number = _finite_float(value)
+                    if number is None:
+                        continue
+                    call_backoff = (call_backoff or 0.0) + number
                     break
         # Track the actual source consumed (issue #91): records preferred
         # per call, trace-level keys only as that call's fallback.
@@ -587,7 +610,10 @@ class RunLogger:
             for key in _BACKOFF_TRACE_KEYS:
                 value = _numeric(trace.get(key))
                 if value is not None:
-                    call_backoff = float(value)
+                    number = _finite_float(value)
+                    if number is None:
+                        continue
+                    call_backoff = number
                     self._cost_backoff_from_trace = True
                     break
         if call_backoff is not None:
@@ -608,10 +634,11 @@ class RunLogger:
         opencode = usage.get("opencode")
         if isinstance(opencode, Mapping):
             allowance = _numeric(opencode.get("allowance"))
-            if allowance is not None:
+            allowance_number = _finite_float(allowance) if allowance is not None else None
+            if allowance_number is not None:
                 self._cost_allowance = (
-                    float(allowance) if self._cost_allowance is None
-                    else self._cost_allowance + float(allowance))
+                    allowance_number if self._cost_allowance is None
+                    else self._cost_allowance + allowance_number)
 
     # Backward-compatible callback adapters (frame_id -> turn routing).
     def on_request(self, event: Mapping[str, Any]) -> None:
