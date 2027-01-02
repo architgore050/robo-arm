@@ -114,7 +114,9 @@ def default_run_dir(task: str, *, base: str | Path = Path("artifacts/runs"),
 def _safe_int(value: Any) -> int:
     try:
         return int(value or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: int(±inf) -- an infinite attempts count must
+        # degrade to 0, not raise out of log_model_call (#193).
         return 0
 
 
@@ -144,10 +146,24 @@ def _static_simulator_metadata(backend: Any) -> dict[str, Any]:
 
 
 def _numeric(value: Any) -> float | int | None:
-    """Numeric value or ``None`` (redacted/missing/non-numeric sub-fields)."""
+    """Finite numeric value or ``None`` for skipped sub-fields.
+
+    ``None`` covers redacted/missing/non-numeric values and, since
+    #193, non-finite floats (``nan``/``±inf``, incl. numpy scalars):
+    skipping them like redacted sub-fields keeps one poisoned usage
+    value from turning every later cost accumulator into ``NaN`` /
+    ``Infinity``. The finiteness check is float-shaped only --
+    ``math.isfinite`` raises ``OverflowError`` on huge ints, which are
+    finite by definition and pass through untouched.
+    """
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
-    return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    try:
+        return value if math.isfinite(value) else None
+    except (OverflowError, TypeError):
+        return value
 
 
 def _diagnostic_timing_fields(timings: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -453,7 +469,15 @@ class RunLogger:
         self.request_retries += max(0, retries)
         latency = trace.get("latency_seconds")
         if isinstance(latency, (int, float)):
-            self._model_latency_total_s += float(latency)
+            # Skip non-finite latencies instead of poisoning the total
+            # for every later call (#193 family; huge ints that overflow
+            # float() degrade to a skip rather than raising).
+            try:
+                latency_s = float(latency)
+            except (OverflowError, ValueError):
+                latency_s = None
+            if latency_s is not None and math.isfinite(latency_s):
+                self._model_latency_total_s += latency_s
 
         self._call_count += 1
         turn_label = f"turn-{int(turn):03d}" if isinstance(turn, int) else "turn-000"

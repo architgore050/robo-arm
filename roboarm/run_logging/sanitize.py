@@ -238,7 +238,13 @@ def _is_token_count_name(normalized: str) -> bool:
 
 
 def _is_token_count_key(normalized: str, value: Any) -> bool:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
+    # NumPy integer/floating scalars keep the token-count carve-out
+    # too (#193; np.float64 already passed as a float subclass, but
+    # np.int64/np.float32 did not, so they redacted instead of keeping
+    # or marker-mapping like every other numeric position). Bools
+    # (incl. np.bool_) never count.
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+            value, (int, float, np.integer, np.floating)):
         return False
     return _is_token_count_name(normalized)
 

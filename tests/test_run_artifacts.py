@@ -940,6 +940,33 @@ class RunArtifactsTests(unittest.TestCase):
                     json.loads(dumped, parse_constant=reject_constant),
                     {"v": expected})
 
+    def test_sanitize_numpy_scalar_token_counts_are_kept(self):
+        # Issue #193 item 3: np.int64/np.float32 token counts redacted
+        # under *_tokens keys (isinstance gate saw only int/float)
+        # while detail/generic positions unwrapped them. They now keep
+        # the carve-out: finite values kept (unwrapped), non-finite
+        # marker-mapped, idempotently.
+        nan = float("nan")
+        cases = [
+            ({"prompt_tokens": np.int64(5)}, {"prompt_tokens": 5}),
+            ({"total_tokens": np.float32(2.5)}, {"total_tokens": 2.5}),
+            ({"completion_tokens": np.float32(nan)},
+             {"completion_tokens": "NaN"}),
+            ({"max_tokens": np.float64(float("inf"))},
+             {"max_tokens": "Infinity"}),
+            ({"token_count": np.int32(7)}, {"token_count": 7}),
+            ({"tokens": np.float32(float("-inf"))}, {"tokens": "-Infinity"}),
+            # Bool-shaped numpy scalars are never counts.
+            ({"prompt_tokens": np.bool_(True)}, {"prompt_tokens": "[REDACTED]"}),
+        ]
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for given, expected in cases:
+                with self.subTest(given=repr(given)):
+                    cleaned = sanitize(given)
+                    self.assertEqual(cleaned, expected)
+                    json.dumps(cleaned, allow_nan=False)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+
     def test_non_finite_usage_details_strict_artifacts_and_cost_totals(self):
         # Issue #153 end-to-end: events/chat artifacts strict-parse and
         # carry markers, while cost totals (rolled up from the raw trace
@@ -993,6 +1020,78 @@ class RunArtifactsTests(unittest.TestCase):
                               parse_constant=reject_constant)
             self.assertEqual(chat["usage"]["prompt_tokens_details"]["cached_tokens"],
                              "NaN")
+
+    def test_run_logger_skips_non_finite_attempts_and_cost_values(self):
+        # Issue #193 items 1-2: attempts=±inf raised OverflowError out
+        # of log_model_call (event never appended), and one NaN/inf
+        # usage value poisoned every later cost accumulator. Infinite
+        # attempt counts now degrade to 0 like NaN, and non-finite
+        # usage/backoff/allowance/latency values are skipped like
+        # redacted/missing sub-fields, so later finite calls still sum.
+        from roboarm.run_logging.session import _safe_int
+
+        self.assertEqual(_safe_int(float("inf")), 0)
+        self.assertEqual(_safe_int(float("-inf")), 0)
+        self.assertEqual(_safe_int(float("nan")), 0)
+        self.assertEqual(_safe_int(None), 0)
+        self.assertEqual(_safe_int(2.9), 2)
+
+        def reject_constant(value):
+            raise ValueError(f"non-strict JSON constant: {value}")
+
+        base_trace = {
+            "model": "muse-ember-1.1", "frame_id": 1, "raw_response": "{}",
+            "parsed_actions": [], "error": None,
+            "response_message": {"role": "assistant", "content": "{}"},
+            "sensor_summary": {"recent_turns": []}}
+        poisoned = {
+            **base_trace, "attempts": float("inf"), "retry_count": float("inf"),
+            "latency_seconds": float("nan"), "backoff_s_after": float("inf"),
+            "usage": {
+                "prompt_tokens": float("nan"), "completion_tokens": float("inf"),
+                "total_tokens": float("-inf"), "opencode": {"allowance": float("inf")}}}
+        finite = {
+            **base_trace, "attempts": 2, "retry_count": 1,
+            "latency_seconds": 0.5,
+            "attempt_records": [
+                {"outcome": "ok", "backoff_s_after": 0.25},
+                {"outcome": "http_error", "backoff_s_after": 0.25}],
+            "usage": {
+                "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150,
+                "opencode": {"allowance": 0.25}}}
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue",
+                                       model_id="muse-ember-1.1")
+            logger.log_observation(1, _observation_payload(make_observation(1)))
+            logger.log_model_call(1, poisoned)
+            logger.log_model_call(1, finite)
+            summary = logger.finish(success=True, outcome_kind="verified_success",
+                                    wall_seconds=0.1)
+            self.assertEqual(summary["counts"]["model_requests"], 2)
+            self.assertEqual(summary["counts"]["request_attempts"], 2)
+            self.assertEqual(summary["counts"]["request_retries"], 1)
+            self.assertEqual(summary["timings"]["total_model_latency_s"], 0.5)
+            cost = summary["cost"]
+            self.assertEqual(cost["prompt_tokens"], 100)
+            self.assertEqual(cost["completion_tokens"], 50)
+            self.assertEqual(cost["total_tokens"], 150)
+            self.assertEqual(cost["allowance"], 0.25)
+            self.assertEqual(cost["attempts_total"], 2)
+            self.assertEqual(cost["backoff_total_s"], 0.5)
+            self.assertEqual(cost["backoff_source"], "attempt_records")
+            # Both model_request events were appended (no raise), and
+            # every artifact strict-parses.
+            parsed_summary = json.loads(
+                (directory / "summary.json").read_text(),
+                parse_constant=reject_constant)
+            self.assertEqual(parsed_summary["cost"]["prompt_tokens"], 100)
+            events = [json.loads(line, parse_constant=reject_constant)
+                      for line in (directory / "events.jsonl").read_text().splitlines()
+                      if line]
+            self.assertEqual(
+                len([e for e in events if e["kind"] == "model_request"]), 2)
+
     def test_sanitize_cyclic_structures_collapse_to_redacted(self):
         # Issue #154(a): ancestor cycles collapse to "[REDACTED]" in both
         # plain and usage-detail recursion instead of raising
