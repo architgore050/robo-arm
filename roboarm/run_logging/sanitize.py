@@ -139,11 +139,33 @@ _DIGEST_PARAMS_TAIL_RE = re.compile(
 )
 # Scheme is bounded (issue #124); username is delimiter-bounded only
 # (issue #133): a username scan can only start after a <=32-char scheme
-# plus the `://` anchor, and stops at the next `:@/\s` delimiter, so
+# plus the `://` anchor, and stops at the next `:/\s` delimiter, so
 # email-shaped usernames over 64 chars redact without rescanning -- even
 # a 500KB no-colon run is one linear scan (verified by timing probes).
+# The username class also admits `@` (issue #181): last-`@` parsers read
+# `user@corp.example.com:<fake>@h` as userinfo `user@corp.example.com`,
+# so the scan must be able to cross the literal `@` to reach the
+# `:`password separator; the password class still stops at the first
+# `@` after it, and a port (`user@h:8080/path`, no trailing `@`) or a
+# bare `user@h/` stays preserved because no `@` follows the password.
 _URL_USERINFO_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s/:@\"'<>]+:)([^\s/@\"'<>]+)(@)"
+    r"([A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s/:\"'<>]+:)([^\s/@\"'<>]+)(@)"
+)
+_USERINFO_TAIL_RE = re.compile(r"[^\s/:\"'<>]+:(?P<pw>[^\s/@\"'<>]+)@")
+_SCHEME_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-"
+)
+# Known Authorization scheme words whose payload a scheme-word tail
+# consumes (issue #181). Authorization-prefixed keys additionally treat
+# any purely alphabetic first word as a scheme, mirroring the exact-key
+# Authorization rule (see _credential_assignment_replacement).
+_AUTH_SCHEME_WORDS = frozenset({
+    "basic", "bearer", "digest", "negotiate", "ntlm", "hmac", "mutual",
+    "token", "aws4-hmac-sha256",
+})
+_SCHEME_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+_SCHEME_TAIL_RE = re.compile(
+    r"\s+(?P<payload>\[REDACTED\]|[^\s\"',;&<>\[\]\)}]+)"
 )
 # Credential path segments (issues #127): the credential word must be a
 # whole `-`/`_`-separated component of the segment (exact, prefixed such
@@ -297,6 +319,36 @@ def _credential_assignment_replacement(
     if _is_token_count_name(normalized) and _NUMERIC_VALUE_RE.fullmatch(full_value):
         return None, effective_end
     sep = match.group("sep")
+    if not quoted and not bracketed:
+        # Scheme-word payload tails (issue #181): a known auth scheme
+        # word -- or, after an authorization-prefixed (padded) key, any
+        # purely alphabetic first word, mirroring the exact-key
+        # Authorization rule -- followed by its payload consumes the
+        # payload instead of stranding it (`token=Basic <fake>`,
+        # `authorizationaaa=Basic <fake>`). The scheme word is preserved,
+        # mirroring _redact_authorization, and an already-redacted
+        # payload reproduces verbatim (idempotent). Digest parameter
+        # lists are consumed whole.
+        if full_value.lower() == "digest":
+            params = _DIGEST_PARAMS_TAIL_RE.match(text, effective_end)
+            if params is not None:
+                return (
+                    f"{match.group('prefix')}{key}{match.group('kquote')}{sep}"
+                    f"{full_value} {_REDACTED}",
+                    params.end(),
+                )
+        if full_value.lower() in _AUTH_SCHEME_WORDS or (
+            normalized.startswith("authorization")
+            and full_value.isalpha()
+            and _SCHEME_WORD_RE.fullmatch(full_value)
+        ):
+            tail = _SCHEME_TAIL_RE.match(text, effective_end)
+            if tail is not None:
+                return (
+                    f"{match.group('prefix')}{key}{match.group('kquote')}{sep}"
+                    f"{full_value} {_REDACTED}",
+                    tail.end(),
+                )
     # Strong anchors (`=` separator, quoted value) redact any non-empty
     # value; an unquoted colon needs a hyphenated header name or a
     # credential-shaped value (the bounded candidate already decides
@@ -359,7 +411,8 @@ def _redact_long_credential_assignments(text: str) -> str:
     secret-shaped key, non-empty value, numeric token-count carve-out,
     and unquoted-colon shaping. (An exact ``authorization`` key is 13
     chars, so its deferral to the Authorization rule needs no analogue
-    here at 65+ chars.)
+    here at 65+ chars; padded authorization keys do get the scheme-word
+    tail analogue below, mirroring the primary scanner -- issue #181.)
     """
     parts: list[str] = []
     copied_until = 0
@@ -417,6 +470,31 @@ def _redact_long_credential_assignments(text: str) -> str:
         if _is_token_count_name(normalized) and _NUMERIC_VALUE_RE.fullmatch(value):
             cursor = effective_end
             continue
+        if not quoted and not bracketed:
+            # Scheme-word payload tails, mirroring the primary scanner
+            # (issue #181): preserved scheme word, payload consumed.
+            scheme_tail_end = None
+            if value.lower() == "digest":
+                params = _DIGEST_PARAMS_TAIL_RE.match(text, effective_end)
+                if params is not None:
+                    scheme_tail_end = params.end()
+            if scheme_tail_end is None and (
+                value.lower() in _AUTH_SCHEME_WORDS
+                or (normalized.startswith("authorization")
+                    and value.isalpha()
+                    and _SCHEME_WORD_RE.fullmatch(value))
+            ):
+                tail = _SCHEME_TAIL_RE.match(text, effective_end)
+                if tail is not None:
+                    scheme_tail_end = tail.end()
+            if scheme_tail_end is not None:
+                parts.append(text[copied_until:content_start])
+                parts.append(value)
+                parts.append(" ")
+                parts.append(_REDACTED)
+                copied_until = scheme_tail_end
+                cursor = scheme_tail_end
+                continue
         if sep == ":" and not quoted and "-" not in key \
                 and not _is_credential_shaped(value):
             continue
@@ -451,6 +529,44 @@ def _redact_authorization(match: re.Match) -> str:
     return match.group(0)
 
 
+def _redact_long_scheme_userinfo(text: str) -> str:
+    """Redact userinfo passwords under >32-char schemes (issue #181).
+
+    The bounded userinfo regex can start a <=32-char scheme match inside
+    a long scheme only when a letter sits in its final 32 chars; a
+    digit-heavy scheme (``a111...://user:<fake>@h/``) has none and leaks.
+    This rescue locates ``://`` literals with ``str.find`` (linear,
+    C-speed) and walks back over the scheme run -- runs ending at
+    distinct ``://`` anchors are disjoint because the anchor's ``/``
+    delimits them, so total work stays linear even on adversarial
+    500KB inputs -- then matches the userinfo tail forward. Schemes of
+    <=32 chars are left to the primary regex, which runs first.
+    """
+    parts: list[str] = []
+    copied_until = 0
+    cursor = 0
+    while True:
+        idx = text.find("://", cursor)
+        if idx < 0:
+            break
+        cursor = idx + 3
+        start = idx
+        while start > 0 and text[start - 1] in _SCHEME_CHARS:
+            start -= 1
+        if idx - start <= 32 or not text[start].isalpha():
+            continue
+        tail = _USERINFO_TAIL_RE.match(text, idx + 3)
+        if tail is None:
+            continue
+        pw_start, pw_end = tail.span("pw")
+        parts.append(text[copied_until:pw_start])
+        parts.append(_REDACTED)
+        copied_until = pw_end
+        cursor = pw_end
+    parts.append(text[copied_until:])
+    return "".join(parts)
+
+
 def _redact_url_userinfo(match: re.Match) -> str:
     return f"{match.group(1)}{_REDACTED}{match.group(3)}"
 
@@ -463,6 +579,7 @@ def redact_text(text: str) -> str:
     for secret in _secret_values():
         text = text.replace(secret, _REDACTED)
     text = _URL_USERINFO_RE.sub(_redact_url_userinfo, text)
+    text = _redact_long_scheme_userinfo(text)
     text = _redact_credential_assignments(text)
     text = _AUTHORIZATION_RE.sub(_redact_authorization, text)
     text = _BEARER_RE.sub(f"Bearer {_REDACTED}", text)
