@@ -14,9 +14,14 @@ path segments scrubbed. Mapping-valued ``*_tokens_details``/``tokens``
 usage subtrees recurse counts-only (numeric/``None`` leaves and
 non-secret key names kept; secret-shaped keys and all other leaves
 redacted), while other token-shaped dicts stay wholesale-redacted.
+Non-finite float leaves (``NaN``/``±Infinity``) become the string
+markers ``"NaN"``/``"Infinity"``/``"-Infinity"`` in detail subtrees and
+generic numeric keeps alike (#153), so sanitized output survives
+``json.dumps(..., allow_nan=False)`` as strict JSON.
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import asdict, is_dataclass
@@ -37,6 +42,9 @@ _SECRET_ENV_HINTS = (
     "SESSION", "CREDENTIAL", "PRIVATE",
 )
 _REDACTED = "[REDACTED]"
+# String stand-ins for non-finite floats (#153); also fixed points in
+# usage-detail subtrees, where other string leaves redact whole.
+_NON_FINITE_MARKERS = frozenset({"NaN", "Infinity", "-Infinity"})
 
 _KEY_SUBSTRINGS = (
     "api_key", "apikey", "token", "secret", "auth", "session", "cookie",
@@ -382,14 +390,31 @@ def redact_text(text: str) -> str:
     return _CREDENTIAL_PATH_RE.sub(_redact_credential_path, text)
 
 
+def _finite_float_or_marker(value: float) -> Any:
+    """Finite floats unchanged; non-finite floats as string markers.
+
+    Local mirror of ``intent._strict_json_safe`` (PR #71, issue #85):
+    ``run_logging`` is domain-independent and must not import intent
+    code (see ``run_logging/__init__.py``), so the marker spelling is
+    duplicated here (#153) -- keep the two in sync.
+    """
+    if math.isfinite(value):
+        return value
+    if math.isnan(value):
+        return "NaN"
+    return "Infinity" if value > 0 else "-Infinity"
+
+
 def _sanitize_usage_detail(value: Any) -> Any:
     """Counts-only recursion below a usage-detail root (issue #33).
 
     Stricter than ``sanitize``: below a root only non-bool numeric and
     ``None`` leaves survive (plus key names that are not secret-shaped);
-    secret-shaped keys redact whole at any depth, and every other leaf
-    (string, bool, bytes, Path, object) redacts whole. Outputs are
-    fixed points, so double-sanitize writer paths stay idempotent.
+    non-finite floats survive only as marker strings (#153) and those
+    markers are themselves fixed points. Secret-shaped keys redact
+    whole at any depth, and every other leaf (string, bool, bytes,
+    Path, object) redacts whole. Outputs are fixed points, so
+    double-sanitize writer paths stay idempotent.
     """
     if isinstance(value, Mapping):
         cleaned = {}
@@ -411,6 +436,8 @@ def _sanitize_usage_detail(value: Any) -> Any:
     if value is None or (
         isinstance(value, (int, float)) and not isinstance(value, bool)
     ):
+        return _finite_float_or_marker(value) if isinstance(value, float) else value
+    if isinstance(value, str) and value in _NON_FINITE_MARKERS:
         return value
     return _REDACTED
 
@@ -425,10 +452,16 @@ def sanitize(value: Any) -> Any:
             # Absence is not a secret: a None token-count field (never-seen
             # usage total) stays None instead of becoming "[REDACTED]".
             # The same applies to None usage-detail fields (issue #33).
+            # Non-finite marker strings (#153) stay for the same reason:
+            # a first pass turned a NaN token count into "NaN", and the
+            # numeric-only bypass below would redact it on re-sanitize.
             is_token_count = _is_token_count_name(normalized)
             is_detail_name = _is_tokens_details_key(normalized)
             if item is None and (is_token_count or is_detail_name):
                 cleaned[key_text] = None
+            elif isinstance(item, str) and item in _NON_FINITE_MARKERS \
+                    and (is_token_count or is_detail_name):
+                cleaned[key_text] = item
             elif isinstance(item, Mapping) and (
                 is_detail_name or normalized == "tokens"
             ):
@@ -453,7 +486,10 @@ def sanitize(value: Any) -> Any:
     if isinstance(value, str):
         return redact_text(value)
     if value is None or isinstance(value, (bool, int, float)):
-        return value
+        # Same non-finite guard as the detail recursion (#153): the
+        # pre-existing generic keep preserved NaN/±Inf as floats, which
+        # the recorder then emitted as non-strict JSON tokens.
+        return _finite_float_or_marker(value) if isinstance(value, float) else value
     if hasattr(value, "__dict__"):
         return sanitize(vars(value))
     return redact_text(str(value))
@@ -466,7 +502,8 @@ def json_default(value: Any) -> Any:
     if is_dataclass(value) and not isinstance(value, type):
         return asdict(value)
     if isinstance(value, np.generic):
-        return value.item()
+        item = value.item()
+        return _finite_float_or_marker(item) if isinstance(item, float) else item
     if isinstance(value, np.ndarray):
         return value.tolist()
     if isinstance(value, Path):
