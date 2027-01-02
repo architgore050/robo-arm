@@ -16,6 +16,7 @@ import hashlib
 import json
 from typing import Any, Mapping
 
+from .provenance import PROVENANCE_SCHEMA_VERSION, provenance_for_chat
 from .sanitize import json_default, sanitize
 
 REASONING_KEYS = ("reasoning_content", "reasoning", "thinking", "reasoning_details")
@@ -242,4 +243,8 @@ def build_chat_artifact(trace: Mapping[str, Any], *, turn: int | None, call_id: 
         "latency_seconds": trace.get("latency_seconds"),
         "error": trace.get("error"),
     }
+    # Provenance (see provenance.py): sensor_summary perceived fields are
+    # `inferred` (incl. computed grasp_z_cm), parsed actions `commanded`.
+    artifact["provenance"] = provenance_for_chat(artifact)
+    artifact["provenance_schema_version"] = PROVENANCE_SCHEMA_VERSION
     return sanitize(artifact)
