@@ -1,31 +1,47 @@
 """Field provenance tags for run artifacts (XR-Harness, report delta #1).
 
-Every tagged container (an ``events.jsonl`` line, a chat artifact, a
-``diagnostic_ground_truth`` payload, ``summary.json``) carries ONE
-consistent schema, additive to the pre-existing fields::
+Every container (an ``events.jsonl`` line of any kind, a chat
+artifact, a ``diagnostic_ground_truth`` payload, ``summary.json``)
+carries ONE consistent schema, additive to the pre-existing fields::
 
     "provenance": {"<dotted field path>": "<tag>", ...},
     "provenance_schema_version": 1
 
-Paths use ``[]`` for list elements (``objects[].height_cm``). Only
-fields actually present in the container are tagged, and only the
-field classes below; unlisted metadata (turns, counts, timings, usage)
-stays untagged rather than guessing a class for it. Artifacts written
-before this schema simply lack both keys and remain readable untagged.
+``manifest.json`` carries only the version stamp (no mapping), the
+same version-only pattern as ``diagnostics_schema_version``: the
+manifest is a settings snapshot and holds no measured values to tag.
+
+Paths use ``[]`` for list elements (``objects[].height_cm``). A field
+is tagged only when it carries a value: ``None``-valued and
+empty-container (``""``/``[]``/``{}``) fields are NOT tagged (their
+absence is recorded by the field itself), and only the field classes
+below are tagged; unlisted metadata stays untagged rather than
+guessing a class for it. Artifacts written before this schema simply
+lack both keys and remain readable untagged. The mapping is
+writer-owned (like ``not_model_visible`` and the manifest stamps):
+caller-supplied ``provenance`` in a payload is replaced by the
+computed mapping, never merged.
 
 Tags:
 
 - ``measured``: read back from simulator physics / sensor capture by
-  the harness -- the ``diagnostic_ground_truth`` payload (wholesale:
-  every section is physics truth at capture, including the arithmetic
-  clearance fields derived from measured AABBs, never from perception),
-  camera poses/config, saved image/sensor refs, sim execution outcomes
-  (``accepted``/``detail``), and oracle verification verdicts.
+  the harness -- the ``diagnostic_ground_truth`` payload (wholesale
+  physics truth at capture, including the arithmetic clearance fields
+  derived from measured AABBs, never from perception), EXCEPT its
+  ``commanded`` section (see below), camera poses/config, saved
+  image/sensor refs, sim execution outcomes (``accepted``/``detail``),
+  and oracle verification verdicts.
 - ``commanded``: issued as a command -- the ``action`` object on
-  action_result/rejection/verification events and ``parsed_actions`` /
+  action_result/rejection/verification events, ``parsed_actions`` /
   ``parsed_action`` on model_request events and chat artifacts
   (model-origin; on harness-synthesized traces, the harness-issued
-  action recorded in place of a model response).
+  action recorded in place of a model response), and the GT payload's
+  ``commanded`` section (a copy of the issued action plus its derived
+  move target/orientation, ``harness._capture_diagnostic_ground_truth``)
+  -- a commanded target echoed inside a GT payload is still commanded,
+  never measured truth. No perceived sections live inside the GT
+  payload (its ``objects`` are physics AABBs), so ``commanded`` is its
+  only non-``measured`` section.
 - ``inferred``: estimated by perception from RGB-D segmentation, or
   computed by the harness from inferred inputs -- perceived object
   ``x_cm``/``y_cm``/``workspace_cm``/``height_cm``/``width_cm``/
@@ -34,6 +50,18 @@ Tags:
   Source locators already recorded alongside them (``source_frame``,
   ``visible_px``) are not tagged: they describe where the estimate
   came from, they are not the estimate.
+
+Deliberately untagged (documented residual, #250): metadata classes
+carry no tag and must not be read as verified -- counts/timings/usage,
+``latency_seconds``/``attempt_records``, ``raw_response`` /
+``response_message`` prose, rejection ``reason``/``feedback_to_model``
+strings, and chat ``request_messages`` contents (including the
+sensor-summary JSON *text* embedded in the user message; the same
+values are tagged where they appear structurally in
+``sensor_summary``). Shadow rehearsal/critic verdicts ride as:
+``rehearsal_verdict``/rehearsal ``verdict`` and critic
+``confidence``/``metrics`` are harness-computed before execution, so
+they are tagged ``inferred`` (computed), never ``measured``.
 
 Estimate-as-fact detection (``estimate_as_fact`` warning events)
 -----------------------------------------------------------------
@@ -106,6 +134,20 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, numbers.Real) and not isinstance(value, bool)
 
 
+def _has_value(payload: Mapping[str, Any], field: str) -> bool:
+    """True when ``field`` is present with a value (#249 presence rule).
+
+    ``None`` and empty containers/strings (``""``/``[]``/``{}``) carry
+    no value to tag; ``False``/``0``/``0.0`` do.
+    """
+    if field not in payload:
+        return False
+    value = payload[field]
+    if value is None:
+        return False
+    return not (isinstance(value, (str, list, tuple, dict)) and len(value) == 0)
+
+
 def _field(value: Any, name: str) -> Any:
     """Field of a mapping/dataclass/namespace payload, else ``None``."""
     if isinstance(value, Mapping):
@@ -122,7 +164,7 @@ def _tag_perceived_objects(
     present: set[str] = set()
     for obj in objects:
         if isinstance(obj, Mapping):
-            present.update(f for f in _PERCEIVED_FIELDS if f in obj)
+            present.update(f for f in _PERCEIVED_FIELDS if _has_value(obj, f))
     for field in _PERCEIVED_FIELDS:
         if field in present:
             tags[f"{prefix}.{field}"] = INFERRED
@@ -144,7 +186,7 @@ def provenance_for_event(
     if kind == "observation":
         _tag_perceived_objects(tags, payload.get("objects"), "objects[]")
         for field in ("camera", "auxiliary_cameras", "images"):
-            if field in payload:
+            if _has_value(payload, field):
                 tags[field] = MEASURED
     elif kind == "model_request":
         summary = payload.get("sensor_summary")
@@ -152,42 +194,52 @@ def provenance_for_event(
             _tag_perceived_objects(
                 tags, summary.get("objects_from_rgbd_segmentation"),
                 "sensor_summary.objects_from_rgbd_segmentation[]")
+            if _has_value(summary, "camera"):
+                tags["sensor_summary.camera"] = MEASURED
         for field in ("parsed_actions", "parsed_action"):
-            if payload.get(field) is not None:
+            if _has_value(payload, field):
                 tags[field] = COMMANDED
     elif kind == "action_result":
-        if payload.get("action") is not None:
+        if _has_value(payload, "action"):
             tags["action"] = COMMANDED
         for field in ("accepted", "detail", "simulation_s"):
-            if field in payload:
+            if _has_value(payload, field):
                 tags[field] = MEASURED
+        if _has_value(payload, "rehearsal_verdict"):
+            tags["rehearsal_verdict"] = INFERRED
     elif kind == "rejection":
-        if payload.get("action") is not None:
+        if _has_value(payload, "action"):
             tags["action"] = COMMANDED
     elif kind == "verification":
-        if payload.get("action") is not None:
+        if _has_value(payload, "action"):
             tags["action"] = COMMANDED
         for field in ("verification", "success", "distance_cm", "detail"):
-            if field in payload:
+            if _has_value(payload, field):
                 tags[field] = MEASURED
-    elif kind == "action_image":
-        if "images" in payload:
+    elif kind in ("action_image", "rehearsal_overlay"):
+        if _has_value(payload, "images"):
             tags["images"] = MEASURED
+        if kind == "rehearsal_overlay" and _has_value(payload, "verdict"):
+            tags["verdict"] = INFERRED
+    elif kind == "critic_alert":
+        for field in ("confidence", "metrics"):
+            if _has_value(payload, field):
+                tags[field] = INFERRED
     elif kind == "episode_end":
         for field in ("verification", "final_distance_cm"):
-            if field in payload:
+            if _has_value(payload, field):
                 tags[field] = MEASURED
     elif kind == "estimate_as_fact":
         if payload.get("check") == "done_claim_contradicted":
             for field in ("claimed_object_id", "claimed_goal_xy_cm"):
-                if field in payload:
+                if _has_value(payload, field):
                     tags[field] = COMMANDED
             for field in ("verification_success", "verification_detail",
                           "verification_distance_cm"):
-                if field in payload:
+                if _has_value(payload, field):
                     tags[field] = MEASURED
         elif payload.get("check") == "unattributed_estimate":
-            if "fields" in payload:
+            if _has_value(payload, "fields"):
                 tags["fields"] = INFERRED
     if has_diagnostic:
         tags["diagnostic_ground_truth"] = MEASURED
@@ -204,12 +256,22 @@ def provenance_for_chat(artifact: Mapping[str, Any] | None) -> dict[str, str]:
 
 
 def diagnostic_provenance(payload: Mapping[str, Any]) -> dict[str, str]:
-    """Per-section tags for a diagnostic payload: wholesale ``measured``."""
-    return {
-        key: MEASURED for key in payload
-        if key not in ("not_model_visible", "provenance",
-                       "provenance_schema_version")
-    }
+    """Per-section tags for a diagnostic payload.
+
+    Wholesale ``measured`` EXCEPT the ``commanded`` section, which is
+    tagged ``commanded``: it is a copy of the issued action plus its
+    derived move target/orientation (#247). ``None``-valued sections
+    (e.g. ``held_offset`` when nothing is held) carry no tag (#249).
+    """
+    tags: dict[str, str] = {}
+    for key, value in payload.items():
+        if key in ("not_model_visible", "provenance",
+                   "provenance_schema_version"):
+            continue
+        if value is None:
+            continue
+        tags[key] = COMMANDED if key == "commanded" else MEASURED
+    return tags
 
 
 def unattributed_estimate_warnings(
@@ -218,9 +280,14 @@ def unattributed_estimate_warnings(
     """Warnings for objects presenting height/width with no attribution.
 
     Fires per object only when ``height_cm``/``width_cm`` is numeric
-    AND both ``confidence`` and every source locator are absent
-    (``None`` counts as absent). See module docstring, check 2.
+    AND both ``confidence`` and every source locator are absent.
+    ``None`` and empty/whitespace-only strings count as absent (#250):
+    an empty ``source_frame`` attributes nothing. See module
+    docstring, check 2.
     """
+    def _absent(value: Any) -> bool:
+        return value is None or (isinstance(value, str) and not value.strip())
+
     warnings: list[dict[str, Any]] = []
     if not isinstance(objects, (list, tuple)):
         return warnings
@@ -231,9 +298,9 @@ def unattributed_estimate_warnings(
         if not presented:
             continue
         missing: list[str] = []
-        if obj.get("confidence") is None:
+        if _absent(obj.get("confidence")):
             missing.append("confidence")
-        if all(obj.get(name) is None for name in _SOURCE_LOCATORS):
+        if all(_absent(obj.get(name)) for name in _SOURCE_LOCATORS):
             missing.append("source_frame/detector/source")
         if len(missing) < 2:
             continue

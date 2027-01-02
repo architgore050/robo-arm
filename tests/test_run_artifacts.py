@@ -4177,13 +4177,17 @@ class RunArtifactsTests(unittest.TestCase):
             logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
             logger.log_observation(
                 1, _observation_payload(make_observation(1)),
-                diagnostic={"objects": [{"object_id": "blue-cube"}],
+                diagnostic={"commanded": {"action": {"kind": "move", "x_cm": 1.0},
+                                          "move_target": {"workspace_cm": [1.0, 2.0]}},
+                            "objects": [{"object_id": "blue-cube"}],
+                            "held_offset": None,
                             "fingertips": [{"link": 9, "tip_z_above_table_cm": 1.0}]})
             logger.log_model_call(1, {
                 "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1, "retry_count": 0,
                 "raw_response": "{}", "parsed_actions": [asdict(Action("move", 1, 2, 3))],
                 "error": None, "response_message": {"role": "assistant", "content": "{}"},
-                "sensor_summary": {"recent_turns": [], "objects_from_rgbd_segmentation": [{
+                "sensor_summary": {"recent_turns": [], "camera": {"width_px": 3},
+                                   "objects_from_rgbd_segmentation": [{
                     "id": "body-5", "x_cm": 20.0, "height_cm": 5.0, "grasp_z_cm": 5.6,
                     "width_cm": 5.0, "confidence": 0.9, "source_frame": "primary"}]}})
             logger.log_action_result(1, Action("move", 1, 2, 3), ActionResult(True, "accepted"))
@@ -4200,11 +4204,19 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(observation["provenance"]["objects[].height_cm"], "inferred")
             self.assertEqual(observation["provenance"]["objects[].x_cm"], "inferred")
             self.assertEqual(observation["provenance"]["camera"], "measured")
-            self.assertEqual(observation["provenance"]["diagnostic_ground_truth"], "measured")
+            # Per-section dotted GT paths (#247): the GT `commanded`
+            # section (issued-action copy) is commanded, never measured;
+            # the None-valued held_offset section carries no tag (#249).
+            self.assertEqual(
+                observation["provenance"]["diagnostic_ground_truth.commanded"], "commanded")
+            self.assertEqual(
+                observation["provenance"]["diagnostic_ground_truth.objects"], "measured")
             gt = observation["diagnostic_ground_truth"]
             self.assertTrue(gt["not_model_visible"])
+            self.assertEqual(gt["provenance"]["commanded"], "commanded")
             self.assertEqual(gt["provenance"]["objects"], "measured")
             self.assertEqual(gt["provenance"]["fingertips"], "measured")
+            self.assertNotIn("held_offset", gt["provenance"])
             self.assertEqual(gt["provenance_schema_version"], 1)
 
             model_event = next(e for e in events if e["kind"] == "model_request")
@@ -4216,6 +4228,7 @@ class RunArtifactsTests(unittest.TestCase):
             # never a measured top.
             self.assertEqual(chat["provenance"][f"{prefix}.grasp_z_cm"], "inferred")
             self.assertEqual(chat["provenance"]["parsed_actions"], "commanded")
+            self.assertEqual(chat["provenance"]["sensor_summary.camera"], "measured")
             self.assertEqual(chat["provenance_schema_version"], 1)
             self.assertEqual(model_event["provenance"]["parsed_actions"], "commanded")
 
@@ -4294,6 +4307,22 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(other_warnings[0]["check"], "done_claim_contradicted")
             self.assertIn("outside tolerance", other_warnings[0]["reason"])
 
+            # #248: the dedupe guard is order-independent -- rejection
+            # before verification, and repeated verifications in one
+            # turn, each still fire exactly one warning for that turn.
+            reverse = Path(tempdir) / "reverse"
+            reverse_logger = create_run_logger(reverse, task="pick blue", model_id="muse-ember-1.1")
+            failed = PlacementVerification(
+                False, False, False, True, True, 9.0, "placement failed: at target")
+            reverse_logger.log_rejection(1, done, "completion claim rejected: placement failed")
+            reverse_logger.log_verification(1, done, failed)
+            reverse_logger.log_verification(2, done, failed)
+            reverse_logger.log_verification(2, done, failed)
+            reverse_logger.log_rejection(2, done, "completion claim rejected: placement failed")
+            reverse_logger.finish(success=False, outcome_kind="max_turns_exhausted", wall_seconds=0.1)
+            reverse_warnings = [e for e in load_events(reverse) if e["kind"] == "estimate_as_fact"]
+            self.assertEqual([e["turn"] for e in reverse_warnings], [1, 2])
+
     def test_estimate_as_fact_unattributed_height_width_only(self):
         # Perceived height/width with neither confidence nor a source
         # locator fires once per object; the attributed intent-summary
@@ -4322,9 +4351,70 @@ class RunArtifactsTests(unittest.TestCase):
                              ["confidence", "source_frame/detector/source"])
             self.assertEqual(warnings[0]["provenance"]["fields"], "inferred")
 
+    def test_provenance_presence_semantics_and_writer_owned_mapping(self):
+        # #249: EVERY event kind carries both keys (empty mapping when
+        # nothing is taggable); None/empty-valued fields are not tagged;
+        # manifest carries the version stamp only. #250: caller-supplied
+        # provenance is replaced (writer-owned), never merged, and an
+        # empty-string source_frame attributes nothing.
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            logger.record_post_action_image_failure(1, 1, RuntimeError("capture broke"))
+            logger.log_observation(1, {
+                "frame_id": 1, "captured_at": 1.0, "camera": {}, "views": [],
+                "objects": [{"object_id": "body-5", "height_cm": 5.0,
+                             "source_frame": "", "confidence": None}]})
+            logger.log_model_call(1, {
+                "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1, "retry_count": 0,
+                "raw_response": "{}", "parsed_actions": [], "error": None,
+                "provenance": {"parsed_actions": "measured", "bogus": "measured"},
+                "response_message": {"role": "assistant", "content": "{}"},
+                "sensor_summary": {"recent_turns": [], "objects_from_rgbd_segmentation": [{
+                    "id": "body-5", "height_cm": 5.0, "confidence": 0.9,
+                    "source_frame": "primary"}]}})
+            logger.log_action_result(1, Action("move", 1, 2, 3), ActionResult(True, ""))
+            logger.finish(success=False, outcome_kind="terminal_error",
+                          error=RuntimeError("boom"), wall_seconds=0.1)
+
+            events = load_events(directory)
+            for event in events:  # presence on every kind, incl. untaggable
+                self.assertIn("provenance", event, event["kind"])
+                self.assertEqual(event["provenance_schema_version"], 1, event["kind"])
+            start = next(e for e in events if e["kind"] == "episode_start")
+            self.assertEqual(start["provenance"], {})
+            failure = next(e for e in events if e["kind"] == "post_action_image_failed")
+            self.assertEqual(failure["provenance"], {})
+            # Empty-list parsed_actions is not tagged commanded, and the
+            # caller-supplied bogus/measured mapping did not survive.
+            model_event = next(e for e in events if e["kind"] == "model_request")
+            self.assertNotIn("parsed_actions", model_event["provenance"])
+            self.assertNotIn("bogus", model_event["provenance"])
+            # None/empty execution fields carry no measured tag.
+            action_event = next(e for e in events if e["kind"] == "action_result")
+            self.assertEqual(action_event["provenance"]["action"], "commanded")
+            self.assertEqual(action_event["provenance"]["accepted"], "measured")
+            self.assertNotIn("detail", action_event["provenance"])
+            self.assertNotIn("simulation_s", action_event["provenance"])
+            # Terminal-error summary: verification/final_distance are
+            # None, so the summary-level mapping is empty (keys stamped).
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["provenance"], {})
+            self.assertEqual(summary["provenance_schema_version"], 1)
+            manifest = json.loads((directory / "manifest.json").read_text())
+            self.assertEqual(manifest["provenance_schema_version"], 1)
+            self.assertNotIn("provenance", manifest)  # version-only stamp
+            # Empty-string source_frame + None confidence: unattributed.
+            warnings = [e for e in events if e["kind"] == "estimate_as_fact"]
+            self.assertEqual(len(warnings), 1)
+            self.assertEqual(warnings[0]["check"], "unattributed_estimate")
+            self.assertEqual(warnings[0]["context"], "observation.objects")
+
     def test_legacy_artifacts_without_provenance_still_load(self):
         # Pre-provenance artifacts carry neither key and must load
         # unchanged; parity fixtures (untouched by this change) load too.
+        # Structural back-compat only: no in-repo reader consumes
+        # `provenance`, so this proves additive-ness, not a reader path.
         legacy_event = {"event_index": 0, "kind": "observation", "turn": 1,
                         "objects": [{"height_cm": 5.0}]}
         legacy_chat = {"turn": 1, "parsed_actions": [], "sensor_summary": None}

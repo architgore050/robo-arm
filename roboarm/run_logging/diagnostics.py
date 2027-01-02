@@ -47,6 +47,11 @@ in any model prompt, sensor summary, or chat request):
   2-element ``[x, y]`` (z is the separate ``*_z_above_table_cm``
   scalars, matching ``workspace_cm`` everywhere), while
   ``min/max_world_m`` and ``size_cm`` are 3-element.
+- ``commanded`` (only when a commanded action was passed):
+  ``action`` (plain copy of the issued action), and for moves
+  ``move_target`` (workspace xy, z_cm, EE target world m) plus
+  ``commanded_orientation_euler_rad`` -- action-derived, tagged
+  ``commanded`` in ``provenance`` (never ``measured``).
 - ``gripper``: ``joint_positions`` (finger joint angles in rad for
   links 9/10 at capture) and ``held_offset`` (held object id/body,
   centre world position, centre delta vs the end-effector target in
@@ -65,7 +70,9 @@ in any model prompt, sensor summary, or chat request):
   ``*_error``/``error`` strings instead of failing capture.
 - ``provenance``/``provenance_schema_version``: stamped by
   ``label_diagnostic`` (see ``provenance.py``) -- every GT section
-  present tagged ``measured``. Absent in older artifacts, which remain
+  present tagged ``measured`` except ``commanded`` (the issued-action
+  copy plus derived move target), tagged ``commanded``; ``None``-valued
+  sections are untagged. Absent in older artifacts, which remain
   readable untagged.
 """
 from __future__ import annotations
@@ -83,11 +90,12 @@ def label_diagnostic(payload: Mapping[str, Any] | None) -> dict[str, Any] | None
     """Sanitize a diagnostic payload and mark it ``not_model_visible``.
 
     Also stamps provenance (XR-Harness delta #1, see ``provenance.py``):
-    every GT section present is tagged ``measured`` -- the whole payload
-    is simulator physics read back by the harness, including clearance
-    arithmetic derived from measured AABBs (never from perception).
-    Writer-owned like ``not_model_visible``: a caller-supplied
-    ``provenance`` is replaced, not merged.
+    every GT section present is tagged ``measured`` -- the payload is
+    simulator physics read back by the harness, including clearance
+    arithmetic derived from measured AABBs (never from perception) --
+    except the ``commanded`` section (issued-action copy), tagged
+    ``commanded`` (#247). Writer-owned like ``not_model_visible``: a
+    caller-supplied ``provenance`` is replaced, not merged.
     """
     if payload is None:
         return None

@@ -400,18 +400,23 @@ class RunLogger:
         labelled = label_diagnostic(diagnostic)
         if labelled is not None:
             event["diagnostic_ground_truth"] = labelled
-        # Provenance tags (provenance.py): computed from the payload as
-        # written, merged over any caller-supplied mapping (computed
-        # field classes win). Events with nothing to tag carry neither
-        # key, so pre-provenance shapes are unchanged.
-        computed = provenance_for_event(
-            kind, payload, has_diagnostic=labelled is not None)
-        existing = event.get("provenance")
-        if computed or isinstance(existing, Mapping):
-            merged = dict(existing) if isinstance(existing, Mapping) else {}
-            merged.update(computed)
-            event["provenance"] = merged
-            event["provenance_schema_version"] = PROVENANCE_SCHEMA_VERSION
+        # Provenance tags (provenance.py): writer-owned and stamped on
+        # EVERY event kind (#249) -- an empty mapping when nothing in
+        # the payload is taggable (episode_start,
+        # post_action_image_failed, ...). A caller-supplied
+        # `provenance` in the payload is replaced, never merged (#250).
+        # GT sections get per-section dotted paths from the labelled
+        # payload's own mapping, so its `commanded` section reads
+        # `diagnostic_ground_truth.commanded: commanded` (#247) instead
+        # of a wholesale-measured claim on the container.
+        computed = provenance_for_event(kind, payload)
+        if isinstance(labelled, Mapping):
+            nested = labelled.get("provenance")
+            if isinstance(nested, Mapping):
+                for section, tag in nested.items():
+                    computed[f"diagnostic_ground_truth.{section}"] = tag
+        event["provenance"] = computed
+        event["provenance_schema_version"] = PROVENANCE_SCHEMA_VERSION
         self._event_count += 1
         self._events.write(json.dumps(sanitize(event), sort_keys=True, default=json_default) + "\n")
         self._sync_events()
@@ -968,20 +973,25 @@ class RunLogger:
         # 1): the claimed goal stays `commanded`, the verdict/distance
         # are `measured` -- never merge them into one "fact".
         try:
-            if isinstance(data, Mapping):
-                success = data.get("success")
-                detail = data.get("detail")
-                distance = data.get("distance_cm")
-            else:
-                success = getattr(verification, "success", None)
-                detail = getattr(verification, "detail", None)
-                distance = getattr(verification, "distance_cm", None)
-            warning = done_claim_contradiction(
-                action, verification_success=success,
-                verification_detail=detail, verification_distance_cm=distance)
-            if warning is not None:
-                self._done_contradiction_turns.add(turn)
-                self._emit_estimate_as_fact(turn, warning)
+            # Same per-turn dedupe guard as log_rejection (#248): at
+            # most one done_claim_contradicted warning per turn,
+            # regardless of whether verification or rejection reports
+            # the claim first, or a verification repeats.
+            if turn not in self._done_contradiction_turns:
+                if isinstance(data, Mapping):
+                    success = data.get("success")
+                    detail = data.get("detail")
+                    distance = data.get("distance_cm")
+                else:
+                    success = getattr(verification, "success", None)
+                    detail = getattr(verification, "detail", None)
+                    distance = getattr(verification, "distance_cm", None)
+                warning = done_claim_contradiction(
+                    action, verification_success=success,
+                    verification_detail=detail, verification_distance_cm=distance)
+                if warning is not None:
+                    self._done_contradiction_turns.add(turn)
+                    self._emit_estimate_as_fact(turn, warning)
         except Exception:  # detector is best-effort; never break logging
             pass
 
