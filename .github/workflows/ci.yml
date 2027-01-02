@@ -97,15 +97,17 @@ jobs:
             coverage-report.txt
           if-no-files-found: warn
 
-      # Ratchet policy: the floor sits ~2 points below the measured
-      # baseline to absorb tooling jitter; ratchet it up as coverage
-      # improves and never lower it silently -- a drop means tests were
-      # lost or new untested code landed, both of which should be
-      # addressed explicitly.
-      # Measured on master 2e89b3b (2027-01-02, coverage 7.18.1):
+      # Ratchet policy: the floor sits well below the measured
+      # baseline to absorb tooling jitter (it was set ~2 points below
+      # the 87.0% baseline at introduction, 38b0e16); ratchet it up as
+      # coverage improves and never lower it silently -- a drop means
+      # tests were lost or new untested code landed, both of which
+      # should be addressed explicitly.
+      # Measured on master 3d1f0f4 (2027-01-02, coverage 7.18.1):
       # unit tests plus the smoke step appended under coverage total
-      # 95.79% exact / 96% display (5057/5279, 222 miss).
-      # Floor is 85% (~570 statements of headroom at 2e89b3b), up from 80%.
+      # 95.82% exact / 96% display (5084/5306, 222 miss).
+      # Floor is 85% (~574 statements of headroom at 3d1f0f4, ~10.8
+      # points below that measurement), up from 80%.
       # Local reproduction: run the two coverage commands in order
       # (the second uses --append) before `coverage report`.
       - name: Coverage threshold

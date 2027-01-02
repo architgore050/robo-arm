@@ -675,6 +675,117 @@ class RunArtifactsTests(unittest.TestCase):
             once = sanitize({"usage": usage_in})
             self.assertEqual(sanitize(once), once)
 
+    def test_sanitize_non_finite_floats_become_strict_json_markers(self):
+        # Issue #153: non-finite floats preserved as floats made the
+        # recorder emit non-strict JSON (NaN/Infinity tokens). Both the
+        # usage-detail recursion and the pre-existing generic numeric
+        # keep now map them to the intent._strict_json_safe markers.
+        cases = [
+            (
+                {"prompt_tokens_details": {
+                    "x": float("nan"), "y": float("inf"), "z": float("-inf"),
+                    "ok": 1.5, "missing": None,
+                    "samples": [float("nan"), float("-inf"), 3],
+                    "nested": {"deep": float("inf")},
+                    "np_scalar": np.float64(float("inf")),
+                    "np_array": np.array([float("-inf"), 1.0]),
+                }},
+                {"prompt_tokens_details": {
+                    "x": "NaN", "y": "Infinity", "z": "-Infinity",
+                    "ok": 1.5, "missing": None,
+                    "samples": ["NaN", "-Infinity", 3],
+                    "nested": {"deep": "Infinity"},
+                    "np_scalar": "Infinity",
+                    "np_array": ["-Infinity", 1.0],
+                }},
+            ),
+            # Top-level token-count keep (#89 None preservation intact).
+            (
+                {"prompt_tokens": float("nan"), "total_tokens": float("inf"),
+                 "completion_tokens": None, "max_tokens": float("-inf"),
+                 "finite": 2.5},
+                {"prompt_tokens": "NaN", "total_tokens": "Infinity",
+                 "completion_tokens": None, "max_tokens": "-Infinity",
+                 "finite": 2.5},
+            ),
+            # Generic nested/list keeps get the same guard.
+            (
+                {"usage": {"score": float("-inf"), "flag": True,
+                           "nested": [float("nan"), 2]}},
+                {"usage": {"score": "-Infinity", "flag": True,
+                           "nested": ["NaN", 2]}},
+            ),
+            (float("nan"), "NaN"),
+            (float("-inf"), "-Infinity"),
+        ]
+        def reject_constant(value):
+            raise ValueError(f"non-strict JSON constant: {value}")
+
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for given, expected in cases:
+                with self.subTest(given=repr(given)):
+                    cleaned = sanitize(given)
+                    self.assertEqual(cleaned, expected)
+                    dumped = json.dumps(cleaned, allow_nan=False)
+                    self.assertEqual(json.loads(dumped, parse_constant=reject_constant),
+                                     expected)
+                    # Markers are fixed points, incl. under *_tokens keys.
+                    self.assertEqual(sanitize(cleaned), cleaned)
+
+    def test_non_finite_usage_details_strict_artifacts_and_cost_totals(self):
+        # Issue #153 end-to-end: events/chat artifacts strict-parse and
+        # carry markers, while cost totals (rolled up from the raw trace
+        # in log_model_call, before sanitize) are unchanged.
+        def reject_constant(value):
+            raise ValueError(f"non-strict JSON constant: {value}")
+
+        usage_in = {
+            "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150,
+            "prompt_tokens_details": {"cached_tokens": float("nan"), "audio_tokens": 0},
+            "completion_tokens_details": {"reasoning_tokens": float("inf")},
+            "opencode": {"allowance": 0.25,
+                         "tokens": {"input": float("-inf"),
+                                    "cache": {"read": 80}}},
+        }
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue",
+                                       model_id="muse-ember-1.1")
+            logger.log_observation(1, _observation_payload(make_observation(1)))
+            logger.log_model_call(1, {
+                "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1,
+                "retry_count": 0, "raw_response": "{}", "parsed_actions": [],
+                "error": None, "usage": usage_in,
+                "response_message": {"role": "assistant", "content": "{}"},
+                "sensor_summary": {"recent_turns": []}})
+            logger.finish(success=True, outcome_kind="verified_success",
+                          wall_seconds=0.1)
+
+            summary_text = (directory / "summary.json").read_text()
+            summary = json.loads(summary_text, parse_constant=reject_constant)
+            self.assertEqual(summary["cost"]["prompt_tokens"], 100)
+            self.assertEqual(summary["cost"]["completion_tokens"], 50)
+            self.assertEqual(summary["cost"]["total_tokens"], 150)
+            self.assertEqual(summary["cost"]["allowance"], 0.25)
+
+            events = [json.loads(line, parse_constant=reject_constant)
+                      for line in (directory / "events.jsonl").read_text().splitlines()
+                      if line]
+            model_events = [e for e in events if e["kind"] == "model_request"]
+            self.assertEqual(len(model_events), 1)
+            usage_out = model_events[0]["usage"]
+            self.assertEqual(usage_out["prompt_tokens_details"],
+                             {"cached_tokens": "NaN", "audio_tokens": 0})
+            self.assertEqual(usage_out["completion_tokens_details"],
+                             {"reasoning_tokens": "Infinity"})
+            self.assertEqual(usage_out["opencode"]["tokens"]["input"], "-Infinity")
+            self.assertEqual(usage_out["opencode"]["tokens"]["cache"], {"read": 80})
+
+            chat = json.loads((directory / model_events[0]["chat_file"]).read_text(),
+                              parse_constant=reject_constant)
+            self.assertEqual(chat["usage"]["prompt_tokens_details"]["cached_tokens"],
+                             "NaN")
+
     def test_sanitize_free_text_secrets_never_reach_any_artifact(self):
         # Issue #32 end-to-end sweep: secrets planted in free-text trace
         # fields (and the task prompt / finish error) must appear in no
