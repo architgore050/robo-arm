@@ -362,6 +362,7 @@ class RunLogger:
         self._cost_backoff_from_trace = False
         self._synthesized_model_events = 0
         self._critic_counts: dict[str, int] = {}
+        self._critic_error_count = 0
         self._events_sync_degraded = False
         self._events = self.events_path.open("w", encoding="utf-8")
         self._append("episode_start", None, {
@@ -884,6 +885,43 @@ class RunLogger:
             self._critic_counts[kind_name] = self._critic_counts.get(kind_name, 0) + 1
         self._append("critic_alert", turn, payload, diagnostic)
 
+    def record_critic_error(self, turn: int, error: Any) -> dict[str, Any]:
+        """Persist a harness-side runtime-critic failure (#245).
+
+        The harness guard around critic feed/evaluation catches exceptions
+        so a critic failure never crashes the episode; this is the
+        artifact-side counterpart, appending a ``critic_error`` event
+        (sanitized via ``_append``) carrying the reason and counting it
+        for the conditional ``critic_errors`` summary field -- archived
+        runs can then distinguish critics-failed from critics-quiet/clean.
+        Contract: ``record_critic_error(turn, error) -> dict`` where
+        ``error`` is the caught exception (or a plain message). Never
+        raises: an event-append failure is noted as ``event_error`` on
+        the returned refs; returns ``{}`` when disabled/finished/closed
+        (nothing is counted then).
+        """
+        if not self.is_enabled or self._finished or self._events.closed:
+            return {}
+        if isinstance(error, BaseException):
+            error_type: Any = type(error).__name__
+            message = str(error)
+        else:
+            error_type = None
+            message = str(error)
+        refs: dict[str, Any] = {
+            "turn": turn,
+            "error_type": error_type,
+            "error": message,
+            "shadow_only": True,
+            "model_visible": False,
+        }
+        self._critic_error_count += 1
+        try:
+            self._append("critic_error", turn, refs)
+        except Exception as exc:
+            refs["event_error"] = f"{type(exc).__name__}: {exc}"
+        return refs
+
     def log_verification(self, turn: int, action: Any, verification: Any, *,
                          diagnostic: Mapping[str, Any] | None = None) -> None:
         payload: dict[str, Any] = {"verification": verification, "action": action}
@@ -995,6 +1033,10 @@ class RunLogger:
                 if kind not in critics:
                     critics[kind] = self._critic_counts[kind]
             summary["critics"] = critics
+        # Critic failures (#245): conditional like the critics block above,
+        # so clean/critic-free summaries gain no new key.
+        if self._critic_error_count:
+            summary["critic_errors"] = self._critic_error_count
         # #96: surface the harness tee only when console.log was actually
         # created (the harness opens it before finish() and closes it in
         # its finally, so the file exists here exactly when teed).
@@ -1109,6 +1151,11 @@ class RunLogger:
                 f"no_change={critics.get('no_change', 0)}  "
                 f"oscillation={critics.get('oscillation', 0)}  "
                 f"grasp_retention={critics.get('grasp_retention', 0)}")
+        if summary.get("critic_errors"):
+            lines.append(
+                f"- Runtime critic errors (shadow critics failed; episode "
+                f"unaffected, critic_error events in events.jsonl): "
+                f"{summary['critic_errors']}")
         lines += [
             "",
             "## Cost and usage",
@@ -1187,6 +1234,9 @@ class NullRunLogger:
 
     def log_critic_alert(self, *args, **kwargs):
         return None
+
+    def record_critic_error(self, turn, error):
+        return {}
 
     def finish(self, *args, **kwargs):
         return None

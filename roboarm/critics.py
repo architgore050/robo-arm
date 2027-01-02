@@ -135,10 +135,19 @@ def _pose_cm(entry):
     z = entry.get("z_above_table_cm")
     if not isinstance(workspace, (list, tuple)) or len(workspace) < 2 or z is None:
         return None
-    try:
-        return (float(workspace[0]), float(workspace[1]), float(z))
-    except (TypeError, ValueError):
+    # Malformed payloads degrade to unknown, never raise (#245): string/bool
+    # numbers are not measured values, huge ints overflow float(), and
+    # non-finite results (NaN/Inf) must not reach the detectors.
+    raw = (workspace[0], workspace[1], z)
+    if any(isinstance(value, (str, bytes, bool)) for value in raw):
         return None
+    try:
+        pose = (float(raw[0]), float(raw[1]), float(raw[2]))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not all(math.isfinite(value) for value in pose):
+        return None
+    return pose
 
 
 def ee_cm_from_diagnostic(ground_truth) -> tuple[float, float, float] | None:
@@ -160,7 +169,12 @@ def held_object_cm_from_diagnostic(ground_truth, held_object_id) -> tuple[float,
     """Measured held-object centre cm, matched by id in the objects list."""
     if held_object_id is None or not isinstance(ground_truth, dict):
         return None
-    for entry in ground_truth.get("objects") or ():
+    # A non-sequence ``objects`` value (e.g. an int) is malformed, not
+    # iterable input: degrade to unknown instead of raising (#245).
+    objects = ground_truth.get("objects")
+    if not isinstance(objects, (list, tuple)):
+        return None
+    for entry in objects:
         if isinstance(entry, dict) and entry.get("object_id") == held_object_id:
             return _pose_cm(entry)
     return None
@@ -403,7 +417,8 @@ def detect_grasp_retention(records) -> list[CriticAlert]:
                 if record.held_object_cm is not None and record.ee_cm is not None
                 else None)
             continue
-        if holding_id is not None and record.held_object_id == holding_id \
+        if holding_id is not None and record.held_known \
+                and record.held_object_id == holding_id \
                 and record.held_object_cm is not None and record.ee_cm is not None:
             offset = _offset(record.held_object_cm, record.ee_cm)
             if baseline_offset is None:
