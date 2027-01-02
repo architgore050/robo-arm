@@ -649,7 +649,15 @@ class RunLogger:
     def log_action_result(self, turn: int, action: Any, result: Any, *,
                           batch_index: int | None = None, batch_size: int | None = None,
                           diagnostic: Mapping[str, Any] | None = None,
-                          simulation_s: float | None = None) -> None:
+                          simulation_s: float | None = None,
+                          rehearsal_verdict: Any = None) -> None:
+        """Append one ``action_result`` event.
+
+        ``rehearsal_verdict`` is the shadow pre-execution rehearsal payload
+        for move actions (``None`` when no rehearsal ran: non-move actions
+        or logging inactive). It is recorded verbatim (sanitized by
+        ``_append``) and never affects ``accepted`` -- execution decides.
+        """
         self.actions_executed += 1
         accepted = bool(getattr(result, "accepted", False))
         if accepted:
@@ -661,6 +669,7 @@ class RunLogger:
             "accepted": accepted,
             "detail": getattr(result, "detail", None),
             "simulation_s": simulation_s,
+            "rehearsal_verdict": rehearsal_verdict,
         }, diagnostic)
 
     def on_action_result(self, turn: int, action: Any, result: Any) -> None:
@@ -709,6 +718,67 @@ class RunLogger:
         }
         try:
             self._append("action_image", turn, refs)
+        except Exception as exc:
+            refs = {**refs, "event_error": f"{type(exc).__name__}: {exc}"}
+        return refs
+
+    def record_rehearsal_overlay(self, turn: int, batch_index: int,
+                                 entries: Any, verdict: Any = None) -> dict[str, Any]:
+        """Persist ghost-pose rehearsal overlays for one move action.
+
+        Contract: ``record_rehearsal_overlay(turn, batch_index, entries,
+        verdict) -> dict`` where ``entries`` is a list of plain dicts
+        ``{"view": name, "rgb": array|None, "ghost_bbox_px": [x0,y0,x1,y1]|None}``
+        (the harness projects and annotates; this logger only persists).
+        Views with an ``rgb`` array are written to
+        ``images/turn-NNN-batchK-rehearsal_ghost-{view}.png``; views whose
+        candidate ghost projects outside the frame carry
+        ``ghost_bbox_px: None`` and no PNG. Always appends a
+        ``rehearsal_overlay`` event carrying the verdict summary and the
+        per-view refs. Never raises: per-view failures are recorded as
+        ``image_error`` entries and an event-append failure as
+        ``event_error``; returns ``{}`` when disabled/finished/closed.
+        """
+        if not self.is_enabled or self._finished or self._events.closed:
+            return {}
+        images: list[dict[str, Any]] = []
+        for entry_in in entries or ():
+            if not isinstance(entry_in, Mapping):
+                continue
+            view_name = str(entry_in.get("view") or "view")
+            entry: dict[str, Any] = {
+                "view": view_name,
+                "ghost_bbox_px": entry_in.get("ghost_bbox_px"),
+            }
+            rgb = entry_in.get("rgb")
+            if rgb is None:
+                entry["note"] = "candidate ghost outside view (no projection)"
+            else:
+                try:
+                    rel = (f"images/turn-{int(turn):03d}-batch{int(batch_index)}"
+                           f"-rehearsal_ghost-{_safe_path_component(view_name)}.png")
+                    entry.update({"path": rel, **save_png(self.directory / rel, rgb)})
+                except Exception as exc:
+                    entry["image_error"] = f"{type(exc).__name__}: {exc}"
+            images.append(entry)
+        verdict_summary: Any = None
+        if isinstance(verdict, Mapping):
+            verdict_summary = {
+                "mode": verdict.get("mode"),
+                "supported": verdict.get("supported"),
+                "feasible": verdict.get("feasible"),
+                "would_reject": verdict.get("would_reject"),
+                "reachable": verdict.get("reachable"),
+            }
+        refs: dict[str, Any] = {
+            "turn": turn,
+            "batch_index": batch_index,
+            "stage": "rehearsal",
+            "verdict": verdict_summary,
+            "images": images,
+        }
+        try:
+            self._append("rehearsal_overlay", turn, refs)
         except Exception as exc:
             refs = {**refs, "event_error": f"{type(exc).__name__}: {exc}"}
         return refs
@@ -1084,6 +1154,9 @@ class NullRunLogger:
         return None
 
     def record_action_image(self, turn, batch_index, frame):
+        return {}
+
+    def record_rehearsal_overlay(self, turn, batch_index, entries, verdict=None):
         return {}
 
     def record_post_action_image_failure(self, turn, batch_index, error):

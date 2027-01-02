@@ -14,7 +14,9 @@ import json
 import math
 import sys
 import time
-from collections.abc import Callable
+
+import numpy as np
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, redirect_stdout
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
@@ -39,7 +41,7 @@ from .settings import (
 # default is resolved at call time through ``roboarm.backends``), but the
 # suite patches ``harness.TableSim.from_scenario`` and the spec keeps it as
 # the PyBullet module global (design spec sections 3.7 and 7.10).
-from .sim import TableSim
+from .sim import TableSim, _rehearsal_base_verdict, _unsupported_rehearsal_verdict
 from .types import ActionResult
 from .verification import STRICT_PLACEMENT_TOLERANCE_CM, verify_placement
 
@@ -99,6 +101,132 @@ def _workspace_pose(pos_m, table_z_m: float) -> dict:
                          round((y - WORKSPACE_ORIGIN_M[1]) * 100, 3)],
         "z_above_table_cm": round((z - table_z_m) * 100, 3),
     }
+
+
+def _preview_move_verdict(sim, action) -> dict:
+    """Best-effort shadow rehearsal verdict for one move (delta #2).
+
+    Never raises and never gates execution: a simulator without
+    ``preview_move``, a raising preview, or a non-dict verdict all degrade
+    to an explicit verdict payload recorded in the run artifacts, and the
+    real ``execute`` still decides acceptance. Called only while a run
+    logger is active (the harness's no-logger => no-GT-queries invariant).
+    The verdict is logging-only in this slice: the report's model-visible
+    next-turn-evidence form rides the perception v2 receipt (separate PR),
+    so model-visible action detail strings are intentionally unchanged.
+    """
+    preview = getattr(sim, "preview_move", None)
+    if not callable(preview):
+        return _unsupported_rehearsal_verdict(
+            action, "simulator does not implement preview_move")
+    try:
+        verdict = preview(action)
+    except Exception as exc:
+        verdict = _rehearsal_base_verdict(action)
+        verdict["feasible"], verdict["would_reject"] = False, True
+        verdict["reachable"] = False
+        verdict["reasons"] = [f"preview_move failed ({type(exc).__name__}: {exc})"]
+        return verdict
+    if not isinstance(verdict, dict):
+        fallback = _rehearsal_base_verdict(action)
+        fallback["feasible"], fallback["would_reject"] = False, True
+        fallback["reachable"] = False
+        fallback["reasons"] = [
+            f"preview_move returned a non-dict verdict ({type(verdict).__name__})"]
+        return fallback
+    return verdict
+
+
+def _project_ghost_bbox(camera_info, aabb_world_m, width: int, height: int):
+    """Pixel bbox of the in-frame corners of a world AABB, or ``None``.
+
+    Projects the eight AABB corners through the view/projection matrices
+    (column-major, as stored on ``CameraInfo``); corners behind the camera
+    or outside the frustum are dropped, so the box outlines the visible
+    part of the candidate gripper volume. Malformed input degrades to
+    ``None`` (no ghost drawn for that view).
+    """
+    try:
+        view = np.asarray(camera_info.view_matrix, dtype=float).reshape((4, 4), order="F")
+        projection = np.asarray(camera_info.projection_matrix, dtype=float).reshape((4, 4), order="F")
+        lo = [float(v) for v in aabb_world_m[0]]
+        hi = [float(v) for v in aabb_world_m[1]]
+        if len(lo) != 3 or len(hi) != 3 or not width or not height:
+            return None
+        corners = [(x, y, z) for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+        points = []
+        for corner in corners:
+            clip = projection @ view @ np.array([*corner, 1.0])
+            if clip[3] <= 1e-9:
+                continue
+            ndc = clip[:3] / clip[3]
+            if abs(ndc[0]) > 1 or abs(ndc[1]) > 1 or not (-1 <= ndc[2] <= 1):
+                continue
+            points.append(((ndc[0] * 0.5 + 0.5) * (width - 1),
+                           (0.5 - ndc[1] * 0.5) * (height - 1)))
+        if not points:
+            return None
+        x0 = max(0, min(int(min(p[0] for p in points)), width - 1))
+        x1 = max(0, min(int(max(p[0] for p in points)), width - 1))
+        y0 = max(0, min(int(min(p[1] for p in points)), height - 1))
+        y1 = max(0, min(int(max(p[1] for p in points)), height - 1))
+        if x1 < x0 or y1 < y0:
+            return None
+        return [x0, y0, x1, y1]
+    except Exception:
+        return None
+
+
+def _draw_ghost_rectangle(rgb, bbox) -> np.ndarray:
+    """Copy of ``rgb`` with a 2 px magenta outline of ``bbox`` drawn on it."""
+    arr = np.asarray(rgb)
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+    if arr.ndim == 2:
+        arr = np.stack([arr] * 3, axis=-1)
+    arr = np.array(arr[:, :, :3], copy=True)
+    x0, y0, x1, y1 = (int(v) for v in bbox)
+    color = (255, 0, 255)
+    arr[y0:y1 + 1, x0:min(x0 + 2, x1 + 1)] = color
+    arr[y0:y1 + 1, max(x1 - 1, x0):x1 + 1] = color
+    arr[y0:min(y0 + 2, y1 + 1), x0:x1 + 1] = color
+    arr[max(y1 - 1, y0):y1 + 1, x0:x1 + 1] = color
+    return arr
+
+
+def _ghost_overlay_entries(frame, verdict) -> list[dict]:
+    """Per-view ghost entries for the run logger (primary + wrist views).
+
+    Each entry is ``{"view", "rgb", "ghost_bbox_px"}``: ``rgb`` is the
+    annotated copy when the candidate gripper AABB projects into that
+    view, else ``None`` with ``ghost_bbox_px`` ``None`` (the logger
+    records the miss without saving a misleading unannotated copy).
+    """
+    aabb = verdict.get("candidate_gripper_aabb_world_m") if isinstance(verdict, Mapping) else None
+    if aabb is None:
+        return []
+    views = [("primary_workspace", frame)]
+    for index, aux in enumerate(getattr(frame, "auxiliary_frames", ()) or ()):
+        views.append((f"wrist_auxiliary_{index}", aux))
+    entries = []
+    for view_name, view_frame in views:
+        rgb = getattr(view_frame, "rgb", None)
+        info = getattr(view_frame, "camera", None)
+        width = height = 0
+        try:
+            if rgb is not None and np.asarray(rgb).ndim >= 2:
+                height, width = np.asarray(rgb).shape[:2]
+            else:
+                width, height = int(info.width), int(info.height)
+        except Exception:
+            width = height = 0
+        bbox = _project_ghost_bbox(info, aabb, width, height) if info is not None else None
+        if bbox is not None and rgb is not None:
+            entries.append({"view": view_name, "rgb": _draw_ghost_rectangle(rgb, bbox),
+                            "ghost_bbox_px": bbox})
+        else:
+            entries.append({"view": view_name, "rgb": None, "ghost_bbox_px": None})
+    return entries
 
 
 def capture_diagnostic_ground_truth(sim, commanded_action=None) -> dict:
@@ -942,6 +1070,27 @@ def run_episode(
                     return verification
 
                 phase = time.perf_counter()
+                # Shadow ghost-pose rehearsal (delta #2): while logging is
+                # active, preview the move first and record the verdict (and
+                # a ghost overlay) as logging evidence. The verdict never
+                # gates, rewrites, or short-circuits the real execute below,
+                # and no model-visible detail string changes -- acceptance
+                # semantics are exactly execute's, as before.
+                rehearsal_verdict = None
+                if action.kind == "move" and _logger_active():
+                    rehearsal_verdict = _preview_move_verdict(sim, action)
+                    record_rehearsal = getattr(logger, "record_rehearsal_overlay", None)
+                    if callable(record_rehearsal) and (
+                            rehearsal_verdict.get("candidate_gripper_aabb_world_m") is not None):
+                        overlay_started = time.perf_counter()
+                        try:
+                            entries = _ghost_overlay_entries(sim.capture(), rehearsal_verdict)
+                            if entries:
+                                record_rehearsal(turn, index, entries, rehearsal_verdict)
+                        except Exception as exc:
+                            print(f"warning: rehearsal overlay failed: {exc}")
+                        finally:
+                            recording_total_s += time.perf_counter() - overlay_started
                 result = sim.execute(action)
                 simulation_s = time.perf_counter() - phase
                 simulation_total_s += simulation_s
@@ -950,6 +1099,7 @@ def run_episode(
                     batch_index=index, batch_size=len(actions),
                     diagnostic=_diagnostic(action),
                     simulation_s=simulation_s,
+                    rehearsal_verdict=rehearsal_verdict,
                 )
                 if action.kind == "gripper" and _logger_active():
                     # Post-action image right after the gripper moved (only
