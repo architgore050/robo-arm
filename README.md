@@ -47,6 +47,7 @@ flowchart LR
 - `src/backend/roboarm/intent.py` — builds the model request (images + sensor summary + recent history) and validates the returned action against workspace bounds.
 - `src/backend/roboarm/verification.py` — checks completion claims against measured simulator state.
 - `src/backend/benchmarks/` — native evaluation runners and external-benchmark adapters that all delegate to `run_episode`.
+- `src/frontend/robo_arm_frontend.html` — the standalone static landing page (self-contained HTML; it is not served by the Docker backend service below).
 
 There is no web server and no address to open: RoboArm is a command-line simulation. Runs print their outcome to the terminal and, for `--model` runs, write artifacts under `artifacts/runs/` (including per-turn PNG screenshots under `images/`; those runtime artifacts are git-ignored and are not committed screenshots). The optional `--gui` flag opens a local PyBullet window instead of headless rendering. Settings come from the environment or a local `.env` copied from `.env.example` (see Setup below); never commit a real `.env`.
 

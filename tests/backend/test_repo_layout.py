@@ -3,9 +3,10 @@
 Pins the parts of the required folder structure that this repo can
 satisfy on its own: code lives under src/, tests under tests/, exactly
 one compose file and the Dockerfile(s) under docker/, and README carries
-exactly one Docker run command. The slides/demo links in ppt/ppt.md and
-demo/demo.md are owner-supplied assets tracked in docs/TODO.md, so this
-guard only pins that those files exist and are not empty.
+exactly one Docker run command. The slides link in ppt/ppt.md is an
+owner-supplied asset (its anyone-with-the-link sharing is tracked in
+docs/TODO.md) and the demo link in demo/demo.md is still pending there,
+so this guard only pins that both files exist and are not empty.
 """
 import unittest
 from pathlib import Path
@@ -19,7 +20,7 @@ _IGNORED_DIR_NAMES = frozenset({
     ".git", ".github", ".venv", "venv", "__pycache__",
     "node_modules", "dist", "build", "artifacts", "upstream",
 })
-_CODE_SUFFIXES = frozenset({".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".java", ".rb"})
+_CODE_SUFFIXES = frozenset({".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".java", ".rb", ".html"})
 
 
 def _code_files_outside_allowed_roots() -> list[str]:
