@@ -26,6 +26,7 @@ from roboarm.run_logging import (
     RunLogger,
     create_run_logger,
     default_run_dir,
+    json_default,
     sanitize,
 )
 from roboarm.run_logging.diagnostics import DIAGNOSTICS_SCHEMA_VERSION
@@ -542,6 +543,134 @@ class RunArtifactsTests(unittest.TestCase):
                 with self.subTest(text=text):
                     self.assertEqual(sanitize(text), text)
 
+    def test_sanitize_issue203_custom_scheme_words(self):
+        # Issue #203: unknown/custom scheme words (MAC/OAuth/ApiKey/
+        # Custom) after NON-authorization secret keys redacted only
+        # the scheme word and stranded the payload. They are now
+        # consumed like known schemes: unconditionally on the strong
+        # `=` anchor and after authorization-prefixed keys (any
+        # separator), and on unquoted colons when the payload is
+        # credential-shaped. The scheme word is preserved and outputs
+        # stay idempotent. Accepted narrative cost, pinned: on `=`,
+        # `token=Hello world` redacts `world` (the `=` anchor already
+        # redacted `Hello` before #203); colon narrative survives.
+        planted = "planted-value-12345"
+        redacted_forms = [
+            (f"api_key=ApiKey {planted}", "api_key=ApiKey [REDACTED]"),
+            (f"api_key=MAC {planted}", "api_key=MAC [REDACTED]"),
+            (f"api_key=OAuth {planted}", "api_key=OAuth [REDACTED]"),
+            (f"token=Custom {planted}", "token=Custom [REDACTED]"),
+            (f"password=Custom {planted}&tailfake123",
+             "password=Custom [REDACTED]"),
+            (f"api_key: Custom {planted}", "api_key: Custom [REDACTED]"),
+            (f'token: Custom "{planted}"', "token: Custom [REDACTED]"),
+            ("token=Hello world", "token=Hello [REDACTED]"),
+            # >64-char rescue mirrors the primary scanner.
+            ("token" + "a" * 60 + f"=Custom {planted}",
+             "token" + "a" * 60 + "=Custom [REDACTED]"),
+            ("api_key" + "a" * 60 + f": Custom {planted}",
+             "api_key" + "a" * 60 + ": Custom [REDACTED]"),
+        ]
+        preserved = [
+            "token: expected a move action",
+            "token: Hello world",
+            "token: Custom scheme explained",
+            "session: 3 blocks moved",
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in redacted_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text in preserved:
+                with self.subTest(text=text):
+                    self.assertEqual(sanitize(text), text)
+
+    def test_sanitize_issue204_grouped_residuals(self):
+        # Issue #204 (PR #202 grouped residuals), dispositioned per
+        # sub-item. FIXED here: (1) literal `@` inside the password --
+        # the password scan now settles on the last `@` in the host
+        # segment (it cannot cross `/`, so path/query `@`s and ports
+        # stay safe); (3) Digest semicolon separators and
+        # single-quoted/bracketed parameter values, in both the
+        # exact-key and assignment-tail scanners; (5) `&` scheme-tail
+        # continuations after colon separators (primary and >64-char
+        # rescue alike; `&ok=1` boundaries stay intact); (6) escaped
+        # quotes inside a quoted scheme payload. PINNED accepted
+        # bounds: (2) digit-starting schemes are not valid RFC 3986
+        # schemes (ALPHA first) at any length, and (4) scheme-tail
+        # comma/semicolon tails are list/cookie separators, cut
+        # exactly like the plain-value delimiter bound (#127).
+        planted = "planted-value-12345"
+        digit_start_scheme = "1a" + "1" * 40 + f"://user:{planted}@h.test/p"
+        redacted_forms = [
+            (f"https://user:pa@{planted}@h.test/p",
+             "https://user:[REDACTED]@h.test/p"),
+            ("a" + "1" * 32 + f"://user:pa@{planted}@h.test/p",
+             "a" + "1" * 32 + "://user:[REDACTED]@h.test/p"),
+            ('Authorization: Digest username="u"; response="fake12345"',
+             "Authorization: Digest [REDACTED]"),
+            ("Authorization: Digest username='u', response='fake12345'",
+             "Authorization: Digest [REDACTED]"),
+            ("Authorization: Digest response=[fake12345]",
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Digest username="u"; response="{planted}"',
+             "token=Digest [REDACTED]"),
+            (f"token=Digest username='u'; response=[{planted}]",
+             "token=Digest [REDACTED]"),
+            ("authorization" + "a" * 60 + f": Basic {planted}&tailfake123",
+             "authorization" + "a" * 60 + ": Basic [REDACTED]"),
+            (f"token: Basic {planted}&tailfake123",
+             "token: Basic [REDACTED]"),
+            (f'token=Basic "ab\\"{planted}"', "token=Basic [REDACTED]"),
+            (f"token=Basic {planted}&ok=1", "token=Basic [REDACTED]&ok=1"),
+            (f"token=Basic {planted}, other",
+             "token=Basic [REDACTED], other"),
+            ("https://user:pass@h.test/p@x",
+             "https://user:[REDACTED]@h.test/p@x"),
+        ]
+        preserved = [
+            "https://user@h.test/",
+            "https://user@h.test:8080/path",
+        ]
+        # Accepted bounds (#204 items 2 and 4), pinned exactly.
+        accepted_bounds = [
+            (digit_start_scheme, digit_start_scheme),
+            (f"token=Basic {planted},tail", "token=Basic [REDACTED],tail"),
+            (f"token=Basic {planted};tail", "token=Basic [REDACTED];tail"),
+            (f"Authorization: Basic {planted},tail",
+             "Authorization: Basic [REDACTED],tail"),
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in redacted_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text in preserved:
+                with self.subTest(text=text):
+                    self.assertEqual(sanitize(text), text)
+            for text, expected in accepted_bounds:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            # The greedy last-`@` password scan must stay linear on
+            # long no-`@` runs and repeated password-`@` URLs.
+            timing_cases = [
+                "https://user:" + "p" * 100000,
+                ("https://user:pa@" + planted + "@h.test/p ") * 2000,
+            ]
+            for text in timing_cases:
+                with self.subTest(length=len(text)):
+                    start = time.perf_counter()
+                    cleaned = sanitize(text)
+                    self.assertLess(time.perf_counter() - start, 1.0)
+                    self.assertNotIn(planted, cleaned)
+
     def test_sanitize_issue181_probes_are_linear(self):
         # Issue #181 timing: literal-`@` usernames, digit-heavy schemes,
         # and scheme-word tails must not reintroduce quadratic scans
@@ -881,6 +1010,91 @@ class RunArtifactsTests(unittest.TestCase):
                     # Markers are fixed points, incl. under *_tokens keys.
                     self.assertEqual(sanitize(cleaned), cleaned)
 
+    def test_json_default_branches_map_non_finite_floats(self):
+        # Issue #192: json_default's ndarray/as_dict/dataclass branches
+        # returned raw non-finite floats, so a direct strict dump
+        # (allow_nan=False, default=json_default) failed and recorder-
+        # style dumps emitted NaN/Infinity tokens. Every branch now
+        # applies the #153 marker mapping. (A bare np.float64 still
+        # bypasses json_default -- the encoder natively encodes float
+        # subclasses -- so it is not asserted here; sanitize() is the
+        # path that converts those.)
+        def reject_constant(value):
+            raise ValueError(f"non-strict JSON constant: {value}")
+
+        @dataclass
+        class Inner:
+            score: float = float("-inf")
+
+        @dataclass
+        class Outer:
+            value: float = float("nan")
+            samples: object = None
+            array: object = None
+            inner: object = None
+            count: object = None
+
+        class AsDictValue:
+            def as_dict(self):
+                return {
+                    "x": float("inf"), "arr": np.array([float("nan"), 1.0]),
+                    "deep": {"y": float("-inf")}, "scalar": np.float32(float("nan")),
+                    "count": np.int64(7), "inner": Inner(), "ok": 2.5,
+                }
+
+        outer = Outer(
+            samples=[float("inf"), 2], array=np.array([[float("nan")], [3.0]]),
+            inner=Inner(), count=np.int64(4))
+        cases = [
+            (np.array([float("nan"), float("inf"), float("-inf"), 1.5]),
+             ["NaN", "Infinity", "-Infinity", 1.5]),
+            (outer,
+             {"value": "NaN", "samples": ["Infinity", 2], "array": [["NaN"], [3.0]],
+              "inner": {"score": "-Infinity"}, "count": 4}),
+            (AsDictValue(),
+             {"x": "Infinity", "arr": ["NaN", 1.0], "deep": {"y": "-Infinity"},
+              "scalar": "NaN", "count": 7, "inner": {"score": "-Infinity"},
+              "ok": 2.5}),
+            (np.float32(float("nan")), "NaN"),
+            (np.array([1.0, 2.0]), [1.0, 2.0]),
+        ]
+        for given, expected in cases:
+            with self.subTest(given=repr(given)[:60]):
+                mapped = json_default(given)
+                self.assertEqual(mapped, expected)
+                dumped = json.dumps({"v": given}, allow_nan=False,
+                                    default=json_default)
+                self.assertEqual(
+                    json.loads(dumped, parse_constant=reject_constant),
+                    {"v": expected})
+
+    def test_sanitize_numpy_scalar_token_counts_are_kept(self):
+        # Issue #193 item 3: np.int64/np.float32 token counts redacted
+        # under *_tokens keys (isinstance gate saw only int/float)
+        # while detail/generic positions unwrapped them. They now keep
+        # the carve-out: finite values kept (unwrapped), non-finite
+        # marker-mapped, idempotently.
+        nan = float("nan")
+        cases = [
+            ({"prompt_tokens": np.int64(5)}, {"prompt_tokens": 5}),
+            ({"total_tokens": np.float32(2.5)}, {"total_tokens": 2.5}),
+            ({"completion_tokens": np.float32(nan)},
+             {"completion_tokens": "NaN"}),
+            ({"max_tokens": np.float64(float("inf"))},
+             {"max_tokens": "Infinity"}),
+            ({"token_count": np.int32(7)}, {"token_count": 7}),
+            ({"tokens": np.float32(float("-inf"))}, {"tokens": "-Infinity"}),
+            # Bool-shaped numpy scalars are never counts.
+            ({"prompt_tokens": np.bool_(True)}, {"prompt_tokens": "[REDACTED]"}),
+        ]
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for given, expected in cases:
+                with self.subTest(given=repr(given)):
+                    cleaned = sanitize(given)
+                    self.assertEqual(cleaned, expected)
+                    json.dumps(cleaned, allow_nan=False)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+
     def test_non_finite_usage_details_strict_artifacts_and_cost_totals(self):
         # Issue #153 end-to-end: events/chat artifacts strict-parse and
         # carry markers, while cost totals (rolled up from the raw trace
@@ -934,6 +1148,78 @@ class RunArtifactsTests(unittest.TestCase):
                               parse_constant=reject_constant)
             self.assertEqual(chat["usage"]["prompt_tokens_details"]["cached_tokens"],
                              "NaN")
+
+    def test_run_logger_skips_non_finite_attempts_and_cost_values(self):
+        # Issue #193 items 1-2: attempts=±inf raised OverflowError out
+        # of log_model_call (event never appended), and one NaN/inf
+        # usage value poisoned every later cost accumulator. Infinite
+        # attempt counts now degrade to 0 like NaN, and non-finite
+        # usage/backoff/allowance/latency values are skipped like
+        # redacted/missing sub-fields, so later finite calls still sum.
+        from roboarm.run_logging.session import _safe_int
+
+        self.assertEqual(_safe_int(float("inf")), 0)
+        self.assertEqual(_safe_int(float("-inf")), 0)
+        self.assertEqual(_safe_int(float("nan")), 0)
+        self.assertEqual(_safe_int(None), 0)
+        self.assertEqual(_safe_int(2.9), 2)
+
+        def reject_constant(value):
+            raise ValueError(f"non-strict JSON constant: {value}")
+
+        base_trace = {
+            "model": "muse-ember-1.1", "frame_id": 1, "raw_response": "{}",
+            "parsed_actions": [], "error": None,
+            "response_message": {"role": "assistant", "content": "{}"},
+            "sensor_summary": {"recent_turns": []}}
+        poisoned = {
+            **base_trace, "attempts": float("inf"), "retry_count": float("inf"),
+            "latency_seconds": float("nan"), "backoff_s_after": float("inf"),
+            "usage": {
+                "prompt_tokens": float("nan"), "completion_tokens": float("inf"),
+                "total_tokens": float("-inf"), "opencode": {"allowance": float("inf")}}}
+        finite = {
+            **base_trace, "attempts": 2, "retry_count": 1,
+            "latency_seconds": 0.5,
+            "attempt_records": [
+                {"outcome": "ok", "backoff_s_after": 0.25},
+                {"outcome": "http_error", "backoff_s_after": 0.25}],
+            "usage": {
+                "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150,
+                "opencode": {"allowance": 0.25}}}
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue",
+                                       model_id="muse-ember-1.1")
+            logger.log_observation(1, _observation_payload(make_observation(1)))
+            logger.log_model_call(1, poisoned)
+            logger.log_model_call(1, finite)
+            summary = logger.finish(success=True, outcome_kind="verified_success",
+                                    wall_seconds=0.1)
+            self.assertEqual(summary["counts"]["model_requests"], 2)
+            self.assertEqual(summary["counts"]["request_attempts"], 2)
+            self.assertEqual(summary["counts"]["request_retries"], 1)
+            self.assertEqual(summary["timings"]["total_model_latency_s"], 0.5)
+            cost = summary["cost"]
+            self.assertEqual(cost["prompt_tokens"], 100)
+            self.assertEqual(cost["completion_tokens"], 50)
+            self.assertEqual(cost["total_tokens"], 150)
+            self.assertEqual(cost["allowance"], 0.25)
+            self.assertEqual(cost["attempts_total"], 2)
+            self.assertEqual(cost["backoff_total_s"], 0.5)
+            self.assertEqual(cost["backoff_source"], "attempt_records")
+            # Both model_request events were appended (no raise), and
+            # every artifact strict-parses.
+            parsed_summary = json.loads(
+                (directory / "summary.json").read_text(),
+                parse_constant=reject_constant)
+            self.assertEqual(parsed_summary["cost"]["prompt_tokens"], 100)
+            events = [json.loads(line, parse_constant=reject_constant)
+                      for line in (directory / "events.jsonl").read_text().splitlines()
+                      if line]
+            self.assertEqual(
+                len([e for e in events if e["kind"] == "model_request"]), 2)
+
     def test_sanitize_cyclic_structures_collapse_to_redacted(self):
         # Issue #154(a): ancestor cycles collapse to "[REDACTED]" in both
         # plain and usage-detail recursion instead of raising

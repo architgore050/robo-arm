@@ -18,7 +18,12 @@ redacted), while other token-shaped dicts stay wholesale-redacted.
 Non-finite float leaves (``NaN``/``±Infinity``) become the string
 markers ``"NaN"``/``"Infinity"``/``"-Infinity"`` in detail subtrees and
 generic numeric keeps alike (#153), so sanitized output survives
-``json.dumps(..., allow_nan=False)`` as strict JSON.
+``json.dumps(..., allow_nan=False)`` as strict JSON. The exported
+``json_default`` fallback applies the same mapping in its ndarray /
+``as_dict()`` / dataclass branches (#192), so direct strict dumps of
+unsanitized values through it stay strict too (a bare ``np.float64``
+still bypasses ``json_default`` entirely -- the encoder treats the
+float subclass natively; only ``sanitize()`` converts those).
 Cyclic containers and nesting deeper than ``_MAX_SANITIZE_DEPTH`` collapse
 to ``[REDACTED]`` instead of recursing without bound (issue #154).
 """
@@ -135,10 +140,12 @@ _AUTHORIZATION_RE = re.compile(
     # `name=value` parameter list (quoted or bare values, comma/space
     # separated) is consumed as the payload, so a trailing
     # `response="<fake>"` cannot strand past the first token.
+    # Semicolon separators and single-quoted/bracketed parameter
+    # values are consumed whole too (#204 item 3).
     r"(?:(?P<dscheme>Digest)\s+"
     r"(?P<dparams>(?:[A-Za-z][A-Za-z0-9_-]*="
-    r"(?:\"[^\"]*\"|\[REDACTED\]|[^\s,;\"'<>\[\]\)}]+)"
-    r"(?:\s*,\s*|\s+)?)+)"
+    r"(?:\"[^\"]*\"|'[^']*'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+)"
+    r"(?:\s*[,;]\s*|\s+)?)+)"
     r"|(?:(?P<scheme>[A-Za-z][A-Za-z0-9_-]*)\s+)?"
     # The [REDACTED] alternative keeps an already-redacted scheme+payload
     # (Authorization=Basic [REDACTED]) a fixed point instead of letting
@@ -149,8 +156,8 @@ _AUTHORIZATION_RE = re.compile(
 # (padded authorization keys, `token=Digest ...`; issue #181 extends the
 # assignment scanner to consume it -- see _SCHEME_TAIL_RE there).
 _DIGEST_PARAMS_TAIL_RE = re.compile(
-    r"(?:(?:\s*,\s*|\s+)[A-Za-z][A-Za-z0-9_-]*="
-    r"(?:\"[^\"]*\"|\[REDACTED\]|[^\s,;\"'<>\[\]\)}]+))+"
+    r"(?:(?:\s*[,;]\s*|\s+)[A-Za-z][A-Za-z0-9_-]*="
+    r"(?:\"[^\"]*\"|'[^']*'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+))+"
 )
 # Scheme is bounded (issue #124); username is delimiter-bounded only
 # (issue #133): a username scan can only start after a <=32-char scheme
@@ -160,27 +167,46 @@ _DIGEST_PARAMS_TAIL_RE = re.compile(
 # The username class also admits `@` (issue #181): last-`@` parsers read
 # `user@corp.example.com:<fake>@h` as userinfo `user@corp.example.com`,
 # so the scan must be able to cross the literal `@` to reach the
-# `:`password separator; the password class still stops at the first
-# `@` after it, and a port (`user@h:8080/path`, no trailing `@`) or a
-# bare `user@h/` stays preserved because no `@` follows the password.
+# `:`password separator. The password class likewise admits `@`
+# (#204 item 1): it stops at the first `/`, `?`, `#`, or `:` after the
+# password separator, so the greedy scan settles on the LAST `@` in the
+# host segment (`user:pa@<fake>@h.test/p` redacts `pa@<fake>` whole) --
+# the same last-`@` delimiter semantics, and a path/query `@`
+# (`user:pass@h.test/p@x`) can never be reached because the password
+# class cannot cross `/`. A port (`user@h:8080/path`, no trailing `@`)
+# or a bare `user@h/` stays preserved because no `@` follows the
+# password within the host segment.
 _URL_USERINFO_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s/:\"'<>]+:)([^\s/@\"'<>]+)(@)"
+    r"([A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s/:\"'<>]+:)([^\s/:\"'<>?#]+)(@)"
 )
-_USERINFO_TAIL_RE = re.compile(r"[^\s/:\"'<>]+:(?P<pw>[^\s/@\"'<>]+)@")
+_USERINFO_TAIL_RE = re.compile(r"[^\s/:\"'<>]+:(?P<pw>[^\s/:\"'<>?#]+)@")
 _SCHEME_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-"
 )
 # Known Authorization scheme words whose payload a scheme-word tail
-# consumes (issue #181). Authorization-prefixed keys additionally treat
-# any purely alphabetic first word as a scheme, mirroring the exact-key
-# Authorization rule (see _credential_assignment_replacement).
+# consumes (issue #181). Purely alphabetic first words are additionally
+# treated as (possibly custom) scheme words after authorization-prefixed
+# keys (any separator, mirroring the exact-key Authorization rule) and
+# after any secret key on the strong `=` anchor, plus on unquoted colons
+# when the payload itself is credential-shaped (#203 -- see
+# _credential_assignment_replacement). Colon narrative with an
+# unshaped payload (`token: expected ...`) stays preserved.
 _AUTH_SCHEME_WORDS = frozenset({
     "basic", "bearer", "digest", "negotiate", "ntlm", "hmac", "mutual",
     "token", "aws4-hmac-sha256",
 })
 _SCHEME_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+# Quoted scheme payloads are escape-aware (#204 item 6): `\"` inside
+# the quotes does not end the payload, so `Basic "ab\"<fake>"` is
+# consumed whole. (The assignment quoted-value escaped-quote bound
+# documented on _CREDENTIAL_ASSIGNMENT_RE is a separate path and
+# stays as pinned.) Bare payloads stop at `,`/`;` (#204 item 4,
+# accepted bound): they are list/cookie separators, consistent with
+# the plain-value delimiter bound -- only immediate `&segment`
+# continuations are consumed (see _extend_scheme_tail).
 _SCHEME_TAIL_RE = re.compile(
-    r"\s+(?P<payload>\"[^\"]*\"|'[^']*'|\[REDACTED\]|[^\s\"',;&<>\[\]\)}]+)"
+    r"\s+(?P<payload>\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'"
+    r"|\[REDACTED\]|[^\s\"',;&<>\[\]\)}]+)"
 )
 # Credential path segments (issues #127): the credential word must be a
 # whole `-`/`_`-separated component of the segment (exact, prefixed such
@@ -233,7 +259,13 @@ def _is_token_count_name(normalized: str) -> bool:
 
 
 def _is_token_count_key(normalized: str, value: Any) -> bool:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
+    # NumPy integer/floating scalars keep the token-count carve-out
+    # too (#193; np.float64 already passed as a float subclass, but
+    # np.int64/np.float32 did not, so they redacted instead of keeping
+    # or marker-mapping like every other numeric position). Bools
+    # (incl. np.bool_) never count.
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+            value, (int, float, np.integer, np.floating)):
         return False
     return _is_token_count_name(normalized)
 
@@ -261,6 +293,17 @@ def _is_credential_shaped(value: str) -> bool:
         and any(ch.isalpha() for ch in value)
 
 
+def _scheme_payload_is_shaped(payload: str) -> bool:
+    """Credential-shaped check for a scheme-tail payload (#203).
+
+    Surrounding matching quotes are stripped first, so a quoted
+    payload (`token: Custom "<fake>"`) is judged on its contents.
+    """
+    if len(payload) >= 2 and payload[0] in "\"'" and payload[-1] == payload[0]:
+        payload = payload[1:-1]
+    return _is_credential_shaped(payload)
+
+
 def _redact_url_params(text: str) -> str:
     def replace(match: re.Match) -> str:
         param = match.group(2)
@@ -280,6 +323,27 @@ def _redact_bare_token(match: re.Match) -> str:
     if any(ch.isdigit() for ch in value) or any(c in value for c in "-_.") or len(value) >= 12:
         return f"{match.group(1)}{match.group(2)}{_REDACTED}"
     return match.group(0)
+
+
+def _extend_scheme_tail(text: str, end: int) -> int:
+    """Extend a scheme payload over immediate ``&segment`` continuations.
+
+    A following ``&segment`` with no ``=`` before the next delimiter is
+    a payload continuation, not a new URL parameter (``&ok=1`` keeps
+    its boundary). Applies regardless of the assignment separator
+    (#204 item 5: the rescue scanner's colon form leaked ``&tail``
+    because the extension was ``=``-only there, and the primary
+    scanner's colon form likewise). ``,``/``;`` continuations are NOT
+    consumed -- accepted bound, see _SCHEME_TAIL_RE.
+    """
+    while end < len(text) and text[end] == "&":
+        segment = _AMP_SEGMENT_RE.match(text, end + 1)
+        if segment is None or (
+            segment.end() < len(text) and text[segment.end()] == "="
+        ):
+            break
+        end = segment.end()
+    return end
 
 
 def _credential_assignment_replacement(
@@ -335,15 +399,21 @@ def _credential_assignment_replacement(
         return None, effective_end
     sep = match.group("sep")
     if not quoted and not bracketed:
-        # Scheme-word payload tails (issue #181): a known auth scheme
-        # word -- or, after an authorization-prefixed (padded) key, any
-        # purely alphabetic first word, mirroring the exact-key
-        # Authorization rule -- followed by its payload consumes the
-        # payload instead of stranding it (`token=Basic <fake>`,
-        # `authorizationaaa=Basic <fake>`). The scheme word is preserved,
-        # mirroring _redact_authorization, and an already-redacted
-        # payload reproduces verbatim (idempotent). Digest parameter
-        # lists are consumed whole.
+        # Scheme-word payload tails (issues #181/#203): a known auth
+        # scheme word, or any purely alphabetic first word treated as
+        # a (possibly custom, e.g. MAC/OAuth/ApiKey) scheme word,
+        # followed by its payload consumes the payload instead of
+        # stranding it (`token=Basic <fake>`,
+        # `authorizationaaa=Basic <fake>`, `api_key=MAC <fake>`). The
+        # scheme word is preserved, mirroring _redact_authorization,
+        # and an already-redacted payload reproduces verbatim
+        # (idempotent). Digest parameter lists are consumed whole.
+        # Unknown scheme words are consumed unconditionally after
+        # authorization-prefixed keys and on the strong `=` anchor
+        # (accepted narrative cost: `token=Hello world` redacts
+        # `world`); on an unquoted colon they are consumed only when
+        # the payload is credential-shaped, so colon narrative
+        # (`token: expected a move action`) stays preserved.
         if full_value.lower() == "digest":
             params = _DIGEST_PARAMS_TAIL_RE.match(text, effective_end)
             if params is not None:
@@ -352,25 +422,18 @@ def _credential_assignment_replacement(
                     f"{full_value} {_REDACTED}",
                     params.end(),
                 )
-        if full_value.lower() in _AUTH_SCHEME_WORDS or (
-            normalized.startswith("authorization")
-            and full_value.isalpha()
+        known_scheme = full_value.lower() in _AUTH_SCHEME_WORDS
+        alpha_scheme = full_value.isalpha() \
             and _SCHEME_WORD_RE.fullmatch(full_value)
-        ):
+        if known_scheme or alpha_scheme:
             tail = _SCHEME_TAIL_RE.match(text, effective_end)
-            if tail is not None:
-                tail_end = tail.end()
-                if "=" in sep:
-                    # `&segment` continuation of the payload, mirroring
-                    # the plain-value extension below.
-                    while tail_end < len(text) and text[tail_end] == "&":
-                        segment = _AMP_SEGMENT_RE.match(text, tail_end + 1)
-                        if segment is None or (
-                            segment.end() < len(text)
-                            and text[segment.end()] == "="
-                        ):
-                            break
-                        tail_end = segment.end()
+            if tail is not None and (
+                known_scheme
+                or normalized.startswith("authorization")
+                or "=" in sep
+                or _scheme_payload_is_shaped(tail.group("payload"))
+            ):
+                tail_end = _extend_scheme_tail(text, tail.end())
                 return (
                     f"{match.group('prefix')}{key}{match.group('kquote')}{sep}"
                     f"{full_value} {_REDACTED}",
@@ -499,29 +562,29 @@ def _redact_long_credential_assignments(text: str) -> str:
             continue
         if not quoted and not bracketed:
             # Scheme-word payload tails, mirroring the primary scanner
-            # (issue #181): preserved scheme word, payload consumed.
+            # (issues #181/#203): preserved scheme word, payload
+            # consumed -- known schemes anywhere, unknown alphabetic
+            # schemes after authorization-prefixed keys, on `=` anchors,
+            # or on colons with a credential-shaped payload.
             scheme_tail_end = None
             if value.lower() == "digest":
                 params = _DIGEST_PARAMS_TAIL_RE.match(text, effective_end)
                 if params is not None:
                     scheme_tail_end = params.end()
-            if scheme_tail_end is None and (
-                value.lower() in _AUTH_SCHEME_WORDS
-                or (normalized.startswith("authorization")
-                    and value.isalpha()
-                    and _SCHEME_WORD_RE.fullmatch(value))
-            ):
+            known_scheme = value.lower() in _AUTH_SCHEME_WORDS
+            alpha_scheme = value.isalpha() \
+                and _SCHEME_WORD_RE.fullmatch(value)
+            if scheme_tail_end is None and (known_scheme or alpha_scheme):
                 tail = _SCHEME_TAIL_RE.match(text, effective_end)
-                if tail is not None:
+                if tail is not None and (
+                    known_scheme
+                    or normalized.startswith("authorization")
+                    or sep == "="
+                    or _scheme_payload_is_shaped(tail.group("payload"))
+                ):
                     scheme_tail_end = tail.end()
-            if scheme_tail_end is not None and sep == "=":
-                while scheme_tail_end < length and text[scheme_tail_end] == "&":
-                    segment = _AMP_SEGMENT_RE.match(text, scheme_tail_end + 1)
-                    if segment is None or (
-                        segment.end() < length and text[segment.end()] == "="
-                    ):
-                        break
-                    scheme_tail_end = segment.end()
+            if scheme_tail_end is not None:
+                scheme_tail_end = _extend_scheme_tail(text, scheme_tail_end)
             if scheme_tail_end is not None:
                 parts.append(text[copied_until:content_start])
                 parts.append(value)
@@ -576,6 +639,11 @@ def _redact_long_scheme_userinfo(text: str) -> str:
     delimits them, so total work stays linear even on adversarial
     500KB inputs -- then matches the userinfo tail forward. Schemes of
     <=32 chars are left to the primary regex, which runs first.
+
+    Digit-starting scheme runs (``1a111...://...``) are an accepted
+    bound (#204 item 2, pinned in tests): they are not valid RFC 3986
+    schemes (which must start with ALPHA), and the primary regex
+    imposes the same alphabetic start at every length.
     """
     parts: list[str] = []
     copied_until = 0
@@ -807,17 +875,52 @@ def sanitize(
     return redact_text(str(value))
 
 
-def json_default(value: Any) -> Any:
-    """``json.dumps`` fallback for values sanitize() may have passed through."""
-    if hasattr(value, "as_dict"):
-        return value.as_dict()
-    if is_dataclass(value) and not isinstance(value, type):
-        return asdict(value)
+def _strict_json_safe(value: Any) -> Any:
+    """Marker-map non-finite floats anywhere in a ``json_default`` result.
+
+    The encoder only calls ``json_default`` for the outermost unknown
+    object; floats nested inside the returned structure are encoded
+    natively (``allow_nan=True`` would emit ``NaN``/``Infinity`` tokens,
+    ``allow_nan=False`` would raise), so the ndarray / ``as_dict()`` /
+    dataclass branches must map them before returning (#192). Mirrors
+    ``intent._strict_json_safe``; finite values pass through unchanged
+    and container shapes are preserved (tuples become lists, exactly
+    as the encoder would render them).
+    """
+    if isinstance(value, float):
+        # Covers np.float64 leaves nested in a returned structure; a
+        # bare top-level np.float64 never reaches json_default at all.
+        return _finite_float_or_marker(value)
     if isinstance(value, np.generic):
         item = value.item()
         return _finite_float_or_marker(item) if isinstance(item, float) else item
     if isinstance(value, np.ndarray):
-        return value.tolist()
+        return _strict_json_safe(value.tolist())
+    if isinstance(value, Mapping):
+        return {key: _strict_json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_strict_json_safe(item) for item in value]
+    if is_dataclass(value) and not isinstance(value, type):
+        return _strict_json_safe(
+            {field.name: getattr(value, field.name) for field in fields(value)})
+    if hasattr(value, "as_dict"):
+        return _strict_json_safe(value.as_dict())
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
+def json_default(value: Any) -> Any:
+    """``json.dumps`` fallback for values sanitize() may have passed through."""
+    if hasattr(value, "as_dict"):
+        return _strict_json_safe(value.as_dict())
+    if is_dataclass(value) and not isinstance(value, type):
+        return _strict_json_safe(asdict(value))
+    if isinstance(value, np.generic):
+        item = value.item()
+        return _finite_float_or_marker(item) if isinstance(item, float) else item
+    if isinstance(value, np.ndarray):
+        return _strict_json_safe(value.tolist())
     if isinstance(value, Path):
         return str(value)
     raise TypeError(f"cannot serialize {type(value).__name__}")
