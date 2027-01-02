@@ -71,12 +71,14 @@ comment.
 - [x] #99 — priority: minor-nit; assignee: architgore050; doc_ref: `docs/audits/2027-01-01/04-tests-ci-hygiene.md` RESIDUAL bullet 5 + #99; summary: .editorconfig sets trim_trailing_whitespace=false for *.md while CI runs unconditional `git diff --check` (flags even intentional Markdown hard breaks; tracked scan shows 0 intentional breaks, 1 stray) — set trim=true for *.md or document a deliberate exception and make CI Markdown-aware.
 - [x] #102 — priority: minor-nit; assignee: architgore050; doc_ref: `docs/audits/2027-01-01/04-tests-ci-hygiene.md` RESIDUAL bullet 8 + #102; summary: .gitignore `*.swp` doesn't cover backup-suffixed swap files (`x.swp.backup`, `.x.swp.backup`, subdirs) — add `*.swp.backup` (optionally symmetric `*.swo.backup`) after line 33.
 
-## Deferred — scheduled for later (owner decision 2027-01-02; all seven fixed 2027-01-02 after owner override, checkboxes ticked)
+## Deferred — scheduled for later (owner decision 2027-01-02; owner override same day: all seven now fixed, checkboxes ticked)
 
-The following review-filed follow-ups are **intentionally deferred**: not
-fixed in the 2027-01-01/02 fix programme and not blocking anything.
-Revisit only if the trigger occurs or time allows. Details and evidence
-live on each GitHub issue.
+The following review-filed follow-ups were **intentionally deferred**
+by owner decision, then fixed after the owner override the same day:
+#176 merged in PR #191; #128/#129/#154/#170 ride in PR #194 (in review
+at tick time — tick assumes clean review/merge); #127/#181 were closed
+as disposition-fixed with their PR #194-adjacent scanner work (see
+issue histories). Details and evidence live on each GitHub issue.
 
 - [x] #127 — scheduled deferred (accepted scrubber bounds: short-colon preservation, delimiter tails, Digest multi-param, exact-segment paths, inherited substring false-positives). Revisit only on a real leak sighting.
 - [x] #128 — scheduled deferred (exotic BaseException-raising `outcome_kind` property could mask an episode error; no current producer triggers it).
