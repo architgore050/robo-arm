@@ -11,6 +11,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import os
 import platform
 import math
 import subprocess
@@ -64,8 +65,24 @@ def _json_default(value: Any) -> Any:
     raise TypeError(f"cannot serialize {type(value).__name__}")
 
 
-def _write_json(path: Path, value: Any) -> None:
-    path.write_text(json.dumps(sanitize(value), indent=2, sort_keys=True, default=_json_default) + "\n", encoding="utf-8")
+def _write_json(path: Path, value: Any, *, fsync: bool = False) -> None:
+    text = json.dumps(sanitize(value), indent=2, sort_keys=True, default=_json_default) + "\n"
+    with path.open("w", encoding="utf-8") as stream:
+        stream.write(text)
+        if fsync:
+            # Flush + fsync before close so the bytes are durable before
+            # any atomic rename onto the destination (#170.1).
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Fsync a directory so a rename inside it survives power loss (#170.1)."""
+    dir_fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def _git_revision() -> str | None:
@@ -394,10 +411,16 @@ def _summary_payload(run_id, models, scenarios, seeds, results, *, complete, int
 
 
 def _write_summary(run_dir: Path, payload) -> None:
-    """Write ``summary.json`` atomically via a temp file + rename."""
+    """Write ``summary.json`` atomically and durably (#170.1).
+
+    The temp file is flushed and fsynced before the same-directory
+    rename, and the directory is fsynced after it, so the renamed
+    summary survives a power loss as well as a process crash.
+    """
     tmp_path = run_dir / "summary.json.tmp"
-    _write_json(tmp_path, payload)
+    _write_json(tmp_path, payload, fsync=True)
     tmp_path.replace(run_dir / "summary.json")
+    _fsync_directory(run_dir)
 
 
 def run_live_matrix(

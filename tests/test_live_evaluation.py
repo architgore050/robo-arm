@@ -17,7 +17,7 @@ import numpy as np
 
 from benchmarks.live_evaluation import (
     EpisodeArtifacts, _matrix_estimate, _safe_component, _termination_category,
-    main as live_main, run_live_matrix,
+    _write_summary, main as live_main, run_live_matrix,
 )
 from benchmarks.model_catalog import ModelCandidate
 from roboarm.settings import MODEL, ModelRequestPolicy, model_request_policy
@@ -746,6 +746,19 @@ class LiveEvaluationTests(unittest.TestCase):
             self.assertEqual(final["episode_count"], 3)
             self.assertTrue(final["complete"])
             self.assertIsNone(final["interrupted_by"])
+
+    def test_write_summary_fsyncs_file_and_directory(self):
+        # #170.1: summary writes are power-loss durable -- the temp file
+        # is fsynced before the rename and the directory after it.
+        payload = {"episode_count": 1, "complete": False}
+        with tempfile.TemporaryDirectory() as tempdir:
+            run_dir = Path(tempdir)
+            with patch("os.fsync") as fsync_mock:
+                _write_summary(run_dir, payload)
+            self.assertEqual(fsync_mock.call_count, 2)
+            self.assertEqual(
+                json.loads((run_dir / "summary.json").read_text()), payload)
+            self.assertFalse((run_dir / "summary.json.tmp").exists())
 
     def test_continue_after_error_false_records_episode_before_raising(self):
         def episode_runner(**kwargs):

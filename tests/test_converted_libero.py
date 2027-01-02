@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import URLError
 
+from benchmarks.converted.common import write_golden_sidecars
 from benchmarks.converted.libero_agentic import (
     LIBERO_CASES,
     UNSUPPORTED_CASES,
@@ -46,6 +47,18 @@ class ConvertedLiberoTests(unittest.TestCase):
             with self.subTest(case=case.case_id):
                 with self.assertRaisesRegex(ValueError, "unsupported"):
                     get_case(case.case_id)
+
+    def test_golden_sidecar_keys_sorted_and_parsed_identical(self):
+        # #170.2: write_golden_sidecars emits sorted keys; the parsed
+        # content is identical regardless of input insertion order.
+        golden = {"zeta": 1, "alpha": {"y": 2, "x": 3}, "middle": [3, 2, 1]}
+        with TemporaryDirectory() as temp_dir:
+            report = SimpleNamespace(
+                episodes=[SimpleNamespace(artifact_dir=temp_dir)])
+            write_golden_sidecars(report, lambda _episode: golden)
+            text = (Path(temp_dir) / "golden.json").read_text()
+        self.assertEqual(json.loads(text), golden)
+        self.assertEqual(text, json.dumps(golden, indent=2, sort_keys=True) + "\n")
 
     def test_adapter_sends_translated_prompt_through_live_harness_contract(self):
         calls = []
