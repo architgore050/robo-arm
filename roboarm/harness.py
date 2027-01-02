@@ -23,6 +23,13 @@ from pathlib import Path
 
 from .backends import resolve_sim_backend, sim_factory_for, simulator_metadata
 from .constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
+from .critics import (
+    CriticRecord,
+    ee_cm_from_diagnostic,
+    evaluate_critics,
+    held_id_from_diagnostic,
+    held_object_cm_from_diagnostic,
+)
 from .intent import PROMPT_VERSION, choose_actions
 from .perception import perceive
 from .run_logging import NULL_LOGGER, create_run_logger, default_run_dir
@@ -709,6 +716,12 @@ def run_episode(
     failure likewise warns once per turn, is recorded as ``callback_error``
     in that turn's model-request event, and does not alter the episode
     outcome (model errors, terminal outcomes).
+
+    Shadow runtime critics (``roboarm.critics``, deep-research delta #3) are
+    evaluated per executed action over records built from the diagnostic
+    capture already taken for ``log_action_result``; their ``critic_alert``
+    events and summary counts are recording-only and never alter acceptance,
+    recovery feedback, the model-visible prompt/history, or stdout.
     """
     selected_model = model_id or MODEL
     image_enabled = (
@@ -869,6 +882,58 @@ def run_episode(
         last_recovery_feedback: str | None = None
         force_single_next = False
         recorded_model_turns: set[int] = set()
+        # Shadow runtime critics (deep-research delta #3): pure detectors over
+        # the records below, which reuse the diagnostic capture already taken
+        # for the action_result event -- no new simulator queries, no stdout,
+        # no prompt/history changes, and no effect on acceptance or recovery.
+        # Alerts reach run artifacts only, and only through a logger that
+        # implements log_critic_alert (legacy/fake loggers are skipped).
+        critic_records: list[CriticRecord] = []
+        critic_seq = 0
+        critic_alerts_emitted = 0
+
+        def _evaluate_critics() -> None:
+            nonlocal critic_alerts_emitted
+            alerts = evaluate_critics(critic_records)
+            new_alerts = alerts[critic_alerts_emitted:]
+            critic_alerts_emitted = len(alerts)
+            if not callable(getattr(logger, "log_critic_alert", None)):
+                return
+            for alert in new_alerts:
+                _emit("log_critic_alert", alert.turn, {
+                    "critic_kind": alert.critic_kind,
+                    "confidence": alert.confidence,
+                    "evidence_turns": list(alert.evidence_turns),
+                    "evidence_seqs": list(alert.evidence_seqs),
+                    "detail": alert.detail,
+                    "metrics": alert.metrics,
+                    "shadow_only": True,
+                    "model_visible": False,
+                })
+
+        def _append_critic_record(turn: int, action, result, diagnostic) -> None:
+            nonlocal critic_seq
+            critic_seq += 1
+            target = None
+            if getattr(action, "kind", None) == "move":
+                try:
+                    target = (float(action.x_cm), float(action.y_cm), float(action.z_cm))
+                except (TypeError, ValueError, AttributeError):
+                    target = None
+            held_known, held_id = held_id_from_diagnostic(diagnostic)
+            critic_records.append(CriticRecord(
+                turn=turn,
+                seq=critic_seq,
+                kind=str(getattr(action, "kind", "") or ""),
+                accepted=bool(getattr(result, "accepted", False)),
+                move_target_cm=target,
+                gripper_state=getattr(action, "state", None) if getattr(action, "kind", None) == "gripper" else None,
+                ee_cm=ee_cm_from_diagnostic(diagnostic),
+                held_known=held_known,
+                held_object_id=held_id,
+                held_object_cm=held_object_cm_from_diagnostic(diagnostic, held_id),
+            ))
+            _evaluate_critics()
 
         def _recorder_on_request(turn: int):
             def _callback(trace) -> None:
@@ -1094,13 +1159,15 @@ def run_episode(
                 result = sim.execute(action)
                 simulation_s = time.perf_counter() - phase
                 simulation_total_s += simulation_s
+                diagnostic = _diagnostic(action)
                 _emit(
                     "log_action_result", turn, action, result,
                     batch_index=index, batch_size=len(actions),
-                    diagnostic=_diagnostic(action),
+                    diagnostic=diagnostic,
                     simulation_s=simulation_s,
                     rehearsal_verdict=rehearsal_verdict,
                 )
+                _append_critic_record(turn, action, result, diagnostic)
                 if action.kind == "gripper" and _logger_active():
                     # Post-action image right after the gripper moved (only
                     # gripper actions, to bound cost): fresh capture before
