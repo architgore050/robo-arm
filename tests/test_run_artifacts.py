@@ -985,6 +985,36 @@ class RunArtifactsTests(unittest.TestCase):
              "Authorization: Digest [REDACTED]"),
             (f'token=Digest username="u"&nonce="ab\\"{planted}"',
              "token=Digest [REDACTED]"),
+            # Issue #234: backslash-before-quote (double-encoded)
+            # continuations -- the matchers dropped the optional-
+            # backslash delimiters in the #228 fix (assignment
+            # regression vs 24bec1c) and exact/scheme-tail/Basic
+            # paths never had them. All consume whole now, beside
+            # the escaped-inside forms above.
+            (f'token=Digest username="u"&\\"{planted}\\"',
+             "token=Digest [REDACTED]"),
+            (f'token=Digest username="u"&nonce=\\"{planted}\\"',
+             "token=Digest [REDACTED]"),
+            (f'{long_key}=Digest username="u"&nonce=\\"{planted}\\"',
+             f"{long_key}=Digest [REDACTED]"),
+            (f"token=Digest username=\"u\"&nonce=\\'{planted}\\'",
+             "token=Digest [REDACTED]"),
+            (f"token=Digest username=\"u\"&\\'{planted}\\'",
+             "token=Digest [REDACTED]"),
+            (f'Authorization: Digest username="u"&nonce=\\"{planted}\\"',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest username="u"&\\"{planted}\\"',
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Digest response=\\"{planted}\\"',
+             "token=Digest [REDACTED]"),
+            (f'Authorization: Digest response=\\"{planted}\\"',
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Basic \\"{planted}\\"', "token=Basic [REDACTED]"),
+            (f'Authorization: Basic \\"{planted}\\"',
+             "Authorization: Basic [REDACTED]"),
+            (f'Authorization=Basic \\"{planted}\\"',
+             "Authorization=Basic [REDACTED]"),
+            (f'Basic \\"{planted}\\"', "Basic [REDACTED]"),
             (f'{long_key}=Digest username="u"&nonce="ab\\"{planted}"',
              f"{long_key}=Digest [REDACTED]"),
             (f'token=Digest username="u"&"ab\\"{planted}"',
@@ -997,6 +1027,10 @@ class RunArtifactsTests(unittest.TestCase):
              "Authorization: Digest [REDACTED]&ok=1"),
             (f'token=Digest username="u"&nonce="ab\\"{planted}"&ok=1',
              "token=Digest [REDACTED]&ok=1"),
+            (f'token=Digest username="u"&nonce=\\"{planted}\\"&ok=1',
+             "token=Digest [REDACTED]&ok=1"),
+            (f'Authorization: Digest username="u"&nonce=\\"{planted}\\"&ok=1',
+             "Authorization: Digest [REDACTED]&ok=1"),
         ]
         with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
             for text, expected in consumed:

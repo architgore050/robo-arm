@@ -101,7 +101,7 @@ _BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
 # (see _redact_bare_basic) before anything redacts.
 _BARE_BASIC_RE = re.compile(
     r"(?i)\bBasic(\s+)"
-    r"(\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|\[[^\]]*\]|[^\s\"',;&<>\[\]\)}]+)")
+    r"(\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|\[[^\]]*\]|[^\s\"',;&<>\[\]\)}]+)")
 _SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
 # Bare "token <value>" in free text (e.g. exception messages). Bounded to
 # credential-shaped values (contains a digit, '-'/'_'/'.', or is long) so
@@ -157,13 +157,17 @@ _DOUBLE_QUOTED_VALUE_RE = re.compile(
     r"(?P<open>\\?\")(?P<value>(?:[^\"\\]|\\(?!\"))*)(?P<close>\\?\")")
 _SINGLE_QUOTED_VALUE_RE = re.compile(
     r"(?P<open>\\?')(?P<value>(?:[^'\\]|\\(?!'))*)(?P<close>\\?')")
-# Escape-aware quoted spans for Digest `&`-continuations (#228): the
-# same form the parameter regexes use, so an escaped quote inside a
-# continuation value (`&nonce="ab\"<fake>"`) does not end the value
-# early and strand the tail. The value helpers above stay
-# escape-blind for their (double-encoded JSON) callers.
-_ESCAPED_DOUBLE_QUOTED_RE = re.compile(r'"(?:[^"\\]|\\[\s\S])*"')
-_ESCAPED_SINGLE_QUOTED_RE = re.compile(r"'(?:[^'\\]|\\[\s\S])*'")
+# Escape-aware quoted spans for Digest `&`-continuations (#228/#234):
+# the same form the parameter regexes use, so an escaped quote inside
+# a continuation value (`&nonce="ab\"<fake>"`) does not end the value
+# early and strand the tail, and the optional-backslash delimiters
+# (`\\?"...\\?"`) consume double-encoded (backslash-before-quote)
+# spans (`&nonce=\"<fake>\"`) whole without letting a closing `\"`
+# end the span early (content escapes consume `\"` as a pair unless
+# it is the closer). The value helpers above stay escape-blind for
+# their (double-encoded JSON) callers.
+_ESCAPED_DOUBLE_QUOTED_RE = re.compile(r'\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"')
+_ESCAPED_SINGLE_QUOTED_RE = re.compile(r"\\?'(?:[^'\\]|\\[\s\S])*\\?'")
 # Bracketed span for Digest parameter values (#228): the parameter
 # regexes accept `\[[^\]]*\]` whole, so a continuation scan must skip
 # to the closing bracket even when the contents carry `&`/`=`
@@ -181,14 +185,14 @@ _AUTHORIZATION_RE = re.compile(
     # values are consumed whole too (#204 item 3).
     r"(?:(?P<dscheme>Digest)\s+"
     r"(?P<dparams>(?:[A-Za-z][A-Za-z0-9_-]*="
-    r"(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+)"
+    r"(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+)"
     # `&param=value`/`&segment` continuations (#210) are folded into
     # each parameter iteration (including the first) so the params
     # loop stays the outermost consumer -- a separate trailing group
     # let the `value` alternative win by backtracking. Quoted
     # alternatives are escape-aware like the parameter values (#212).
-    r"(?:&(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s\"',;&<>\[\]\)}=]+"
-    r"(?:=(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|\[[^\]]*\]|[^\s\"',;&<>\[\]\)}]+))?))*"
+    r"(?:&(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\"',;&<>\[\]\)}=]+"
+    r"(?:=(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|\[[^\]]*\]|[^\s\"',;&<>\[\]\)}]+))?))*"
     r"(?:\s*[,;]\s*|\s+)?)+)"
     r"|(?:(?P<scheme>[A-Za-z][A-Za-z0-9_-]*)\s+)?"
     # The [REDACTED] alternative keeps an already-redacted scheme+payload
@@ -197,14 +201,14 @@ _AUTHORIZATION_RE = re.compile(
     # Quoted payloads are escape-aware (#231, mirroring _SCHEME_TAIL_RE):
     # `Authorization: Basic "ab\"<fake>"` consumes whole instead of
     # failing the value alternative and stranding the secret.
-    r"(?P<value>(?:\[REDACTED\]|\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s,;\"'<>\[\]\)}]+)))"
+    r"(?P<value>(?:\[REDACTED\]|\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s,;\"'<>\[\]\)}]+)))"
 )
 # Parameter tail after a `Digest` scheme word in a non-exact assignment
 # (padded authorization keys, `token=Digest ...`; issue #181 extends the
 # assignment scanner to consume it -- see _SCHEME_TAIL_RE there).
 _DIGEST_PARAMS_TAIL_RE = re.compile(
     r"(?:(?:\s*[,;]\s*|\s+)[A-Za-z][A-Za-z0-9_-]*="
-    r"(?:\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+))+"
+    r"(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+))+"
 )
 # Scheme is bounded (issue #124); username is delimiter-bounded only
 # (issue #133): a username scan can only start after a <=32-char scheme
@@ -258,7 +262,7 @@ _SCHEME_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 # delimiter bound -- only immediate `&segment` continuations are
 # consumed (see _extend_scheme_tail).
 _SCHEME_TAIL_RE = re.compile(
-    r"\s+(?P<payload>\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'"
+    r"\s+(?P<payload>\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'"
     r"|\[REDACTED\]|[^\s\"',;&<>\[\]\)}]+)"
 )
 # Credential path segments (issues #127): the credential word must be a
