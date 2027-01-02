@@ -861,10 +861,10 @@ class IntentHarnessTests(unittest.TestCase):
         )
         events = []
         intent.choose_action("pick up the blue cube", observation(objects), on_request=events.append)
-        # v6 distinguishes traces carrying the angle contract (tilt/heading/roll)
-        # from v5 (#19/#78 visible-top/diagnostics + grasp-batching) traces.
-        self.assertEqual(intent.PROMPT_VERSION, "bounded-rgbd-next-action-v6")
-        self.assertEqual(events[0]["prompt_version"], "bounded-rgbd-next-action-v6")
+        # v7 distinguishes traces carrying the tip-pivot angle contract
+        # (tilt/heading/roll pivot about the fingertip midpoint) from v6.
+        self.assertEqual(intent.PROMPT_VERSION, "bounded-rgbd-next-action-v7")
+        self.assertEqual(events[0]["prompt_version"], "bounded-rgbd-next-action-v7")
         prompt = events[0]["system_prompt"]
         self.assertIn("height_cm is the estimated object top", prompt)
         self.assertIn("median_surface_cm well below height_cm", prompt)
@@ -888,15 +888,19 @@ class IntentHarnessTests(unittest.TestCase):
         self.assertIn("back off and re-observe if it is lost", prompt)
         self.assertIn("settled and retried internally a bounded number of times by the simulator", prompt)
         self.assertIn("instead of repeating the same target unchanged", prompt)
-        # v6 angle contract: anchors, composition order, wrist reading, batch
-        # rule, repeat-angles rule, tilted-finger budget and recovery rule.
+        # v7 angle contract: compass anchors, composition order, wrist
+        # reading, tip-pivot/grasp_z rule, batch rule, repeat-angles rule,
+        # tilted-finger budget and recovery rule.
         self.assertIn("Heading has no effect when tilt_deg is 0", prompt)
         self.assertIn("roll_deg 90 makes the line run along x", prompt)
         self.assertIn("then rotate about the leaning pointing direction by roll_deg", prompt)
         self.assertIn("table background rotating (counter-clockwise for positive roll_deg)", prompt)
+        self.assertIn("places the midpoint between your fingertip", prompt)
+        self.assertIn("tilting pivots the hand about that tip point", prompt)
+        self.assertIn("the wrist swings around it, the tip does not move", prompt)
+        self.assertIn("grasp_z_cm is still the descend-to height when angled", prompt)
         self.assertIn("Do not change angles inside a multi-action batch", prompt)
         self.assertIn("omitting them on a later move returns the gripper to straight down", prompt)
-        self.assertIn("grasp_z_cm assumes a straight-down gripper", prompt)
         self.assertIn("tilt_deg reduced by 15 (not below 0)", prompt)
         self.assertIn('"tilt_deg":number', prompt)
         self.assertEqual(events[0]["sensor_summary"]["action_limits"]["tilt_deg"], [0, 60])

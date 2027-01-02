@@ -35,7 +35,7 @@ _SESSION_ID = os.getenv("OPENCODE_SESSION_ID", "").strip() or str(uuid.uuid4())
 # (60 s per attempt, 3 attempts, jittered exponential backoff; ~183 s/turn worst).
 REQUEST_TIMEOUT_SECONDS = MODEL_REQUEST_TIMEOUT_SECONDS
 MAX_REQUEST_ATTEMPTS = MODEL_REQUEST_MAX_ATTEMPTS
-PROMPT_VERSION = "bounded-rgbd-next-action-v6"
+PROMPT_VERSION = "bounded-rgbd-next-action-v7"
 MAX_BATCH_ACTIONS = 5
 
 
@@ -351,39 +351,28 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "it can be rejected, so a move rejection means the target was not reached within 2 cm even ",
         "after retries: approach from a different staging pose (for example a higher hover, then ",
         "descend) instead of repeating the same target unchanged. ",
-        "Angle fields on move actions (all optional; omit them for a normal straight-down move): "
-        "\"tilt_deg\", \"heading_deg\" and \"roll_deg\" orient the gripper. Omitting a field means 0 for that field. "
-        "Define them from the fixed workspace camera image: image right is +x (toward x=60), image up is +y "
-        "(toward y=60); workspace (0,0) is the bottom-left of that image. \"tilt_deg\" is how far the gripper "
-        "leans away from pointing straight down at the table: 0 is straight down, the usual pose. \"heading_deg\" "
-        "is the tabletop direction of that lean, clockwise seen from above in the fixed image: 0 leans toward "
-        "the top edge (+y), 90 toward the right edge (+x), 180 toward the bottom edge (-y), 270 toward the left "
-        "edge (-x). Heading has no effect when tilt_deg is 0. \"roll_deg\" rotates the gripper about its own "
-        "pointing direction. At tilt_deg 0, roll_deg 0 means the line joining the two fingers runs along y (one "
-        "finger above the other in the fixed image); positive values turn that line clockwise seen from above and "
-        "negative values turn it counter-clockwise, so at tilt 0 roll_deg 90 makes the line run along x (roll_deg "
-        "-90 gives the same line with the gripper flipped over). Compose them in this order: first lean from "
-        "straight-down toward the heading by tilt_deg (the smallest rotation that does this - leaning does not "
-        "twist the gripper around), then rotate about the leaning pointing direction by roll_deg. In the wrist "
-        "camera the fingers always appear at the bottom corners whatever the angles; roll shows there only as the "
-        "table background rotating (counter-clockwise for positive roll_deg), and tilt shows as the view centre "
-        "shifting toward the heading side. Use multiples of 15 degrees. Keep tilt_deg between 0 and 60 (45 or "
-        "less is safer; large tilts are often rejected), heading_deg between 0 and 359, roll_deg between -90 and "
-        "90. Stay at all-zero angles unless you see a reason: a top-down move is the default. Use roll to turn "
-        "the finger line away from a neighbouring object or across a target's short side. Use tilt to approach a "
-        "tall object's side or to lean the hand so the forearm stops hiding the target in the fixed camera. "
-        "Change angles only while high above the table (z_cm at least 15), in steps of at most 45 degrees, then "
-        "check the new images before descending. Do not change angles inside a multi-action batch: make the "
-        "angle change a single-action move, look at the images, then continue. Repeat the same tilt_deg, "
-        "heading_deg and roll_deg on every move of an angled approach; omitting them on a later move returns the "
-        "gripper to straight down. A tilted finger reaches lower than the target point: at tilt 30 keep roughly "
-        "5 cm of extra height above the table, at tilt 45 roughly 7 cm, and never descend a tilted gripper to a "
-        "z_cm whose straight-down equivalent would graze the table. grasp_z_cm assumes a straight-down gripper: "
-        "under tilt or roll the fingertips sit differently relative to z_cm, so budget extra height when angled "
-        "and check the images before closing. If an angled move is rejected, do not repeat it unchanged: "
-        "in recovery mode return exactly one action - either the same position higher (z_cm at least 15) with "
-        "tilt_deg reduced by 15 (not below 0), roll_deg moved 15 toward 0 keeping its sign, and heading_deg "
-        "unchanged, or a straight-down move with angles omitted - then look again before trying angles again. ",
+        "Angle fields on move actions (all optional; omit them for a normal straight-down move, the default "
+        "- stay at zero angles unless a side approach, a turned finger line, or clearing the forearm from "
+        "the fixed camera would help): \"tilt_deg\" (0-60) leans the gripper away from straight-down toward "
+        "\"heading_deg\" - in the fixed image, clockwise from above: 0 is the top edge (+y), 90 the right "
+        "edge (+x), 180 the bottom (-y), 270 the left (-x). Heading has no effect when tilt_deg is 0. "
+        "\"roll_deg\" (-90..90) rotates the gripper about its pointing direction: first lean by tilt_deg, "
+        "then rotate about the leaning pointing direction by roll_deg; positive is clockwise from above, so "
+        "at tilt 0 roll_deg 90 makes the line run along x instead of y. Use multiples of 15 degrees. In the "
+        "wrist camera the fingers stay at the bottom corners whatever the angles; roll shows only as table "
+        "background rotating (counter-clockwise for positive roll_deg), and tilt shifts the view centre "
+        "toward the lean. Angled or straight-down, (x_cm, y_cm, z_cm) places the midpoint between your "
+        "fingertips at x_cm/y_cm, about 3.1 cm below z_cm: tilting pivots the hand about that tip point "
+        "(the wrist swings around it, the tip does not move), so grasp_z_cm is still the descend-to height "
+        "when angled - but one finger reaches lower under tilt, so tilt only at z_cm at least 15, in steps "
+        "of at most 45 degrees, keeping roughly 5 cm of extra height above the table at tilt 30 (7 cm at "
+        "tilt 45), and check the images before descending or closing. Do not change angles inside a "
+        "multi-action batch: make the angle change a single-action move, look, then continue; repeat the "
+        "same angles on every move of an angled approach - omitting them on a later move returns the gripper "
+        "to straight down. If an angled move is rejected, do not repeat it unchanged: return exactly one "
+        "action - the same position higher (z_cm at least 15) with tilt_deg reduced by 15 (not below 0), "
+        "roll_deg moved 15 toward 0 keeping its sign, heading_deg unchanged - or a straight-down move with "
+        "angles omitted; then look again before trying angles again. ",
         "Recovery mode: return exactly one action for this response. " if force_single else "",
         "Only when the requested object is visibly released at the requested destination, return ",
         "{\"kind\":\"done\",\"object_id\":\"body-N\",\"goal_xy_cm\":[x,y]}. ",
