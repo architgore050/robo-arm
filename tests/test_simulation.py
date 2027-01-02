@@ -750,6 +750,31 @@ class OrientationCheckTests(unittest.TestCase):
         self.assertAlmostEqual(_orientation_error_deg(tuple(0.5 * v for v in identity), identity), 0.0, places=9)
         self.assertAlmostEqual(_orientation_error_deg(tuple(-v for v in scaled_half), identity), 60.0, places=9)
         self.assertAlmostEqual(_orientation_error_deg(tuple(-v for v in scaled_half), sixty_about_z), 0.0, places=9)
+        # Issue #190: extreme scales normalize without overflow/underflow
+        # (sum-of-squares norms read 180.0 at 1e200/1e-200), on either
+        # side and with different scales per side.
+        for scale in (1e200, 1e-200, 1e308, 1e-308):
+            with self.subTest(scale=scale):
+                extreme = tuple(scale * v for v in sixty_about_z)
+                self.assertAlmostEqual(
+                    _orientation_error_deg(identity, extreme), 60.0, places=9)
+                self.assertAlmostEqual(
+                    _orientation_error_deg(extreme, identity), 60.0, places=9)
+        self.assertAlmostEqual(
+            _orientation_error_deg(
+                tuple(1e-200 * v for v in identity),
+                tuple(1e200 * v for v in sixty_about_z)),
+            60.0, places=9)
+        # Non-finite components have no direction: fail closed at 180.0,
+        # on either side.
+        for bad in (math.nan, math.inf, -math.inf):
+            with self.subTest(bad=bad):
+                self.assertAlmostEqual(
+                    _orientation_error_deg((bad, 0.0, 0.0, 1.0), identity),
+                    180.0, places=9)
+                self.assertAlmostEqual(
+                    _orientation_error_deg(identity, (0.0, 0.0, 0.0, bad)),
+                    180.0, places=9)
         # Degenerate input has no direction: fail closed at the maximum,
         # on either side (zero quaternion, wrong length both ways).
         zero = (0.0, 0.0, 0.0, 0.0)
