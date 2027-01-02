@@ -1,0 +1,1664 @@
+{
+  "scenarios": [
+    "two_object_sort",
+    "four_object_clutter",
+    "tall_and_short",
+    "occluded_pair",
+    "edge_to_edge",
+    "dense_cluster",
+    "height_variety"
+  ],
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "episodes": [
+    {
+      "scenario": "two_object_sort",
+      "seed": 0,
+      "target_id": "blue-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.3651090908611847,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 29.06781913958676,
+          "y_cm": 19.746010535454083,
+          "z_cm": 15.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 29.06781913958676,
+          "y_cm": 19.746010535454083,
+          "z_cm": 5.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.0,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "two_object_sort",
+      "seed": 1,
+      "target_id": "blue-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.5834501469413818,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 29.440691483752058,
+          "y_cm": 20.118882879619388,
+          "z_cm": 15.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 29.440691483752058,
+          "y_cm": 20.118882879619388,
+          "z_cm": 5.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.0,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "two_object_sort",
+      "seed": 2,
+      "target_id": "blue-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.7134434871125027,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 27.94920210709084,
+          "y_cm": 16.763031782131637,
+          "z_cm": 15.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 27.94920210709084,
+          "y_cm": 16.763031782131637,
+          "z_cm": 5.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.0,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "four_object_clutter",
+      "seed": 0,
+      "target_id": "blue-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.18222096753422384,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 19.37313819128878,
+          "y_cm": 18.62739350295817,
+          "z_cm": 15.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 19.37313819128878,
+          "y_cm": 18.62739350295817,
+          "z_cm": 5.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.0,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "four_object_clutter",
+      "seed": 1,
+      "target_id": "blue-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.09983842376801484,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 20.11888287961939,
+          "y_cm": 15.644414749635724,
+          "z_cm": 15.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 20.11888287961939,
+          "y_cm": 15.644414749635724,
+          "z_cm": 5.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.0,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "four_object_clutter",
+      "seed": 2,
+      "target_id": "blue-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.282239372784925,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 20.491755223784693,
+          "y_cm": 17.88164881462756,
+          "z_cm": 15.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 20.491755223784693,
+          "y_cm": 17.88164881462756,
+          "z_cm": 5.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.0,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "tall_and_short",
+      "seed": 0,
+      "target_id": "green-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.509115032421364,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 20.407555441246085,
+          "y_cm": 39.24362839298103,
+          "z_cm": 19.999921405602475,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 20.407555441246085,
+          "y_cm": 39.24362839298103,
+          "z_cm": 9.999921405602475,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 9.999921405602475,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "tall_and_short",
+      "seed": 1,
+      "target_id": "green-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 1.0982249960028578,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 17.617026115063155,
+          "y_cm": 38.89481222720816,
+          "z_cm": 19.999921405602475,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 17.617026115063155,
+          "y_cm": 38.89481222720816,
+          "z_cm": 9.999921405602475,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 9.999921405602475,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "tall_and_short",
+      "seed": 2,
+      "target_id": "green-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 1.6438197444530855,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 17.617026115063155,
+          "y_cm": 39.76430474273474,
+          "z_cm": 19.999921405602475,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 17.617026115063155,
+          "y_cm": 39.76430474273474,
+          "z_cm": 9.999921405602475,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 9.999921405602475,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "occluded_pair",
+      "seed": 0,
+      "target_id": "blue-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.5010561184694721,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 27.60760331585461,
+          "y_cm": 30.55209154249509,
+          "z_cm": 16.09997591877689,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 27.60760331585461,
+          "y_cm": 30.55209154249509,
+          "z_cm": 6.099975918776893,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.999951837553786,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.1 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "occluded_pair",
+      "seed": 1,
+      "target_id": "blue-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.0023753212194807423,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 27.791633830019634,
+          "y_cm": 30.55209154249509,
+          "z_cm": 16.09997591877689,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 27.791633830019634,
+          "y_cm": 30.55209154249509,
+          "z_cm": 6.099975918776893,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.999951837553786,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.1 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "occluded_pair",
+      "seed": 2,
+      "target_id": "blue-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.3950318996184893,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 29.079847429174855,
+          "y_cm": 28.895816915009814,
+          "z_cm": 16.09997591877689,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 29.079847429174855,
+          "y_cm": 28.895816915009814,
+          "z_cm": 6.099975918776893,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.999951837553786,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.1 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "edge_to_edge",
+      "seed": 0,
+      "target_id": "yellow-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.3329497246408788,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 7.527848125571962,
+          "y_cm": 10.171630699034054,
+          "z_cm": 15.100007930843306,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.1 cm, orientation error 0.1 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 7.527848125571962,
+          "y_cm": 10.171630699034054,
+          "z_cm": 5.100007930843306,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.1 cm, orientation error 0.1 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 1.0 cm, orientation error 0.9 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.0,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.1 cm, orientation error 0.1 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "edge_to_edge",
+      "seed": 1,
+      "target_id": "yellow-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.288117704568031,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 9.793947474253773,
+          "y_cm": 11.682363598155272,
+          "z_cm": 15.100007930843306,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.1 cm, orientation error 0.1 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 9.793947474253773,
+          "y_cm": 11.682363598155272,
+          "z_cm": 5.100007930843306,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.1 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.7 cm, orientation error 0.6 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.0,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.0 cm, orientation error 0.1 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "edge_to_edge",
+      "seed": 2,
+      "target_id": "yellow-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.26078930874778433,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 7.527848125571962,
+          "y_cm": 11.682363598155272,
+          "z_cm": 15.100007930843306,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.1 cm, orientation error 0.1 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 7.527848125571962,
+          "y_cm": 11.682363598155272,
+          "z_cm": 5.100007930843306,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.1 cm, orientation error 0.1 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.8 cm, orientation error 0.8 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.0,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.0 cm, orientation error 0.1 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "dense_cluster",
+      "seed": 0,
+      "target_id": "red-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.1676380985996111,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 25.71196804209902,
+          "y_cm": 24.80384362165139,
+          "z_cm": 15.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 25.71196804209902,
+          "y_cm": 24.80384362165139,
+          "z_cm": 5.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.0,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "dense_cluster",
+      "seed": 1,
+      "target_id": "red-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.3115300041063786,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 26.457712730429627,
+          "y_cm": 22.169680772528572,
+          "z_cm": 15.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 26.457712730429627,
+          "y_cm": 22.169680772528572,
+          "z_cm": 5.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.0,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "dense_cluster",
+      "seed": 2,
+      "target_id": "red-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.2991496949977575,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 28.322074451256153,
+          "y_cm": 22.915425460859186,
+          "z_cm": 15.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.2 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 28.322074451256153,
+          "y_cm": 22.915425460859186,
+          "z_cm": 5.599969310102795,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.2 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.0,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "height_variety",
+      "seed": 0,
+      "target_id": "blue-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.30170480661696,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 19.86389008476903,
+          "y_cm": 37.45864691875485,
+          "z_cm": 14.599983326152282,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 19.86389008476903,
+          "y_cm": 37.45864691875485,
+          "z_cm": 4.599983326152282,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.0,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.5 cm, orientation error 0.4 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "height_variety",
+      "seed": 1,
+      "target_id": "blue-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.08460512704141712,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 22.923847795027488,
+          "y_cm": 36.31116277740795,
+          "z_cm": 14.599983326152282,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 22.923847795027488,
+          "y_cm": 36.31116277740795,
+          "z_cm": 4.599983326152282,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.0,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.5 cm, orientation error 0.4 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    },
+    {
+      "scenario": "height_variety",
+      "seed": 2,
+      "target_id": "blue-cube",
+      "success": true,
+      "grasped": true,
+      "released": true,
+      "placed": true,
+      "terminated": true,
+      "action_count": 6,
+      "distance_cm": 0.09999282121307641,
+      "detail": "grasped, released, and placed within tolerance",
+      "trace": [
+        {
+          "index": 0,
+          "kind": "move",
+          "x_cm": 22.259892284883044,
+          "y_cm": 36.69365749119025,
+          "z_cm": 14.599983326152282,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 1,
+          "kind": "move",
+          "x_cm": 22.259892284883044,
+          "y_cm": 36.69365749119025,
+          "z_cm": 4.599983326152282,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 2,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "closed",
+          "accepted": true,
+          "detail": "parallel jaw gripper closed"
+        },
+        {
+          "index": 3,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 15,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
+        },
+        {
+          "index": 4,
+          "kind": "move",
+          "x_cm": 54.0,
+          "y_cm": 8.0,
+          "z_cm": 5.0,
+          "state": null,
+          "accepted": true,
+          "detail": "Panda arm reached target (position error 0.5 cm, orientation error 0.4 deg)"
+        },
+        {
+          "index": 5,
+          "kind": "gripper",
+          "x_cm": null,
+          "y_cm": null,
+          "z_cm": null,
+          "state": "open",
+          "accepted": true,
+          "detail": "parallel jaw gripper open"
+        }
+      ]
+    }
+  ],
+  "tasks": [
+    {
+      "scenario": "two_object_sort",
+      "episode_count": 3,
+      "success_count": 3,
+      "failure_count": 0,
+      "success_rate": 1.0,
+      "failure_details": []
+    },
+    {
+      "scenario": "four_object_clutter",
+      "episode_count": 3,
+      "success_count": 3,
+      "failure_count": 0,
+      "success_rate": 1.0,
+      "failure_details": []
+    },
+    {
+      "scenario": "tall_and_short",
+      "episode_count": 3,
+      "success_count": 3,
+      "failure_count": 0,
+      "success_rate": 1.0,
+      "failure_details": []
+    },
+    {
+      "scenario": "occluded_pair",
+      "episode_count": 3,
+      "success_count": 3,
+      "failure_count": 0,
+      "success_rate": 1.0,
+      "failure_details": []
+    },
+    {
+      "scenario": "edge_to_edge",
+      "episode_count": 3,
+      "success_count": 3,
+      "failure_count": 0,
+      "success_rate": 1.0,
+      "failure_details": []
+    },
+    {
+      "scenario": "dense_cluster",
+      "episode_count": 3,
+      "success_count": 3,
+      "failure_count": 0,
+      "success_rate": 1.0,
+      "failure_details": []
+    },
+    {
+      "scenario": "height_variety",
+      "episode_count": 3,
+      "success_count": 3,
+      "failure_count": 0,
+      "success_rate": 1.0,
+      "failure_details": []
+    }
+  ],
+  "episode_count": 21,
+  "success_count": 21,
+  "failure_count": 0,
+  "success_rate": 1.0,
+  "environment": {
+    "sim_backend": "coppeliasim",
+    "simulator_version": "4.10.0 rev0",
+    "physics_engine": "bullet",
+    "remote_api_version": "2.0.4",
+    "python": "3.11.2",
+    "numpy": "2.4.6",
+    "pybullet": "3.2.7"
+  }
+}
