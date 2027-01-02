@@ -1,7 +1,11 @@
 # Perception v2 Design: a research-backed replacement for the oracle-sensor pipeline
 
-- **Status:** Design only. No code in this document's PR. For owner review before any
-  implementation PR.
+- **Status:** Implemented in part (P0 + P1 receipt slice, PR #252); P2/P3 deferred (§8.2).
+- **Implementation note (2027-01-02):** P0 and the P1 receipt slice are implemented in the
+  `agent/perception-v2` PR (session/providers/resolver/tracker/scoring association, intent
+  receipt + annotated S# images, `perception_mode` settings/CLI/manifest threading, oracle
+  default retained). The detector spike outcome is recorded in that PR; P2 (default flip +
+  v1 removal) and P3 (intra-turn query tools) remain deferred per §8.2.
 - **Base:** `origin/master` `00692b2`. Audit input:
   `artifacts/perception-audit-2027-01-02/REPORT.md` (gitignored; read in full for this design).
 - **One-line proposal:** Replace renderer-segmentation + 4-colour palette classification with a

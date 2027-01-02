@@ -1283,7 +1283,8 @@ def create_run_logger(directory: str | Path, *, task: str, model_id: str,
                       seed: int = 0, variation_cm: float = 0.0, max_turns: int = 24,
                       gui: bool = False, prompt_version: str | None = None,
                       target_id: str | None = None,
-                      goal_xy_cm: Any = None, sim_backend: str = "pybullet") -> RunLogger:
+                      goal_xy_cm: Any = None, sim_backend: str = "pybullet",
+                      perception_mode: str = "oracle") -> RunLogger:
     """Build a logger with the standard sanitized settings manifest.
 
     Raises ``FileExistsError`` if ``directory`` is non-empty (see module
@@ -1316,6 +1317,7 @@ def create_run_logger(directory: str | Path, *, task: str, model_id: str,
         "max_turns": max_turns,
         "gui": bool(gui),
         "sim_backend": sim_backend,
+        "perception_mode": perception_mode,
         "target_id": target_id,
         "goal_xy_cm": list(goal_xy_cm) if goal_xy_cm is not None else None,
         "started_at_utc": datetime.now(timezone.utc).isoformat(),

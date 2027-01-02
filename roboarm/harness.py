@@ -32,6 +32,13 @@ from .critics import (
 )
 from .intent import PROMPT_VERSION, choose_actions
 from .perception import perceive
+from .perception_v2 import (
+    ObservationV2,
+    PerceptionQuery,
+    PerceptionSession,
+    associate_tracks_to_bodies,
+    provider_for_mode,
+)
 from .run_logging import NULL_LOGGER, create_run_logger, default_run_dir
 from .scenarios import make_scenario, scenario_names
 from .settings import (
@@ -42,6 +49,7 @@ from .settings import (
     SIM_BACKENDS,
     SIM_BACKEND_DEFAULT,
     SIM_BACKEND_ENV,
+    perception_mode as resolve_perception_mode,
     supports_image,
 )
 # ``TableSim`` is no longer constructed through this name (the PyBullet
@@ -613,18 +621,103 @@ def _object_payload(obj) -> dict:
     return {name: getattr(obj, name, None) for name in fields}
 
 
+def _ee_xyz_cm(sim) -> tuple[float, float, float] | None:
+    """End-effector (x, y, z-above-table) in workspace cm, or None.
+
+    Guarded: simulators without a ``read_state()`` EE report yield ``None``
+    and the session simply runs without ego-motion prediction.
+    """
+    try:
+        read_state = getattr(sim, "read_state", None) or getattr(sim, "state", None)
+        state = read_state() if callable(read_state) else None
+        ee = state.ee_position_m if state is not None else None
+    except Exception:
+        return None
+    if ee is None:
+        return None
+    try:
+        return ((float(ee[0]) - WORKSPACE_ORIGIN_M[0]) * 100.0,
+                (float(ee[1]) - WORKSPACE_ORIGIN_M[1]) * 100.0,
+                (float(ee[2]) - TABLE_Z_M) * 100.0)
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _ee_xy_cm(sim) -> tuple[float, float] | None:
+    xyz = _ee_xyz_cm(sim)
+    return xyz[:2] if xyz is not None else None
+
+
+def _manifest_perception_mode(perception_mode, perception_provider) -> str:
+    """Mode stamped on the run manifest (#257): the provider actually used.
+
+    An injected provider's own ``mode`` always wins over the requested
+    setting (a test double manifests its true mode, never the caller's
+    guess); without injection, the settings-resolved mode stands.
+    """
+    if perception_provider is None:
+        return perception_mode
+    return getattr(perception_provider, "mode", None) \
+        or getattr(perception_provider, "name", None) \
+        or perception_mode
+
+
+def _v2_resolved_body(session, sim, track_id: str) -> int | None:
+    """Scoring-side §7.3 resolution of an S# claim to a sim body id (or None).
+
+    The only path from a model-visible S# back to a simulator body; the
+    result crosses into episode control as accept/reject only.
+    """
+    from dataclasses import replace as _replace
+    centres: dict = {}
+    for obj in getattr(sim, "objects", ()) or ():
+        body_id = getattr(obj, "body_id", None)
+        if body_id is None:
+            continue
+        centre = None
+        get_pose = getattr(sim, "get_body_pose", None)
+        if callable(get_pose):
+            try:
+                pos, _quat = get_pose(body_id)
+                centre = ((pos[0] - WORKSPACE_ORIGIN_M[0]) * 100.0,
+                          (pos[1] - WORKSPACE_ORIGIN_M[1]) * 100.0)
+            except Exception:
+                centre = None
+        if centre is None:
+            # Spawn fallback (#264): real SimObject fields are spawn_x_cm/
+            # spawn_y_cm. With no usable centre, OMIT the body (its tracks
+            # resolve unresolved) — never invent a phantom (0, 0) centre.
+            x_cm = getattr(obj, "x_cm", None)
+            if x_cm is None:
+                x_cm = getattr(obj, "spawn_x_cm", None)
+            y_cm = getattr(obj, "y_cm", None)
+            if y_cm is None:
+                y_cm = getattr(obj, "spawn_y_cm", None)
+            if x_cm is None or y_cm is None:
+                continue
+            centre = (float(x_cm), float(y_cm))
+        centres[body_id] = centre
+    view = _replace(session.scoring_view(), sim_body_centres=centres)
+    return associate_tracks_to_bodies(view).body_for(track_id)
+
+
 def _observation_payload(observation) -> dict:
     """Translate a perception observation into the logger's plain payload."""
     frame = getattr(observation, "frame", None)
+    is_v2 = isinstance(observation, ObservationV2)
 
     def view_entry(name, view_frame):
-        return {
+        entry = {
             "view": name,
             "frame_id": getattr(view_frame, "frame_id", None),
             "rgb": getattr(view_frame, "rgb", None),
             "depth_m": getattr(view_frame, "depth_m", None),
-            "segmentation_ids": getattr(view_frame, "segmentation_ids", None),
         }
+        if not is_v2:
+            # v1 logs keep segmentation_ids (internal logs); the v2 model-
+            # visible receipt never carries them (§7.3 GT barrier).
+            entry["segmentation_ids"] = getattr(view_frame, "segmentation_ids", None)
+        return entry
 
     views = [view_entry("primary_workspace", frame)]
     auxiliary_cameras = []
@@ -635,7 +728,7 @@ def _observation_payload(observation) -> dict:
             "captured_at": getattr(aux, "captured_at", None),
             "camera": _camera_payload(getattr(aux, "camera", None)),
         })
-    return {
+    payload = {
         "frame_id": getattr(frame, "frame_id", None),
         "captured_at": getattr(frame, "captured_at", None),
         "objects": [_object_payload(o) for o in (getattr(observation, "objects", ()) or ())],
@@ -643,6 +736,12 @@ def _observation_payload(observation) -> dict:
         "auxiliary_cameras": auxiliary_cameras,
         "views": views,
     }
+    if is_v2:
+        payload["perception_mode"] = observation.diagnostics.get("perception_mode")
+        payload["diagnostics"] = dict(observation.diagnostics)
+        payload["relations"] = [dict(vars(r)) for r in observation.relations]
+        payload["changes"] = [dict(vars(c)) for c in observation.changes]
+    return payload
 
 
 def _simulator_label(sim) -> str:
@@ -681,6 +780,8 @@ def run_episode(
     run_recorder=None,
     sim_factory=None,
     sim_backend=None,
+    perception_mode: str | None = None,
+    perception_provider=None,
 ):
     """Run one LLM-controlled episode and return the independent placement result.
 
@@ -754,6 +855,16 @@ def run_episode(
         backend = resolve_sim_backend(sim_backend)
         simulator_metadata(backend)
 
+    # Perception provider selection (§6.1/§8.3): explicit argument wins, else
+    # the ROBOARM_PERCEPTION_MODE setting (default "oracle" through P1, which
+    # keeps this loop on the exact v1 perceive() path).
+    selected_perception_mode = (perception_mode if perception_mode is not None
+                                else resolve_perception_mode())
+    # Manifest stamp follows the provider actually used (#257).
+    manifest_perception_mode = _manifest_perception_mode(
+        perception_mode if perception_provider is not None else selected_perception_mode,
+        perception_provider)
+
     episode_started = time.perf_counter()
     scene = make_scenario(scenario, seed, variation_cm)
 
@@ -776,6 +887,7 @@ def run_episode(
                 target_id=scene.target_id,
                 goal_xy_cm=scene.goal_xy_cm,
                 sim_backend=backend,
+                perception_mode=manifest_perception_mode,
             )
         except Exception as exc:
             print(f"warning: run artifact logging disabled for {artifact_dir}: {exc}")
@@ -880,6 +992,10 @@ def run_episode(
         if callable(getattr(logger, "record_simulator", None)):
             _emit("record_simulator", sim)
         print(f"Simulation: {_simulator_label(sim)} {'GUI' if gui else 'DIRECT'}")
+        perception_session = None
+        if perception_provider is not None or selected_perception_mode != "oracle":
+            perception_session = PerceptionSession(
+                perception_provider or provider_for_mode(selected_perception_mode))
         history: list[str] = []
         last_recovery_feedback: str | None = None
         force_single_next = False
@@ -1044,7 +1160,16 @@ def run_episode(
         for turn in range(1, max_turns + 1):
             started = time.perf_counter()
             phase = time.perf_counter()
-            observation = perceive(sim.capture())
+            if perception_session is not None:
+                _ee_xyz = _ee_xyz_cm(sim)
+                perception_session.update_ego_motion(
+                    gripper_closed=getattr(sim, "held", None) is not None,
+                    ee_xy_cm=_ee_xyz[:2] if _ee_xyz is not None else None,
+                    ee_z_cm=_ee_xyz[2] if _ee_xyz is not None else None)
+                observation = perception_session.perceive(
+                    sim.capture(), PerceptionQuery(task_text=task))
+            else:
+                observation = perceive(sim.capture())
             perception_s = time.perf_counter() - phase
             perception_total_s += perception_s
             if _logger_active():
@@ -1055,10 +1180,16 @@ def run_episode(
                 )
             if on_observation is not None:
                 on_observation(turn, observation)
-            objects = ", ".join(
-                f"{obj.color} id={obj.segmentation_id}@({obj.x_cm:.1f},{obj.y_cm:.1f},{obj.height_cm:.1f}cm)"
-                for obj in observation.objects
-            )
+            if perception_session is not None:
+                objects = ", ".join(
+                    f"{obj.id} {obj.label}@({obj.workspace_cm[0]:.1f},{obj.workspace_cm[1]:.1f},{obj.height_cm:.1f}cm)"
+                    for obj in observation.objects
+                )
+            else:
+                objects = ", ".join(
+                    f"{obj.color} id={obj.segmentation_id}@({obj.x_cm:.1f},{obj.y_cm:.1f},{obj.height_cm:.1f}cm)"
+                    for obj in observation.objects
+                )
             print(f"turn={turn} frame={observation.frame.frame_id} objects={objects or 'no objects'}")
             phase = time.perf_counter()
             try:
@@ -1106,8 +1237,22 @@ def run_episode(
                         break
                     target = next(item for item in sim.objects if item.object_id == scene.target_id)
                     expected_visible_id = f"body-{target.body_id}"
-                    if action.object_id != expected_visible_id:
-                        if target.body_id in {o.segmentation_id for o in observation.objects}:
+                    if perception_session is not None:
+                        # v2 path (§7.3): resolve the S# claim scoring-side;
+                        # only accept/reject + a generic reason crosses back.
+                        resolved_body = _v2_resolved_body(perception_session, sim, action.object_id)
+                        mismatch = resolved_body != target.body_id
+                        expected_visible_id = None
+                    else:
+                        mismatch = action.object_id != expected_visible_id
+                    if mismatch:
+                        if perception_session is not None:
+                            reason = (
+                                f"completion claim named {action.object_id}; "
+                                f"claim could not be resolved to the task target — "
+                                f"re-observe/re-identify from camera views; {expected_goal}"
+                            )
+                        elif target.body_id in {o.segmentation_id for o in observation.objects}:
                             reason = (
                                 f"completion claim named {action.object_id}; "
                                 f"task target is {expected_visible_id}; {expected_goal}"
