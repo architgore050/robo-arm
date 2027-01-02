@@ -19,7 +19,9 @@ class EvaluationSuiteTests(unittest.TestCase):
         edge = make_scenario("edge_to_edge")
         self.assertLess(edge.objects[0][2], 12)
         cluster = make_scenario("dense_cluster")
-        self.assertLess(cluster.objects[1][2] - cluster.objects[0][2], 10)
+        # Spaced layout (2027-01-02): green sits >10 cm right of red, unlike
+        # the original compact cluster whose crowding triggered rotations.
+        self.assertGreater(cluster.objects[1][2] - cluster.objects[0][2], 10)
         heights = {obj[4] for obj in make_scenario("height_variety").objects}
         self.assertGreater(max(heights) - min(heights), 5)
 

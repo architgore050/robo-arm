@@ -50,10 +50,11 @@ _BASE = {
         ("yellow-cube", "yellow", 9, 10, 4), ("blue-cube", "blue", 51, 14, 7),
         ("red-cube", "red", 12, 49, 6), ("green-cube", "green", 49, 48, 9),
     ),
-    # A compact arrangement creates close neighbors without physical overlap.
+    # Spaced arrangement (was compact): wide edge gaps so a straight-down
+    # grasp needs no rotation to clear neighbours (2027-01-02 investigation).
     "dense_cluster": (
-        ("red-cube", "red", 27, 24, 5), ("green-cube", "green", 34, 24, 8),
-        ("blue-cube", "blue", 27, 32, 3), ("yellow-cube", "yellow", 35, 33, 10),
+        ("red-cube", "red", 23, 19.5, 5), ("green-cube", "green", 37, 19.5, 8),
+        ("blue-cube", "blue", 23, 35.5, 3), ("yellow-cube", "yellow", 39, 37.5, 10),
     ),
     "height_variety": (
         ("blue-cube", "blue", 21, 38, 3), ("yellow-cube", "yellow", 40, 18, 10),

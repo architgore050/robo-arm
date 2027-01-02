@@ -115,20 +115,23 @@ class ScenarioJitterTests(unittest.TestCase):
             ),
         )
 
-    def test_shrink_ladder_descent_is_frozen(self):
-        # #130: dense_cluster seed 2223 var 6 exhausts all 32 attempts at
-        # scale 6 and is accepted at attempt 2 of scale 3 (replicated
-        # externally). Freezing the descended scene pins the ladder: its
-        # RNG draws differ if the scale-6 attempts are skipped or reordered.
+    def test_dense_cluster_var6_scene_is_frozen(self):
+        # #130: dense_cluster seed 2223 var 6 previously exhausted all 32
+        # attempts at scale 6 and descended the shrink ladder, pinning it.
+        # The 2027-01-02 spacing widened the authored gaps, so this seed is
+        # now accepted at scale 6 attempt 0 (replicated externally); freezing
+        # it pins the full-scale RNG stream for the spaced layout. Ladder
+        # exhaustion -> base fallback remains covered by
+        # test_attempt_exhaustion_falls_back_to_base_layout.
         self.assertEqual(
             make_scenario("dense_cluster", seed=2223, variation_cm=6),
             Scenario(
                 "dense_cluster",
                 (
-                    ("red-cube", "red", 27.401, 22.976, 5),
-                    ("green-cube", "green", 33.305, 25.997, 8),
-                    ("blue-cube", "blue", 26.657, 30.046, 3),
-                    ("yellow-cube", "yellow", 35.811, 35.074, 10),
+                    ("red-cube", "red", 17.962, 14.905, 5),
+                    ("green-cube", "green", 35.025, 16.938, 8),
+                    ("blue-cube", "blue", 23.999, 37.504, 3),
+                    ("yellow-cube", "yellow", 34.572, 38.73, 10),
                 ),
                 "red-cube",
                 (54.0, 8.0),

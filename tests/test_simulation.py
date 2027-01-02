@@ -255,10 +255,18 @@ class SimulationTests(unittest.TestCase):
             sim.close()
 
     def test_grasp_ignores_single_finger_neighbour(self):
-        scene = make_scenario("dense_cluster", seed=17, variation_cm=3)
-        sim = TableSim.from_scenario(scene)
+        # Hand-placed at the pre-spacing dense_cluster seed 17/var 3 coords:
+        # the spaced scenario no longer puts a neighbour on a finger, so the
+        # close-neighbour precondition is constructed directly here.
+        scene_objects = (
+            ("red-cube", "red", 26.388, 23.794, 5),
+            ("green-cube", "green", 34.367, 22.716, 8),
+            ("blue-cube", "blue", 28.152, 30.805, 3),
+            ("yellow-cube", "yellow", 33.861, 33.047, 10),
+        )
+        sim = TableSim(list(scene_objects))
         try:
-            target = next(obj for obj in sim.objects if obj.object_id == scene.target_id)
+            target = next(obj for obj in sim.objects if obj.object_id == "red-cube")
             estimate = next(item for item in perceive(sim.capture()).objects
                             if item.segmentation_id == target.body_id)
             for pose in ((estimate.x_cm, estimate.y_cm, estimate.height_cm + 10),
@@ -267,7 +275,7 @@ class SimulationTests(unittest.TestCase):
                 self.assertTrue(result.accepted, result.detail)
             result = sim.execute(Action("gripper", state="closed"))
             self.assertTrue(result.accepted, result.detail)
-            self.assertEqual(sim.held.object_id, scene.target_id)
+            self.assertEqual(sim.held.object_id, "red-cube")
             links = self._contact_links_by_object(sim)
             self.assertEqual(links.get("red-cube"), {9, 10})
             self.assertEqual(links.get("blue-cube"), {10})
