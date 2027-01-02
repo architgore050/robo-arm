@@ -18,13 +18,15 @@ Non-finite float leaves (``NaN``/``±Infinity``) become the string
 markers ``"NaN"``/``"Infinity"``/``"-Infinity"`` in detail subtrees and
 generic numeric keeps alike (#153), so sanitized output survives
 ``json.dumps(..., allow_nan=False)`` as strict JSON.
+Cyclic containers and nesting deeper than ``_MAX_SANITIZE_DEPTH`` collapse
+to ``[REDACTED]`` instead of recursing without bound (issue #154).
 """
 from __future__ import annotations
 
 import math
 import os
 import re
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -45,6 +47,11 @@ _REDACTED = "[REDACTED]"
 # String stand-ins for non-finite floats (#153); also fixed points in
 # usage-detail subtrees, where other string leaves redact whole.
 _NON_FINITE_MARKERS = frozenset({"NaN", "Infinity", "-Infinity"})
+# Recursion safety (issue #154): an ancestor-container cycle, or nesting
+# deeper than this cap, collapses to _REDACTED -- the fail-safe truncation
+# marker -- instead of raising RecursionError. The marker is a fixed point
+# in both plain and usage-detail modes, so outputs stay idempotent.
+_MAX_SANITIZE_DEPTH = 500
 
 _KEY_SUBSTRINGS = (
     "api_key", "apikey", "token", "secret", "auth", "session", "cookie",
@@ -405,7 +412,9 @@ def _finite_float_or_marker(value: float) -> Any:
     return "Infinity" if value > 0 else "-Infinity"
 
 
-def _sanitize_usage_detail(value: Any) -> Any:
+def _sanitize_usage_detail(
+    value: Any, _seen: set[int] | None = None, _depth: int = 0,
+) -> Any:
     """Counts-only recursion below a usage-detail root (issue #33).
 
     Stricter than ``sanitize``: below a root only non-bool numeric and
@@ -415,24 +424,48 @@ def _sanitize_usage_detail(value: Any) -> Any:
     whole at any depth, and every other leaf (string, bool, bytes,
     Path, object) redacts whole. Outputs are fixed points, so
     double-sanitize writer paths stay idempotent.
+
+    Cycle/depth safety (issue #154, parity with ``sanitize``): ``_seen``
+    holds ids of ancestor containers only (removed on branch exit, so
+    shared sibling substructures sanitize normally); re-encountering an
+    ancestor, or exceeding ``_MAX_SANITIZE_DEPTH``, collapses to
+    ``_REDACTED`` instead of recursing without bound.
     """
+    if _depth > _MAX_SANITIZE_DEPTH:
+        return _REDACTED
+    if _seen is None:
+        _seen = set()
     if isinstance(value, Mapping):
-        cleaned = {}
-        for key, item in value.items():
-            key_text = redact_text(str(key))
-            normalized = _normalize_key(key)
-            if _key_is_secret(key) and not _is_token_count_name(normalized) \
-                    and not _is_tokens_details_key(normalized):
-                cleaned[key_text] = _REDACTED
-            else:
-                cleaned[key_text] = _sanitize_usage_detail(item)
-        return cleaned
+        marker = id(value)
+        if marker in _seen:
+            return _REDACTED
+        _seen.add(marker)
+        try:
+            cleaned = {}
+            for key, item in value.items():
+                key_text = redact_text(str(key))
+                normalized = _normalize_key(key)
+                if _key_is_secret(key) and not _is_token_count_name(normalized) \
+                        and not _is_tokens_details_key(normalized):
+                    cleaned[key_text] = _REDACTED
+                else:
+                    cleaned[key_text] = _sanitize_usage_detail(item, _seen, _depth + 1)
+            return cleaned
+        finally:
+            _seen.discard(marker)
     if isinstance(value, (list, tuple)):
-        return [_sanitize_usage_detail(item) for item in value]
+        marker = id(value)
+        if marker in _seen:
+            return _REDACTED
+        _seen.add(marker)
+        try:
+            return [_sanitize_usage_detail(item, _seen, _depth + 1) for item in value]
+        finally:
+            _seen.discard(marker)
     if isinstance(value, np.ndarray):
-        return _sanitize_usage_detail(value.tolist())
+        return _sanitize_usage_detail(value.tolist(), _seen, _depth + 1)
     if isinstance(value, np.generic):
-        return _sanitize_usage_detail(value.item())
+        return _sanitize_usage_detail(value.item(), _seen, _depth + 1)
     if value is None or (
         isinstance(value, (int, float)) and not isinstance(value, bool)
     ):
@@ -442,45 +475,90 @@ def _sanitize_usage_detail(value: Any) -> Any:
     return _REDACTED
 
 
-def sanitize(value: Any) -> Any:
-    """Return a JSON-safe copy with credential material redacted."""
+def sanitize(
+    value: Any, _seen: set[int] | None = None, _depth: int = 0,
+) -> Any:
+    """Return a JSON-safe copy with credential material redacted.
+
+    Cycle/depth safety (issue #154): ``_seen`` holds ids of ancestor
+    containers only (removed on branch exit, so shared sibling
+    substructures sanitize normally each time); re-encountering an
+    ancestor, or exceeding ``_MAX_SANITIZE_DEPTH``, collapses to
+    ``_REDACTED`` instead of raising ``RecursionError``.
+    """
+    if _depth > _MAX_SANITIZE_DEPTH:
+        return _REDACTED
+    if _seen is None:
+        _seen = set()
     if isinstance(value, Mapping):
-        cleaned = {}
-        for key, item in value.items():
-            key_text = redact_text(str(key))
-            normalized = _normalize_key(key)
-            # Absence is not a secret: a None token-count field (never-seen
-            # usage total) stays None instead of becoming "[REDACTED]".
-            # The same applies to None usage-detail fields (issue #33).
-            # Non-finite marker strings (#153) stay for the same reason:
-            # a first pass turned a NaN token count into "NaN", and the
-            # numeric-only bypass below would redact it on re-sanitize.
-            is_token_count = _is_token_count_name(normalized)
-            is_detail_name = _is_tokens_details_key(normalized)
-            if item is None and (is_token_count or is_detail_name):
-                cleaned[key_text] = None
-            elif isinstance(item, str) and item in _NON_FINITE_MARKERS \
-                    and (is_token_count or is_detail_name):
-                cleaned[key_text] = item
-            elif isinstance(item, Mapping) and (
-                is_detail_name or normalized == "tokens"
-            ):
-                # Known usage-detail root: recurse counts-only instead of
-                # wholesale-redacting the breakdown (issue #33).
-                cleaned[key_text] = _sanitize_usage_detail(item)
-            elif _key_is_secret(key) and not _is_token_count_key(normalized, item):
-                cleaned[key_text] = _REDACTED
-            else:
-                cleaned[key_text] = sanitize(item)
-        return cleaned
+        marker = id(value)
+        if marker in _seen:
+            return _REDACTED
+        _seen.add(marker)
+        try:
+            cleaned = {}
+            for key, item in value.items():
+                key_text = redact_text(str(key))
+                normalized = _normalize_key(key)
+                # Absence is not a secret: a None token-count field (never-seen
+                # usage total) stays None instead of becoming "[REDACTED]".
+                # The same applies to None usage-detail fields (issue #33).
+                # Non-finite marker strings (#153) stay for the same reason:
+                # a first pass turned a NaN token count into "NaN", and the
+                # numeric-only bypass below would redact it on re-sanitize.
+                is_token_count = _is_token_count_name(normalized)
+                is_detail_name = _is_tokens_details_key(normalized)
+                if item is None and (is_token_count or is_detail_name):
+                    cleaned[key_text] = None
+                elif isinstance(item, str) and item in _NON_FINITE_MARKERS \
+                        and (is_token_count or is_detail_name):
+                    cleaned[key_text] = item
+                elif isinstance(item, Mapping) and (
+                    is_detail_name or normalized == "tokens"
+                ):
+                    # Known usage-detail root: recurse counts-only instead of
+                    # wholesale-redacting the breakdown (issue #33). The
+                    # ancestor set/depth carry across the transition so a
+                    # detail subtree looping back to a plain ancestor still
+                    # collapses (#154).
+                    cleaned[key_text] = _sanitize_usage_detail(item, _seen, _depth + 1)
+                elif _key_is_secret(key) and not _is_token_count_key(normalized, item):
+                    cleaned[key_text] = _REDACTED
+                else:
+                    cleaned[key_text] = sanitize(item, _seen, _depth + 1)
+            return cleaned
+        finally:
+            _seen.discard(marker)
     if isinstance(value, (list, tuple)):
-        return [sanitize(item) for item in value]
+        marker = id(value)
+        if marker in _seen:
+            return _REDACTED
+        _seen.add(marker)
+        try:
+            return [sanitize(item, _seen, _depth + 1) for item in value]
+        finally:
+            _seen.discard(marker)
     if is_dataclass(value) and not isinstance(value, type):
-        return sanitize(asdict(value))
+        # Hand the raw field mapping to the mapping branch instead of
+        # dataclasses.asdict(): asdict recurses into nested dataclasses
+        # itself, so a self-referential dataclass would exhaust the stack
+        # before sanitize could apply the cycle guard. Routing through
+        # the mapping branch preserves its secret-key/detail-root gates
+        # for field names exactly as the old asdict-then-sanitize path did.
+        marker = id(value)
+        if marker in _seen:
+            return _REDACTED
+        _seen.add(marker)
+        try:
+            return sanitize(
+                {field.name: getattr(value, field.name) for field in fields(value)},
+                _seen, _depth + 1)
+        finally:
+            _seen.discard(marker)
     if isinstance(value, np.ndarray):
-        return sanitize(value.tolist())
+        return sanitize(value.tolist(), _seen, _depth + 1)
     if isinstance(value, np.generic):
-        return sanitize(value.item())
+        return sanitize(value.item(), _seen, _depth + 1)
     if isinstance(value, Path):
         return redact_text(str(value))
     if isinstance(value, str):
@@ -491,7 +569,14 @@ def sanitize(value: Any) -> Any:
         # the recorder then emitted as non-strict JSON tokens.
         return _finite_float_or_marker(value) if isinstance(value, float) else value
     if hasattr(value, "__dict__"):
-        return sanitize(vars(value))
+        marker = id(value)
+        if marker in _seen:
+            return _REDACTED
+        _seen.add(marker)
+        try:
+            return sanitize(vars(value), _seen, _depth + 1)
+        finally:
+            _seen.discard(marker)
     return redact_text(str(value))
 
 
