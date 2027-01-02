@@ -25,20 +25,34 @@ def _orientation_error_deg(actual, commanded) -> float:
     the same direction, so forgiving scale recovers the true angle (a 0.5x
     60-degree quaternion previously read 128.7 degrees, a 2x one a silent
     0.0) while a direction-changing composition bug still surfaces as a
-    real orientation error. Degenerate input -- wrong length, zero norm, or
-    non-finite norm -- has no direction at all and returns the maximum
-    180.0, which fails closed through the caller's 10-degree gate.
+    real orientation error. Normalization divides by the max-abs component
+    before taking the norm (#190): at ~1e200 scale the squares overflow to
+    inf and at ~1e-200 they underflow to 0.0, so a sum-of-squares norm
+    wrongly reported 180.0 for a well-defined direction; after max-abs
+    scaling every component is in [-1, 1] and math.hypot cannot overflow.
+    Degenerate input -- wrong length, zero norm, or a nan/inf component --
+    has no direction at all and returns the maximum 180.0, which fails
+    closed through the caller's 10-degree gate.
     """
     actual, commanded = tuple(actual), tuple(commanded)
     if len(actual) != 4 or len(commanded) != 4:
         return 180.0
-    norm_actual = math.sqrt(sum(v * v for v in actual))
-    norm_commanded = math.sqrt(sum(v * v for v in commanded))
-    if not (math.isfinite(norm_actual) and norm_actual > 0
-            and math.isfinite(norm_commanded) and norm_commanded > 0):
+
+    def normalized(quat):
+        if not all(math.isfinite(v) for v in quat):
+            return None
+        scale = max(abs(v) for v in quat)
+        if scale == 0:
+            return None
+        scaled = tuple(v / scale for v in quat)
+        norm = math.hypot(*scaled)
+        return tuple(v / norm for v in scaled)
+
+    unit_actual = normalized(actual)
+    unit_commanded = normalized(commanded)
+    if unit_actual is None or unit_commanded is None:
         return 180.0
-    dot = abs(sum((a / norm_actual) * (b / norm_commanded)
-                  for a, b in zip(actual, commanded)))
+    dot = abs(sum(a * b for a, b in zip(unit_actual, unit_commanded)))
     return math.degrees(2.0 * math.acos(min(1.0, dot)))
 
 
