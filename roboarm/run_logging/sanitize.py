@@ -69,6 +69,11 @@ _KEY_SUBSTRINGS = (
     "password", "credential", "passwd", "private_key", "accesskey",
     "access_key", "signature",
 )
+# Digest parameter names whose `&param=value` continuation extends a
+# scheme tail (#210): `nonce` is credential material there, but the word
+# alone is not a secret key elsewhere, so it is not a `_KEY_SUBSTRINGS`
+# entry.
+_DIGEST_SECRET_PARAM_RE = re.compile(r"(?i)nonce|token|secret|auth|password")
 _EXACT_SECRET_KEYS = {"headers", "key"}
 # Narrative/benign keys that contain a substring spuriously.
 _BENIGN_KEYS = {"author", "authors", "authority"}
@@ -145,6 +150,12 @@ _AUTHORIZATION_RE = re.compile(
     r"(?:(?P<dscheme>Digest)\s+"
     r"(?P<dparams>(?:[A-Za-z][A-Za-z0-9_-]*="
     r"(?:\"[^\"]*\"|'[^']*'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+)"
+    # `&param=value`/`&segment` continuations (#210) are folded into
+    # each parameter iteration (including the first) so the params
+    # loop stays the outermost consumer -- a separate trailing group
+    # let the `value` alternative win by backtracking.
+    r"(?:&(?:\"[^\"]*\"|'[^']*'|[^\s\"',;&<>\[\]\)}=]+"
+    r"(?:=(?:\"[^\"]*\"|'[^']*'|\[[^\]]*\]|[^\s\"',;&<>\[\]\)}]+))?))*"
     r"(?:\s*[,;]\s*|\s+)?)+)"
     r"|(?:(?P<scheme>[A-Za-z][A-Za-z0-9_-]*)\s+)?"
     # The [REDACTED] alternative keeps an already-redacted scheme+payload
@@ -168,8 +179,8 @@ _DIGEST_PARAMS_TAIL_RE = re.compile(
 # `user@corp.example.com:<fake>@h` as userinfo `user@corp.example.com`,
 # so the scan must be able to cross the literal `@` to reach the
 # `:`password separator. The password class likewise admits `@`
-# (#204 item 1): it stops at the first `/`, `?`, `#`, or `:` after the
-# password separator, so the greedy scan settles on the LAST `@` in the
+# (#204 item 1) and `:` (#211): it stops at the first `/`, `?`, or `#`
+# after the password separator, so the greedy scan settles on the LAST `@` in the
 # host segment (`user:pa@<fake>@h.test/p` redacts `pa@<fake>` whole) --
 # the same last-`@` delimiter semantics, and a path/query `@`
 # (`user:pass@h.test/p@x`) can never be reached because the password
@@ -177,20 +188,20 @@ _DIGEST_PARAMS_TAIL_RE = re.compile(
 # or a bare `user@h/` stays preserved because no `@` follows the
 # password within the host segment.
 _URL_USERINFO_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s/:\"'<>]+:)([^\s/:\"'<>?#]+)(@)"
+    r"([A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s/:\"'<>]+:)([^\s/\"'<>?#]+)(@)"
 )
-_USERINFO_TAIL_RE = re.compile(r"[^\s/:\"'<>]+:(?P<pw>[^\s/:\"'<>?#]+)@")
+_USERINFO_TAIL_RE = re.compile(r"[^\s/:\"'<>]+:(?P<pw>[^\s/\"'<>?#]+)@")
 _SCHEME_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-"
 )
 # Known Authorization scheme words whose payload a scheme-word tail
-# consumes (issue #181). Purely alphabetic first words are additionally
-# treated as (possibly custom) scheme words after authorization-prefixed
-# keys (any separator, mirroring the exact-key Authorization rule) and
-# after any secret key on the strong `=` anchor, plus on unquoted colons
-# when the payload itself is credential-shaped (#203 -- see
-# _credential_assignment_replacement). Colon narrative with an
-# unshaped payload (`token: expected ...`) stays preserved.
+# consumes (issue #181). Any first word matching _SCHEME_WORD_RE is
+# additionally treated as a (possibly custom) scheme word after
+# authorization-prefixed keys (any separator, mirroring the exact-key
+# Authorization rule) and after any secret key on the strong `=` anchor,
+# plus on unquoted colons when the payload itself is credential-shaped
+# (#203/#209 -- see _credential_assignment_replacement). Colon narrative
+# with an unshaped payload (`token: expected ...`) stays preserved.
 _AUTH_SCHEME_WORDS = frozenset({
     "basic", "bearer", "digest", "negotiate", "ntlm", "hmac", "mutual",
     "token", "aws4-hmac-sha256",
@@ -293,6 +304,32 @@ def _is_credential_shaped(value: str) -> bool:
         and any(ch.isalpha() for ch in value)
 
 
+def _scheme_word_shape_ok(word: str) -> bool:
+    """Alphanumeric scheme-word shape for the #209 widening.
+
+    True when the word is short (<= 12 chars, auth-scheme name scale:
+    `OAuth2`, `MAC-HMAC`, `Custom2x`, `MAC_OAuth`) and its first
+    non-alphabetic character (digit/`-`/`_`) sits at index >= 3, with
+    no long trailing digit run (`abc12345678` stays a plain value).
+    Purely alphabetic words return True (unchanged path, any length).
+    Longer digit/hyphen-bearing values (a planted secret used as the
+    value itself) are not scheme words and keep the plain-value path.
+    """
+    if word.isalpha():
+        return True
+    if len(word) > 12:
+        return False
+    for index, char in enumerate(word):
+        if not char.isalpha():
+            if index < 3:
+                return False
+            if char.isdigit() and word[index:].isdigit() \
+                    and len(word) - index >= 4:
+                return False
+            return True
+    return True
+
+
 def _scheme_payload_is_shaped(payload: str) -> bool:
     """Credential-shaped check for a scheme-tail payload (#203).
 
@@ -335,13 +372,41 @@ def _extend_scheme_tail(text: str, end: int) -> int:
     because the extension was ``=``-only there, and the primary
     scanner's colon form likewise). ``,``/``;`` continuations are NOT
     consumed -- accepted bound, see _SCHEME_TAIL_RE.
+
+    ``&param=value`` continuations inside a ``Digest`` parameter list
+    whose parameter is secret-shaped (``&nonce=<fake>``) are consumed
+    whole too (#210): the param name follows the Digest grammar, so
+    only `=`-joined values under a secret-shaped param name extend,
+    keeping ``&ok=1`` boundaries intact elsewhere. A quoted or
+    bracketed bare segment (``&"<fake>"``) extends over its quotes,
+    like the explicit parameter forms.
     """
     while end < len(text) and text[end] == "&":
+        quoted = (
+            _DOUBLE_QUOTED_VALUE_RE.match(text, end + 1)
+            or _SINGLE_QUOTED_VALUE_RE.match(text, end + 1)
+        )
+        if quoted is not None:
+            end = quoted.end()
+            continue
         segment = _AMP_SEGMENT_RE.match(text, end + 1)
-        if segment is None or (
-            segment.end() < len(text) and text[segment.end()] == "="
-        ):
+        if segment is None:
             break
+        if segment.end() < len(text) and text[segment.end()] == "=":
+            value_start = segment.end() + 1
+            value_match = (
+                _DOUBLE_QUOTED_VALUE_RE.match(text, value_start)
+                or _SINGLE_QUOTED_VALUE_RE.match(text, value_start)
+                or _BRACKETED_VALUE_RE.match(text, value_start)
+                or _UNQUOTED_VALUE_RUN_RE.match(text, value_start)
+            )
+            if (
+                value_match is None
+                or _DIGEST_SECRET_PARAM_RE.search(segment.group(0)) is None
+            ):
+                break
+            end = value_match.end()
+            continue
         end = segment.end()
     return end
 
@@ -399,9 +464,9 @@ def _credential_assignment_replacement(
         return None, effective_end
     sep = match.group("sep")
     if not quoted and not bracketed:
-        # Scheme-word payload tails (issues #181/#203): a known auth
-        # scheme word, or any purely alphabetic first word treated as
-        # a (possibly custom, e.g. MAC/OAuth/ApiKey) scheme word,
+        # Scheme-word payload tails (issues #181/#203/#209): a known auth
+        # scheme word, or any scheme-shaped first word treated as
+        # a (possibly custom, e.g. MAC/OAuth2/MAC-HMAC) scheme word,
         # followed by its payload consumes the payload instead of
         # stranding it (`token=Basic <fake>`,
         # `authorizationaaa=Basic <fake>`, `api_key=MAC <fake>`). The
@@ -417,16 +482,33 @@ def _credential_assignment_replacement(
         if full_value.lower() == "digest":
             params = _DIGEST_PARAMS_TAIL_RE.match(text, effective_end)
             if params is not None:
+                # Extend over `&segment` continuations (#210), exactly
+                # like the rescue scanner, so the output is already a
+                # fixed point instead of stranding the tail for pass 2.
                 return (
                     f"{match.group('prefix')}{key}{match.group('kquote')}{sep}"
                     f"{full_value} {_REDACTED}",
-                    params.end(),
+                    _extend_scheme_tail(text, params.end()),
                 )
         known_scheme = full_value.lower() in _AUTH_SCHEME_WORDS
-        alpha_scheme = full_value.isalpha() \
-            and _SCHEME_WORD_RE.fullmatch(full_value)
-        if known_scheme or alpha_scheme:
+        # Scheme-shaped first word (#209): alphanumeric/`-`/`_` schemes
+        # such as `OAuth2` and `MAC-HMAC` consume their payloads under
+        # the same anchor/shape conditions as alphabetic schemes (see
+        # _scheme_word_shape_ok for the widening limits).
+        scheme_word = _SCHEME_WORD_RE.fullmatch(full_value) is not None \
+            and (full_value.isalpha()
+                 or _scheme_word_shape_ok(full_value))
+        if known_scheme or scheme_word:
             tail = _SCHEME_TAIL_RE.match(text, effective_end)
+            # Fixed point: an already-redacted payload after an
+            # (unquoted) colon must not fall through to the generic
+            # colon rule below, which treats the scheme word itself as
+            # the value when it happens to be credential-shaped
+            # (`OAuth2` carries a digit; `MAC` does not) and would
+            # re-redact it on a second pass.
+            if tail is not None and tail.group("payload") == _REDACTED \
+                    and "=" not in sep:
+                return None, key_end
             if tail is not None and (
                 known_scheme
                 or normalized.startswith("authorization")
@@ -562,9 +644,9 @@ def _redact_long_credential_assignments(text: str) -> str:
             continue
         if not quoted and not bracketed:
             # Scheme-word payload tails, mirroring the primary scanner
-            # (issues #181/#203): preserved scheme word, payload
-            # consumed -- known schemes anywhere, unknown alphabetic
-            # schemes after authorization-prefixed keys, on `=` anchors,
+            # (issues #181/#203/#209): preserved scheme word, payload
+            # consumed -- known schemes anywhere, unknown scheme-shaped
+            # words after authorization-prefixed keys, on `=` anchors,
             # or on colons with a credential-shaped payload.
             scheme_tail_end = None
             if value.lower() == "digest":
@@ -572,10 +654,17 @@ def _redact_long_credential_assignments(text: str) -> str:
                 if params is not None:
                     scheme_tail_end = params.end()
             known_scheme = value.lower() in _AUTH_SCHEME_WORDS
-            alpha_scheme = value.isalpha() \
-                and _SCHEME_WORD_RE.fullmatch(value)
-            if scheme_tail_end is None and (known_scheme or alpha_scheme):
+            scheme_word = _SCHEME_WORD_RE.fullmatch(value) is not None \
+                and (value.isalpha() or _scheme_word_shape_ok(value))
+            if scheme_tail_end is None and (known_scheme or scheme_word):
                 tail = _SCHEME_TAIL_RE.match(text, effective_end)
+                # Fixed point on already-redacted payloads (#209
+                # review-followup), mirroring the primary scanner: on a
+                # colon preserve verbatim (skip the generic colon rule,
+                # which would re-redact a credential-shaped scheme word).
+                if tail is not None and tail.group("payload") == _REDACTED \
+                        and sep != "=":
+                    continue
                 if tail is not None and (
                     known_scheme
                     or normalized.startswith("authorization")
