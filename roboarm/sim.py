@@ -19,8 +19,40 @@ from .types import Action, ActionResult
 
 
 def _orientation_error_deg(actual, commanded) -> float:
-    """Angle in degrees ([0, 180]) between two xyzw quaternions."""
-    dot = abs(sum(a * b for a, b in zip(actual, commanded)))
+    """Angle in degrees ([0, 180]) between two xyzw quaternions.
+
+    Both inputs are normalized first (#132): a purely scaled quaternion has
+    the same direction, so forgiving scale recovers the true angle (a 0.5x
+    60-degree quaternion previously read 128.7 degrees, a 2x one a silent
+    0.0) while a direction-changing composition bug still surfaces as a
+    real orientation error. Normalization divides by the max-abs component
+    before taking the norm (#190): at ~1e200 scale the squares overflow to
+    inf and at ~1e-200 they underflow to 0.0, so a sum-of-squares norm
+    wrongly reported 180.0 for a well-defined direction; after max-abs
+    scaling every component is in [-1, 1] and math.hypot cannot overflow.
+    Degenerate input -- wrong length, zero norm, or a nan/inf component --
+    has no direction at all and returns the maximum 180.0, which fails
+    closed through the caller's 10-degree gate.
+    """
+    actual, commanded = tuple(actual), tuple(commanded)
+    if len(actual) != 4 or len(commanded) != 4:
+        return 180.0
+
+    def normalized(quat):
+        if not all(math.isfinite(v) for v in quat):
+            return None
+        scale = max(abs(v) for v in quat)
+        if scale == 0:
+            return None
+        scaled = tuple(v / scale for v in quat)
+        norm = math.hypot(*scaled)
+        return tuple(v / norm for v in scaled)
+
+    unit_actual = normalized(actual)
+    unit_commanded = normalized(commanded)
+    if unit_actual is None or unit_commanded is None:
+        return 180.0
+    dot = abs(sum(a * b for a, b in zip(unit_actual, unit_commanded)))
     return math.degrees(2.0 * math.acos(min(1.0, dot)))
 
 
@@ -31,7 +63,7 @@ def _move_accepted(position_error_m, orientation_error_deg,
             and orientation_error_deg <= orientation_tolerance_deg)
 
 
-def _quaternion_axis_angle(axis, angle_deg) -> tuple[float, float, float, float]:
+<def _quaternion_axis_angle(axis, angle_deg) -> tuple[float, float, float, float]:
     """Unit xyzw quaternion for ``angle_deg`` about ``axis`` (right-hand rule)."""
     half = math.radians(angle_deg) / 2
     scale = math.sin(half)
@@ -89,6 +121,56 @@ def _action_angles(action) -> tuple[float, float, float] | None:
     if not (0.0 <= tilt_deg <= 60.0 and -90.0 <= roll_deg <= 90.0):
         return None
     return tilt_deg, heading_deg % 360.0, roll_deg
+
+
+def _aabbs_overlap(a_min, a_max, b_min, b_max) -> bool:
+    """Strict world-AABB overlap on every axis (touching faces do not count)."""
+    return all(a_min[i] < b_max[i] and b_min[i] < a_max[i] for i in range(3))
+
+
+def _rehearsal_base_verdict(action) -> dict:
+    """JSON-plain shadow rehearsal verdict skeleton (deep-research delta #2).
+
+    ``feasible`` is the predicted execute outcome from between-turns
+    evidence only: workspace bounds + single-round IK position/orientation
+    gates + the fingertip guard, all mirrored from :meth:`TableSim.execute`.
+    It never gates execution (shadow mode). ``predicted_object_collisions``
+    is informational and deliberately not part of ``feasible``: a grasp
+    descent straddles its target cube, so finger-AABB overlap is the normal
+    grasp shape, not a rejection. The held object is excluded from the
+    collision prediction because it travels with the gripper, so its
+    candidate pose is not its current AABB.
+    """
+    target = None
+    if getattr(action, "kind", None) == "move" and None not in (
+            getattr(action, "x_cm", None), getattr(action, "y_cm", None),
+            getattr(action, "z_cm", None)):
+        target = [float(action.x_cm), float(action.y_cm), float(action.z_cm)]
+    return {
+        "mode": "shadow",
+        "supported": True,
+        "feasible": None,
+        "would_reject": None,
+        "reachable": None,
+        "workspace_ok": None,
+        "target_workspace_cm": target,
+        "predicted_position_error_cm": None,
+        "predicted_orientation_error_deg": None,
+        "tip_clearance_cm": None,
+        "tip_guard_pass": None,
+        "predicted_object_collisions": [],
+        "candidate_ee_world_m": None,
+        "candidate_gripper_aabb_world_m": None,
+        "reasons": [],
+    }
+
+
+def _unsupported_rehearsal_verdict(action, reason: str) -> dict:
+    """Explicit unsupported verdict (never a silently fabricated prediction)."""
+    verdict = _rehearsal_base_verdict(action)
+    verdict["supported"] = False
+    verdict["reasons"] = [reason]
+    return verdict
 
 
 @dataclass
@@ -263,6 +345,139 @@ class TableSim:
                         restore_error = exc
             if restore_error is not None:
                 raise restore_error
+
+    def _candidate_snapshot(self, joints):
+        """EE pose, finger AABBs and min tip height at the IK candidate pose.
+
+        Temporarily places the arm joints at the candidate solution (the
+        same save/restore discipline as the fingertip guard: exact joint
+        positions AND velocities restored per joint, first failure
+        re-raised), reads forward kinematics and the finger-link AABBs
+        without stepping, then restores. No physics steps are taken, so a
+        held grasp constraint and every body pose are untouched.
+        """
+        p = self.p
+        saved = [p.getJointState(self.robot, j, physicsClientId=self.client)[:2]
+                 for j in self.arm_joints]
+        try:
+            for j, q in zip(self.arm_joints, joints[:7]):
+                p.resetJointState(self.robot, j, float(q), physicsClientId=self.client)
+            link_state = p.getLinkState(self.robot, self.ee_link, computeForwardKinematics=True,
+                                        physicsClientId=self.client)
+            aabbs = [p.getAABB(self.robot, link, physicsClientId=self.client)
+                     for link in self.gripper_joints]
+            min_tip_cm = min((aabb[0][2] - self.table_z) * 100 for aabb in aabbs)
+            return link_state[4], link_state[5], aabbs, min_tip_cm
+        finally:
+            restore_error = None
+            for j, (q, v) in zip(self.arm_joints, saved):
+                try:
+                    p.resetJointState(self.robot, j, q, targetVelocity=v,
+                                      physicsClientId=self.client)
+                except Exception as exc:
+                    if restore_error is None:
+                        restore_error = exc
+            if restore_error is not None:
+                raise restore_error
+
+    def preview_move(self, action: Action) -> dict:
+        """Shadow pre-execution rehearsal verdict for a ``move`` action.
+
+        Ghost-pose rehearsal (deep-research 2027-01-02 delta #2; WAA
+        pre-execution rehearsal + Mitsubishi US20260373918A1 feasibility
+        reporting): runs the FIRST IK round ``execute`` would run, predicts
+        the EE pose / orientation error / fingertip clearance / gripper-
+        object AABB overlaps at that candidate pose, and returns a
+        JSON-plain verdict. Side-effect-free: no physics steps, arm joint
+        positions and velocities restored exactly, grasp constraint and
+        body poses untouched. Certifies the commanded destination pose
+        only, not the transit path (same non-claim as the tip guard).
+        Shadow mode: the verdict never gates execution; ``execute``
+        decides acceptance exactly as before. Never raises for a malformed
+        or unreachable move -- the failure is reported in the verdict.
+        """
+        p = self.p
+        verdict = _rehearsal_base_verdict(action)
+        if action.kind != "move":
+            verdict["reasons"] = ["preview_move applies to move actions only"]
+            return verdict
+        if None in (action.x_cm, action.y_cm, action.z_cm):
+            verdict["workspace_ok"] = False
+            verdict["feasible"], verdict["would_reject"] = False, True
+            verdict["reachable"] = False
+            verdict["reasons"] = ["move requires x, y, z in workspace cm"]
+            return verdict
+        x, y, z = action.x_cm, action.y_cm, action.z_cm
+        verdict["workspace_ok"] = bool(
+            0 <= x <= self.width_cm and 0 <= y <= self.height_cm and 0 <= z <= WORKSPACE_MAX_Z_CM)
+        if not verdict["workspace_ok"]:
+            verdict["feasible"], verdict["would_reject"] = False, True
+            verdict["reachable"] = False
+            verdict["reasons"] = [
+                f"target is outside the {WORKSPACE_WIDTH_CM:g} x {WORKSPACE_HEIGHT_CM:g} "
+                f"x {WORKSPACE_MAX_Z_CM:g} cm workspace"]
+            return verdict
+        target = (WORKSPACE_ORIGIN_M[0] + x / 100, WORKSPACE_ORIGIN_M[1] + y / 100, self.table_z + z / 100 - 0.02)
+        orientation = p.getQuaternionFromEuler((math.pi, 0, 0))
+        try:
+            joints = p.calculateInverseKinematics(self.robot, self.ee_link, target, orientation,
+                                                  maxNumIterations=100, residualThreshold=1e-4,
+                                                  physicsClientId=self.client)
+        except Exception as exc:
+            verdict["feasible"], verdict["would_reject"] = False, True
+            verdict["reachable"] = False
+            verdict["reasons"] = [f"inverse kinematics failed ({type(exc).__name__}: {exc})"]
+            return verdict
+        if len(joints) < len(self.arm_joints):
+            verdict["feasible"], verdict["would_reject"] = False, True
+            verdict["reachable"] = False
+            verdict["reasons"] = [f"inverse kinematics returned {len(joints)} joints "
+                                  f"(expected at least {len(self.arm_joints)})"]
+            return verdict
+        try:
+            ee_pos, ee_orn, finger_aabbs, min_tip_cm = self._candidate_snapshot(joints)
+        except Exception as exc:
+            verdict["feasible"], verdict["would_reject"] = False, True
+            verdict["reachable"] = False
+            verdict["reasons"] = [f"candidate pose check failed ({type(exc).__name__}: {exc})"]
+            return verdict
+        position_error_m = math.dist(ee_pos, target)
+        orientation_error = _orientation_error_deg(ee_orn, orientation)
+        verdict["predicted_position_error_cm"] = round(position_error_m * 100, 3)
+        verdict["predicted_orientation_error_deg"] = round(orientation_error, 3)
+        verdict["reachable"] = _move_accepted(position_error_m, orientation_error,
+                                              self.move_tolerance_m,
+                                              self.move_orientation_tolerance_deg)
+        verdict["tip_clearance_cm"] = round(min_tip_cm, 3)
+        verdict["tip_guard_pass"] = bool(min_tip_cm >= self.min_tip_clearance_cm)
+        gripper_min = [min(aabb[0][i] for aabb in finger_aabbs) for i in range(3)]
+        gripper_max = [max(aabb[1][i] for aabb in finger_aabbs) for i in range(3)]
+        verdict["candidate_ee_world_m"] = [round(float(v), 6) for v in ee_pos]
+        verdict["candidate_gripper_aabb_world_m"] = [
+            [round(float(v), 6) for v in gripper_min],
+            [round(float(v), 6) for v in gripper_max]]
+        collisions = []
+        for obj in self.objects:
+            if obj is self.held:
+                continue  # travels with the gripper; current AABB is not its candidate pose
+            obj_min, obj_max = p.getAABB(obj.body_id, physicsClientId=self.client)
+            if _aabbs_overlap(gripper_min, gripper_max, obj_min, obj_max):
+                collisions.append(obj.object_id)
+        verdict["predicted_object_collisions"] = collisions
+        reasons = []
+        if position_error_m > self.move_tolerance_m:
+            reasons.append(f"predicted position error {position_error_m * 100:.2f} cm exceeds "
+                           f"{self.move_tolerance_m * 100:.1f} cm")
+        elif orientation_error > self.move_orientation_tolerance_deg:
+            reasons.append(f"predicted orientation error {orientation_error:.1f} deg exceeds "
+                           f"{self.move_orientation_tolerance_deg:.1f} deg")
+        if not verdict["tip_guard_pass"]:
+            reasons.append(f"predicted fingertip height {min_tip_cm:.2f} cm above the table "
+                           f"(minimum {self.min_tip_clearance_cm:.2f} cm)")
+        verdict["reasons"] = reasons
+        verdict["feasible"] = bool(verdict["reachable"] and verdict["tip_guard_pass"])
+        verdict["would_reject"] = not verdict["feasible"]
+        return verdict
 
     def execute(self, action: Action) -> ActionResult:
         p = self.p

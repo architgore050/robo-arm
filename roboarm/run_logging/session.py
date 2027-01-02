@@ -114,7 +114,9 @@ def default_run_dir(task: str, *, base: str | Path = Path("artifacts/runs"),
 def _safe_int(value: Any) -> int:
     try:
         return int(value or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: int(±inf) -- an infinite attempts count must
+        # degrade to 0, not raise out of log_model_call (#193).
         return 0
 
 
@@ -144,10 +146,41 @@ def _static_simulator_metadata(backend: Any) -> dict[str, Any]:
 
 
 def _numeric(value: Any) -> float | int | None:
-    """Numeric value or ``None`` (redacted/missing/non-numeric sub-fields)."""
+    """Finite numeric value or ``None`` for skipped sub-fields.
+
+    ``None`` covers redacted/missing/non-numeric values and, since
+    #193, non-finite floats (``nan``/``±inf``, incl. numpy scalars):
+    skipping them like redacted sub-fields keeps one poisoned usage
+    value from turning every later cost accumulator into ``NaN`` /
+    ``Infinity``. The finiteness check is float-shaped only --
+    ``math.isfinite`` raises ``OverflowError`` on huge ints, which are
+    finite by definition and pass through untouched.
+    """
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
-    return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    try:
+        return value if math.isfinite(value) else None
+    except (OverflowError, TypeError):
+        return value
+
+
+def _finite_float(value: Any) -> float | None:
+    """``float(value)`` for a ``_numeric`` result, or ``None`` to skip it (#212).
+
+    ``_numeric`` passes huge ints (``10**400``) through by design
+    (#193), but ``float()`` on them raises ``OverflowError``; every
+    float-conversion site in the logger degrades such values to a
+    skip (like non-finite floats) instead of raising out of logging.
+    """
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _diagnostic_timing_fields(timings: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -169,10 +202,13 @@ def _diagnostic_timing_fields(timings: Mapping[str, Any] | None) -> dict[str, An
         return {}
     values: list[float] = []
     for value in raw:
-        if _numeric(value) is None:
+        numeric = _numeric(value)
+        if numeric is None:
             continue
-        number = float(value)
-        if math.isfinite(number) and number >= 0:
+        # Huge ints pass _numeric by design (#193) but overflow
+        # float(); skip them like non-finite values (#212).
+        number = _finite_float(numeric)
+        if number is not None and number >= 0:
             values.append(round(number, 6))
     fields: dict[str, Any] = {
         "diagnostic_captures_s": values,
@@ -325,6 +361,8 @@ class RunLogger:
         self._cost_backoff_from_records = False
         self._cost_backoff_from_trace = False
         self._synthesized_model_events = 0
+        self._critic_counts: dict[str, int] = {}
+        self._critic_error_count = 0
         self._events_sync_degraded = False
         self._events = self.events_path.open("w", encoding="utf-8")
         self._append("episode_start", None, {
@@ -453,7 +491,15 @@ class RunLogger:
         self.request_retries += max(0, retries)
         latency = trace.get("latency_seconds")
         if isinstance(latency, (int, float)):
-            self._model_latency_total_s += float(latency)
+            # Skip non-finite latencies instead of poisoning the total
+            # for every later call (#193 family; huge ints that overflow
+            # float() degrade to a skip rather than raising).
+            try:
+                latency_s = float(latency)
+            except (OverflowError, ValueError):
+                latency_s = None
+            if latency_s is not None and math.isfinite(latency_s):
+                self._model_latency_total_s += latency_s
 
         self._call_count += 1
         turn_label = f"turn-{int(turn):03d}" if isinstance(turn, int) else "turn-000"
@@ -553,7 +599,10 @@ class RunLogger:
             for key in _BACKOFF_KEYS:
                 value = _numeric(record.get(key))
                 if value is not None:
-                    call_backoff = (call_backoff or 0.0) + float(value)
+                    number = _finite_float(value)
+                    if number is None:
+                        continue
+                    call_backoff = (call_backoff or 0.0) + number
                     break
         # Track the actual source consumed (issue #91): records preferred
         # per call, trace-level keys only as that call's fallback.
@@ -563,7 +612,10 @@ class RunLogger:
             for key in _BACKOFF_TRACE_KEYS:
                 value = _numeric(trace.get(key))
                 if value is not None:
-                    call_backoff = float(value)
+                    number = _finite_float(value)
+                    if number is None:
+                        continue
+                    call_backoff = number
                     self._cost_backoff_from_trace = True
                     break
         if call_backoff is not None:
@@ -584,10 +636,11 @@ class RunLogger:
         opencode = usage.get("opencode")
         if isinstance(opencode, Mapping):
             allowance = _numeric(opencode.get("allowance"))
-            if allowance is not None:
+            allowance_number = _finite_float(allowance) if allowance is not None else None
+            if allowance_number is not None:
                 self._cost_allowance = (
-                    float(allowance) if self._cost_allowance is None
-                    else self._cost_allowance + float(allowance))
+                    allowance_number if self._cost_allowance is None
+                    else self._cost_allowance + allowance_number)
 
     # Backward-compatible callback adapters (frame_id -> turn routing).
     def on_request(self, event: Mapping[str, Any]) -> None:
@@ -598,7 +651,15 @@ class RunLogger:
     def log_action_result(self, turn: int, action: Any, result: Any, *,
                           batch_index: int | None = None, batch_size: int | None = None,
                           diagnostic: Mapping[str, Any] | None = None,
-                          simulation_s: float | None = None) -> None:
+                          simulation_s: float | None = None,
+                          rehearsal_verdict: Any = None) -> None:
+        """Append one ``action_result`` event.
+
+        ``rehearsal_verdict`` is the shadow pre-execution rehearsal payload
+        for move actions (``None`` when no rehearsal ran: non-move actions
+        or logging inactive). It is recorded verbatim (sanitized by
+        ``_append``) and never affects ``accepted`` -- execution decides.
+        """
         self.actions_executed += 1
         accepted = bool(getattr(result, "accepted", False))
         if accepted:
@@ -610,6 +671,7 @@ class RunLogger:
             "accepted": accepted,
             "detail": getattr(result, "detail", None),
             "simulation_s": simulation_s,
+            "rehearsal_verdict": rehearsal_verdict,
         }, diagnostic)
 
     def on_action_result(self, turn: int, action: Any, result: Any) -> None:
@@ -658,6 +720,67 @@ class RunLogger:
         }
         try:
             self._append("action_image", turn, refs)
+        except Exception as exc:
+            refs = {**refs, "event_error": f"{type(exc).__name__}: {exc}"}
+        return refs
+
+    def record_rehearsal_overlay(self, turn: int, batch_index: int,
+                                 entries: Any, verdict: Any = None) -> dict[str, Any]:
+        """Persist ghost-pose rehearsal overlays for one move action.
+
+        Contract: ``record_rehearsal_overlay(turn, batch_index, entries,
+        verdict) -> dict`` where ``entries`` is a list of plain dicts
+        ``{"view": name, "rgb": array|None, "ghost_bbox_px": [x0,y0,x1,y1]|None}``
+        (the harness projects and annotates; this logger only persists).
+        Views with an ``rgb`` array are written to
+        ``images/turn-NNN-batchK-rehearsal_ghost-{view}.png``; views whose
+        candidate ghost projects outside the frame carry
+        ``ghost_bbox_px: None`` and no PNG. Always appends a
+        ``rehearsal_overlay`` event carrying the verdict summary and the
+        per-view refs. Never raises: per-view failures are recorded as
+        ``image_error`` entries and an event-append failure as
+        ``event_error``; returns ``{}`` when disabled/finished/closed.
+        """
+        if not self.is_enabled or self._finished or self._events.closed:
+            return {}
+        images: list[dict[str, Any]] = []
+        for entry_in in entries or ():
+            if not isinstance(entry_in, Mapping):
+                continue
+            view_name = str(entry_in.get("view") or "view")
+            entry: dict[str, Any] = {
+                "view": view_name,
+                "ghost_bbox_px": entry_in.get("ghost_bbox_px"),
+            }
+            rgb = entry_in.get("rgb")
+            if rgb is None:
+                entry["note"] = "candidate ghost outside view (no projection)"
+            else:
+                try:
+                    rel = (f"images/turn-{int(turn):03d}-batch{int(batch_index)}"
+                           f"-rehearsal_ghost-{_safe_path_component(view_name)}.png")
+                    entry.update({"path": rel, **save_png(self.directory / rel, rgb)})
+                except Exception as exc:
+                    entry["image_error"] = f"{type(exc).__name__}: {exc}"
+            images.append(entry)
+        verdict_summary: Any = None
+        if isinstance(verdict, Mapping):
+            verdict_summary = {
+                "mode": verdict.get("mode"),
+                "supported": verdict.get("supported"),
+                "feasible": verdict.get("feasible"),
+                "would_reject": verdict.get("would_reject"),
+                "reachable": verdict.get("reachable"),
+            }
+        refs: dict[str, Any] = {
+            "turn": turn,
+            "batch_index": batch_index,
+            "stage": "rehearsal",
+            "verdict": verdict_summary,
+            "images": images,
+        }
+        try:
+            self._append("rehearsal_overlay", turn, refs)
         except Exception as exc:
             refs = {**refs, "event_error": f"{type(exc).__name__}: {exc}"}
         return refs
@@ -742,6 +865,62 @@ class RunLogger:
             "reason": reason,
             "feedback_to_model": feedback,
         }, diagnostic)
+
+    def log_critic_alert(self, turn: int, alert: Any, *,
+                         diagnostic: Mapping[str, Any] | None = None) -> None:
+        """Persist one shadow runtime-critic alert (deep-research delta #3).
+
+        ``alert`` is a plain payload mapping from the caller (the harness
+        converts ``roboarm.critics.CriticAlert``; this package stays
+        domain-independent and never imports the critics module). The event
+        kind is ``critic_alert`` and the payload carries ``critic_kind``
+        (the envelope ``kind`` field names the event type). Alerts are
+        counted per ``critic_kind`` for the conditional ``critics`` summary
+        block; unknown/missing kinds are counted under their own name when
+        they are non-empty strings, else recorded without a count.
+        """
+        payload: dict[str, Any] = dict(alert) if isinstance(alert, Mapping) else {"alert": str(alert)}
+        kind_name = payload.get("critic_kind")
+        if isinstance(kind_name, str) and kind_name:
+            self._critic_counts[kind_name] = self._critic_counts.get(kind_name, 0) + 1
+        self._append("critic_alert", turn, payload, diagnostic)
+
+    def record_critic_error(self, turn: int, error: Any) -> dict[str, Any]:
+        """Persist a harness-side runtime-critic failure (#245).
+
+        The harness guard around critic feed/evaluation catches exceptions
+        so a critic failure never crashes the episode; this is the
+        artifact-side counterpart, appending a ``critic_error`` event
+        (sanitized via ``_append``) carrying the reason and counting it
+        for the conditional ``critic_errors`` summary field -- archived
+        runs can then distinguish critics-failed from critics-quiet/clean.
+        Contract: ``record_critic_error(turn, error) -> dict`` where
+        ``error`` is the caught exception (or a plain message). Never
+        raises: an event-append failure is noted as ``event_error`` on
+        the returned refs; returns ``{}`` when disabled/finished/closed
+        (nothing is counted then).
+        """
+        if not self.is_enabled or self._finished or self._events.closed:
+            return {}
+        if isinstance(error, BaseException):
+            error_type: Any = type(error).__name__
+            message = str(error)
+        else:
+            error_type = None
+            message = str(error)
+        refs: dict[str, Any] = {
+            "turn": turn,
+            "error_type": error_type,
+            "error": message,
+            "shadow_only": True,
+            "model_visible": False,
+        }
+        self._critic_error_count += 1
+        try:
+            self._append("critic_error", turn, refs)
+        except Exception as exc:
+            refs["event_error"] = f"{type(exc).__name__}: {exc}"
+        return refs
 
     def log_verification(self, turn: int, action: Any, verification: Any, *,
                          diagnostic: Mapping[str, Any] | None = None) -> None:
@@ -841,6 +1020,23 @@ class RunLogger:
             "sensors_dir": "sensors",
             "chat_dir": "chat",
         }
+        # Shadow runtime critics: the block appears only when at least one
+        # alert fired (conditional like console_file/backoff below), so
+        # alert-free summaries are unchanged. All three known kinds are
+        # present with zeros; any other counted kind follows in sorted order.
+        if self._critic_counts:
+            critics: dict[str, Any] = {
+                kind: self._critic_counts.get(kind, 0)
+                for kind in ("no_change", "oscillation", "grasp_retention")
+            }
+            for kind in sorted(self._critic_counts):
+                if kind not in critics:
+                    critics[kind] = self._critic_counts[kind]
+            summary["critics"] = critics
+        # Critic failures (#245): conditional like the critics block above,
+        # so clean/critic-free summaries gain no new key.
+        if self._critic_error_count:
+            summary["critic_errors"] = self._critic_error_count
         # #96: surface the harness tee only when console.log was actually
         # created (the harness opens it before finish() and closes it in
         # its finally, so the file exists here exactly when teed).
@@ -947,6 +1143,19 @@ class RunLogger:
                 f"- Post-action image failures (capture/record failed; "
                 f"post_action_image_failed events in events.jsonl): "
                 f"{counts.get('post_action_image_failures')}")
+        critics = summary.get("critics") or {}
+        if critics:
+            lines.append(
+                f"- Runtime critic alerts (shadow only, never model-visible; "
+                f"critic_alert events in events.jsonl): "
+                f"no_change={critics.get('no_change', 0)}  "
+                f"oscillation={critics.get('oscillation', 0)}  "
+                f"grasp_retention={critics.get('grasp_retention', 0)}")
+        if summary.get("critic_errors"):
+            lines.append(
+                f"- Runtime critic errors (shadow critics failed; episode "
+                f"unaffected, critic_error events in events.jsonl): "
+                f"{summary['critic_errors']}")
         lines += [
             "",
             "## Cost and usage",
@@ -1023,6 +1232,12 @@ class NullRunLogger:
     def log_verification(self, *args, **kwargs):
         return None
 
+    def log_critic_alert(self, *args, **kwargs):
+        return None
+
+    def record_critic_error(self, turn, error):
+        return {}
+
     def finish(self, *args, **kwargs):
         return None
 
@@ -1033,6 +1248,9 @@ class NullRunLogger:
         return None
 
     def record_action_image(self, turn, batch_index, frame):
+        return {}
+
+    def record_rehearsal_overlay(self, turn, batch_index, entries, verdict=None):
         return {}
 
     def record_post_action_image_failure(self, turn, batch_index, error):
