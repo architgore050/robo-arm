@@ -219,10 +219,15 @@ class SimulationTests(unittest.TestCase):
             for pose in ((30, 30, 20), (30, 30, 6)):
                 result = sim.execute(Action("move", *pose))
                 self.assertTrue(result.accepted, result.detail)
+            # Raw-contact precondition (#118): the trap is actually staged --
+            # red touches only via the hand link (8), blue not yet at all.
+            self.assertEqual(self._contact_links_by_object(sim), {"red-cube": {8}})
             result = sim.execute(Action("gripper", state="closed"))
             self.assertTrue(result.accepted, result.detail)
             self.assertEqual(sim.held.object_id, "blue-cube")
             self.assertIsNotNone(sim._grasp_constraint)
+            self.assertEqual(self._contact_links_by_object(sim),
+                             {"red-cube": {8}, "blue-cube": {9, 10}})
         finally:
             sim.close()
 
