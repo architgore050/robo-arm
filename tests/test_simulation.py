@@ -219,10 +219,15 @@ class SimulationTests(unittest.TestCase):
             for pose in ((30, 30, 20), (30, 30, 6)):
                 result = sim.execute(Action("move", *pose))
                 self.assertTrue(result.accepted, result.detail)
+            # Raw-contact precondition (#118): the trap is actually staged --
+            # red touches only via the hand link (8), blue not yet at all.
+            self.assertEqual(self._contact_links_by_object(sim), {"red-cube": {8}})
             result = sim.execute(Action("gripper", state="closed"))
             self.assertTrue(result.accepted, result.detail)
             self.assertEqual(sim.held.object_id, "blue-cube")
             self.assertIsNotNone(sim._grasp_constraint)
+            self.assertEqual(self._contact_links_by_object(sim),
+                             {"red-cube": {8}, "blue-cube": {9, 10}})
         finally:
             sim.close()
 
@@ -730,6 +735,28 @@ class OrientationCheckTests(unittest.TestCase):
         sixty_about_z = (0.0, 0.0, math.sin(math.radians(30)), math.cos(math.radians(30)))
         self.assertAlmostEqual(_orientation_error_deg(identity, sixty_about_z), 60.0, places=9)
         self.assertAlmostEqual(_orientation_error_deg(identity, (0.0, 0.0, 1.0, 0.0)), 180.0, places=9)
+
+    def test_orientation_error_deg_nonunit_sign_and_degenerate_cases(self):
+        # #132: inputs are normalized, so pure scaling must not change the
+        # angle (0.5x previously read 128.7 deg for 60 deg; 2x read a silent
+        # 0.0 deg). Sign flips stay equivalent at any scale.
+        identity = (0.0, 0.0, 0.0, 1.0)
+        sixty_about_z = (0.0, 0.0, math.sin(math.radians(30)), math.cos(math.radians(30)))
+        scaled_half = tuple(0.5 * v for v in sixty_about_z)
+        scaled_two = tuple(2.0 * v for v in sixty_about_z)
+        self.assertAlmostEqual(_orientation_error_deg(identity, scaled_half), 60.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg(scaled_half, identity), 60.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg(scaled_two, identity), 60.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg(tuple(0.5 * v for v in identity), identity), 0.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg(tuple(-v for v in scaled_half), identity), 60.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg(tuple(-v for v in scaled_half), sixty_about_z), 0.0, places=9)
+        # Degenerate input has no direction: fail closed at the maximum,
+        # on either side (zero quaternion, wrong length both ways).
+        zero = (0.0, 0.0, 0.0, 0.0)
+        self.assertAlmostEqual(_orientation_error_deg(zero, identity), 180.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg(identity, zero), 180.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg((0.0, 0.0, 1.0), identity), 180.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg(identity, (0.0, 0.0, 0.0, 1.0, 0.0)), 180.0, places=9)
 
     def test_move_accepted_truth_table_and_boundaries(self):
         tolerances = (0.02, 10.0)

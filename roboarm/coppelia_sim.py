@@ -1229,6 +1229,8 @@ class CoppeliaTableSim:
         Forward kinematics runs in the IK world only (the scene is untouched): the IK joints
         are set to the candidate, the EE pose read from the IK tip, and the pads' corner
         points (with the fingers' CURRENT positions) transformed by that pose.
+        Certifies the commanded destination pose only, not the transit path
+        taken while stepping to it (explicit non-claim, #132).
         """
         env, _group, ik_joints, ik_tip, _ik_target = self._ik
         self._session.ik_set_joint_positions(env, ik_joints, [float(q) for q in joints[:len(self.arm_joints)]])

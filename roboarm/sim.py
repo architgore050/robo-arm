@@ -19,8 +19,26 @@ from .types import Action, ActionResult
 
 
 def _orientation_error_deg(actual, commanded) -> float:
-    """Angle in degrees ([0, 180]) between two xyzw quaternions."""
-    dot = abs(sum(a * b for a, b in zip(actual, commanded)))
+    """Angle in degrees ([0, 180]) between two xyzw quaternions.
+
+    Both inputs are normalized first (#132): a purely scaled quaternion has
+    the same direction, so forgiving scale recovers the true angle (a 0.5x
+    60-degree quaternion previously read 128.7 degrees, a 2x one a silent
+    0.0) while a direction-changing composition bug still surfaces as a
+    real orientation error. Degenerate input -- wrong length, zero norm, or
+    non-finite norm -- has no direction at all and returns the maximum
+    180.0, which fails closed through the caller's 10-degree gate.
+    """
+    actual, commanded = tuple(actual), tuple(commanded)
+    if len(actual) != 4 or len(commanded) != 4:
+        return 180.0
+    norm_actual = math.sqrt(sum(v * v for v in actual))
+    norm_commanded = math.sqrt(sum(v * v for v in commanded))
+    if not (math.isfinite(norm_actual) and norm_actual > 0
+            and math.isfinite(norm_commanded) and norm_commanded > 0):
+        return 180.0
+    dot = abs(sum((a / norm_actual) * (b / norm_commanded)
+                  for a, b in zip(actual, commanded)))
     return math.degrees(2.0 * math.acos(min(1.0, dot)))
 
 
