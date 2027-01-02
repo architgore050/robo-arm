@@ -11,7 +11,7 @@ import tempfile
 import time
 import unittest
 from contextlib import contextmanager, redirect_stdout
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -934,6 +934,123 @@ class RunArtifactsTests(unittest.TestCase):
                               parse_constant=reject_constant)
             self.assertEqual(chat["usage"]["prompt_tokens_details"]["cached_tokens"],
                              "NaN")
+    def test_sanitize_cyclic_structures_collapse_to_redacted(self):
+        # Issue #154(a): ancestor cycles collapse to "[REDACTED]" in both
+        # plain and usage-detail recursion instead of raising
+        # RecursionError; the marker is a fixed point (idempotent).
+        redacted = "[REDACTED]"
+        cyclic_dict = {"n": 1}
+        cyclic_dict["self"] = cyclic_dict
+        cyclic_list = []
+        cyclic_list.append(cyclic_list)
+        cyclic_tuple = ([],)
+        cyclic_tuple[0].append(cyclic_tuple)
+        cyclic_detail = {"cached_tokens": 1}
+        cyclic_detail["loop"] = cyclic_detail
+        # A detail subtree looping back to its plain ancestor also
+        # collapses (the ancestor set crosses the detail transition).
+        outer = {"n": 2}
+        outer["prompt_tokens_details"] = {"loop": outer}
+        shared = {"x": 1}
+        cases = [
+            (cyclic_dict, {"n": 1, "self": redacted}),
+            ({"items": cyclic_list}, {"items": [redacted]}),
+            (cyclic_tuple, [[redacted]]),
+            ({"prompt_tokens_details": cyclic_detail},
+             {"prompt_tokens_details": {"cached_tokens": 1, "loop": redacted}}),
+            (outer, {"n": 2, "prompt_tokens_details": {"loop": redacted}}),
+            # Shared (DAG) sibling substructures are not ancestors and
+            # sanitize normally at each occurrence.
+            ({"a": shared, "b": shared}, {"a": {"x": 1}, "b": {"x": 1}}),
+        ]
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for given, expected in cases:
+                with self.subTest(given=repr(expected)):
+                    cleaned = sanitize(given)
+                    self.assertEqual(cleaned, expected)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+
+        @dataclass
+        class Node:
+            name: str = "root"
+            child: object = None
+            api_key: str = "planted-plain-secret-value"
+
+        node = Node()
+        node.child = node
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            # Self-referential dataclass collapses at the cycle; the
+            # secret-named field keeps its wholesale gate via the
+            # mapping branch.
+            self.assertEqual(
+                sanitize(node),
+                {"name": "root", "child": redacted, "api_key": redacted})
+
+    def test_sanitize_deep_nesting_truncates_without_recursion_error(self):
+        # Issue #154(a): nesting beyond the depth cap collapses the tail
+        # to "[REDACTED]" instead of raising RecursionError, in both plain
+        # and usage-detail recursion; ordinary deep structures are kept.
+        redacted = "[REDACTED]"
+
+        def nested(depth, key="a"):
+            value = 1
+            for _ in range(depth):
+                value = {key: value}
+            return value
+
+        def walk(node, key):
+            depth = 0
+            while isinstance(node, dict):
+                node = node[key]
+                depth += 1
+            return depth, node
+
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            depth, leaf = walk(sanitize(nested(100)), "a")
+            self.assertEqual((depth, leaf), (100, 1))
+            depth, leaf = walk(sanitize(nested(600)), "a")
+            self.assertEqual(leaf, redacted)
+            self.assertGreater(depth, 100)
+            self.assertLessEqual(depth, 501)
+            detail_in = {"prompt_tokens_details": nested(600, "cached_tokens")}
+            depth, leaf = walk(sanitize(detail_in)["prompt_tokens_details"], "cached_tokens")
+            self.assertEqual(leaf, redacted)
+            self.assertGreater(depth, 100)
+            json.dumps(sanitize(nested(600)))
+
+    def test_sanitize_usage_detail_root_breadth_is_name_keyed(self):
+        # Issue #154(b) (accepted-by-design breadth, pinned): any
+        # *_tokens_details prefix and any bare ``tokens`` mapping at any
+        # depth is a counts-only root, and COUNT-named keys inside a
+        # detail subtree escape the secret gate -- while the same dicts
+        # at top level stay wholesale-[REDACTED]. No string leaks below
+        # a root: only non-secret names, None, and non-bool numbers.
+        redacted = "[REDACTED]"
+        planted = "planted-secret-string-value"
+        cases = [
+            ({"auth_tokens_details": {"cached_tokens": 80, "note": planted, "api_key": planted}},
+             {"auth_tokens_details": {"cached_tokens": 80, "note": redacted, "api_key": redacted}}),
+            ({"secret_tokens_details": {"cached_tokens": 1, "k": planted}},
+             {"secret_tokens_details": {"cached_tokens": 1, "k": redacted}}),
+            ({"choices": [{"usage": {"tokens": {"input": 10, "note": planted}}}]},
+             {"choices": [{"usage": {"tokens": {"input": 10, "note": redacted}}}]}),
+            ({"prompt_tokens_details": {
+                "auth_tokens": {"cached_tokens": 5, "note": planted},
+                "password_tokens": 42,
+                "reasoning_tokens": {"total": 3}}},
+             {"prompt_tokens_details": {
+                "auth_tokens": {"cached_tokens": 5, "note": redacted},
+                "password_tokens": 42,
+                "reasoning_tokens": {"total": 3}}}),
+            ({"password_tokens": {"a": 1}}, {"password_tokens": redacted}),
+        ]
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for given, expected in cases:
+                with self.subTest(given=repr(given)[:80]):
+                    cleaned = sanitize(given)
+                    self.assertEqual(cleaned, expected)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+                    self.assertNotIn(planted, json.dumps(cleaned))
 
     def test_sanitize_free_text_secrets_never_reach_any_artifact(self):
         # Issue #32 end-to-end sweep: secrets planted in free-text trace

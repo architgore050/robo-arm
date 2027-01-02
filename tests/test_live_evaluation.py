@@ -3,6 +3,7 @@ import contextlib
 import copy
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -17,7 +18,7 @@ import numpy as np
 
 from benchmarks.live_evaluation import (
     EpisodeArtifacts, _matrix_estimate, _safe_component, _termination_category,
-    main as live_main, run_live_matrix,
+    _write_summary, main as live_main, run_live_matrix,
 )
 from benchmarks.model_catalog import ModelCandidate
 from roboarm.settings import MODEL, ModelRequestPolicy, model_request_policy
@@ -605,6 +606,89 @@ class LiveEvaluationTests(unittest.TestCase):
             result = json.loads((Path(episode.artifact_dir) / "result.json").read_text())
             self.assertEqual(result["outcome"], {})
 
+    def test_baseexception_outcome_kind_property_cannot_mask_terminal_exception(self):
+        # #128: a property raising BaseException (KeyboardInterrupt or a
+        # custom BaseException subclass) must not mask the terminal
+        # exception or drop the episode -- classify via the string
+        # fallback, record the episode, then re-raise: the pending
+        # property interrupt on the Exception path, the original
+        # interrupt on the BaseException path.
+        class CustomBase(BaseException):
+            pass
+
+        class ErrorBadKindInterrupt(RuntimeError):
+            @property
+            def outcome_kind(self):
+                raise KeyboardInterrupt("property interrupt")
+
+        class ErrorBadKindCustomBase(RuntimeError):
+            @property
+            def outcome_kind(self):
+                raise CustomBase("property base-boom")
+
+        class InterruptBadKind(KeyboardInterrupt):
+            @property
+            def outcome_kind(self):
+                raise KeyboardInterrupt("property interrupt")
+
+        def error_interrupt_runner(**kwargs):
+            raise ErrorBadKindInterrupt("bad model response")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with self.assertRaises(KeyboardInterrupt):
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0,),
+                    artifact_root=tempdir, episode_runner=error_interrupt_runner,
+                    task_factory=lambda s, seed: "task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                )
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["interrupted_by"], "KeyboardInterrupt")
+            self.assertEqual(summary["episode_count"], 1)
+            episode = summary["episodes"][0]
+            self.assertEqual(episode["error"], "ErrorBadKindInterrupt: bad model response")
+            self.assertEqual(episode["termination"], "episode_error")
+            result = json.loads((Path(episode["artifact_dir"]) / "result.json").read_text())
+            self.assertEqual(result["outcome"], {})
+
+        def error_custom_base_runner(**kwargs):
+            raise ErrorBadKindCustomBase("bad model response")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with self.assertRaises(CustomBase):
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0,),
+                    artifact_root=tempdir, episode_runner=error_custom_base_runner,
+                    task_factory=lambda s, seed: "task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                )
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["interrupted_by"], "CustomBase")
+            self.assertEqual(summary["episode_count"], 1)
+            self.assertEqual(summary["episodes"][0]["termination"], "episode_error")
+
+        def interrupt_runner(**kwargs):
+            raise InterruptBadKind("deadline exceeded")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            # The original InterruptBadKind propagates, not the property's
+            # plain KeyboardInterrupt.
+            with self.assertRaises(InterruptBadKind):
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0,),
+                    artifact_root=tempdir, episode_runner=interrupt_runner,
+                    task_factory=lambda s, seed: "task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                )
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["interrupted_by"], "InterruptBadKind")
+            self.assertEqual(summary["episode_count"], 1)
+            episode = summary["episodes"][0]
+            self.assertEqual(episode["error"], "InterruptBadKind: deadline exceeded")
+            self.assertEqual(episode["termination"], "episode_error")
+            result = json.loads((Path(episode["artifact_dir"]) / "result.json").read_text())
+            self.assertEqual(result["outcome"], {"aborted": True})
+
     def test_second_interrupt_during_aborted_finish_still_records_episode(self):
         # #170.3: a second KeyboardInterrupt inside artifacts.finish
         # (unguarded by the handler's except Exception) propagates, but
@@ -664,6 +748,85 @@ class LiveEvaluationTests(unittest.TestCase):
             self.assertTrue(final["complete"])
             self.assertIsNone(final["interrupted_by"])
 
+    def test_write_summary_fsyncs_file_and_directory(self):
+        # #170.1/#200: summary writes are power-loss durable -- the temp
+        # file is fsynced before the rename and the directory after it.
+        # Ordering/identity pinned via fstat mode per fd, not just count.
+        import stat as stat_module
+        payload = {"episode_count": 1, "complete": False}
+        kinds = []
+        real_fsync = os.fsync
+
+        def recording_fsync(fd):
+            kinds.append("dir" if stat_module.S_ISDIR(os.fstat(fd).st_mode) else "file")
+            return real_fsync(fd)
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            run_dir = Path(tempdir)
+            with patch("os.fsync", side_effect=recording_fsync):
+                _write_summary(run_dir, payload)
+            self.assertEqual(kinds, ["file", "dir"])
+            self.assertEqual(
+                json.loads((run_dir / "summary.json").read_text()), payload)
+            self.assertFalse((run_dir / "summary.json.tmp").exists())
+
+    def test_write_summary_degrades_when_directory_fsync_fails(self):
+        # #200: a directory-fsync OSError (platform/filesystem without
+        # support) must not fail the run — summary.json is already
+        # correctly written via rename; only the best-effort dir fsync
+        # degrades (file fsync stays strict, so the first call succeeds).
+        import stat as stat_module
+        payload = {"episode_count": 1, "complete": True}
+        real_fsync = os.fsync
+
+        def fsync_failing_dirs(fd):
+            if stat_module.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("dir fsync unsupported")
+            return real_fsync(fd)
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            run_dir = Path(tempdir)
+            with patch("os.fsync", side_effect=fsync_failing_dirs):
+                _write_summary(run_dir, payload)  # must not raise
+            self.assertEqual(
+                json.loads((run_dir / "summary.json").read_text()), payload)
+            self.assertFalse((run_dir / "summary.json.tmp").exists())
+
+    def test_pending_interrupt_survives_failing_finish_on_exception_path(self):
+        # #201: ordinary-Exception runner whose outcome_kind property
+        # raises a pending KeyboardInterrupt, plus a failing
+        # EpisodeArtifacts.finish — the pending interrupt must propagate
+        # by identity and the episode must still be recorded.
+        sentinel = KeyboardInterrupt("property interrupt")
+
+        class ErrorBadKindInterrupt(RuntimeError):
+            @property
+            def outcome_kind(self):
+                raise sentinel
+
+        def runner(**kwargs):
+            raise ErrorBadKindInterrupt("bad model response")
+
+        def boom_finish(self, **kwargs):
+            raise RuntimeError("finish boom")
+
+        with tempfile.TemporaryDirectory() as tempdir, \
+                patch.object(EpisodeArtifacts, "finish", boom_finish):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0, 1),
+                    artifact_root=tempdir, episode_runner=runner,
+                    task_factory=lambda s, seed: "task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                )
+            self.assertIs(caught.exception, sentinel)
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["interrupted_by"], "KeyboardInterrupt")
+            self.assertEqual(summary["episode_count"], 1)
+            self.assertEqual(summary["episodes"][0]["error"],
+                             "ErrorBadKindInterrupt: bad model response")
+            self.assertFalse(summary["episodes"][0]["success"])
+
     def test_continue_after_error_false_records_episode_before_raising(self):
         def episode_runner(**kwargs):
             raise RuntimeError("bad model response")
@@ -720,6 +883,22 @@ class LiveEvaluationTests(unittest.TestCase):
             (f"RuntimeError: OpenCode vision action request timed out after 3 attempts {budget}: "
              "[Errno 110] Connection timed out",
              "inference_timeout"),
+            # #129 mixed-token strings: the "timed out" verb phrase wins
+            # over transport tokens, transport tokens win over a bare
+            # "timeout" word in trailing body/DNS detail text.
+            (f"RuntimeError: OpenCode Go vision request failed (HTTP 400) after 1 attempts {budget}: "
+             "gateway timeout exceeded",
+             "provider_transport_error"),
+            (f"RuntimeError: OpenCode vision action request failed after 3 attempts {budget}: "
+             "gaierror: timeout looking up host",
+             "provider_transport_error"),
+            ("RuntimeError: request timeout after 60s", "inference_timeout"),
+            # #129 doubly-prefixed budget string still reaches F1.
+            ("RuntimeError: RuntimeError: model did not complete within 12 observation/action turns",
+             "action_budget_exhausted"),
+            ("RuntimeError: RuntimeError: model did not complete within 12 observation/action turns; "
+             "last rejected decision: move failed: IK error",
+             "action_budget_exhausted"),
             ("RuntimeError: bad model response", "episode_error"),
             ("RuntimeError: model returned an invalid action: bad json", "invalid_model_action"),
             ("RuntimeError: completion claim rejected: placement not verified", "verification_failure"),
