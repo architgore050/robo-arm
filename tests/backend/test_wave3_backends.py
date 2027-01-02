@@ -15,7 +15,7 @@ from roboarm.backends.coppelia.sim import CoppeliaTableSim, _CoppeliaSession, en
 from roboarm.backends.pybullet.camera import BulletCamera
 from roboarm.backends.pybullet.sim import TableSim
 from roboarm.types import Action
-from tests.test_coppelia_sim import APP_DIR, FakeRemoteClient
+from tests.backend.test_coppelia_sim import APP_DIR, FakeRemoteClient
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]

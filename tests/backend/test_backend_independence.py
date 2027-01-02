@@ -192,7 +192,7 @@ class BackendRuntimeIsolationTests(unittest.TestCase):
 
             # Instantiate the REAL CoppeliaTableSim against FakeRemoteClient with PyBullet blocked
             from roboarm.types import Action
-            from tests.test_coppelia_sim import APP_DIR, FakeRemoteClient
+            from tests.backend.test_coppelia_sim import APP_DIR, FakeRemoteClient
 
             scene = make_scenario("two_object_sort", seed=0)
             client = FakeRemoteClient(app_dir=APP_DIR)

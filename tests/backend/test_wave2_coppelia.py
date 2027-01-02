@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from roboarm.backends.coppelia import sim as cs
 from roboarm.types import Action
-from tests.test_coppelia_sim import DEFAULT_SCENE, FakeRemoteClient
+from tests.backend.test_coppelia_sim import DEFAULT_SCENE, FakeRemoteClient
 
 
 def _make_app_dir(tmp: str) -> str:

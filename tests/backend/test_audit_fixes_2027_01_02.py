@@ -22,7 +22,7 @@ from roboarm.constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from roboarm.harness import _Tee
 from roboarm.run_logging.session import RunLogger
 from roboarm.types import Action, CameraFrame, CameraInfo, Observation
-from tests.test_coppelia_sim import DEFAULT_SCENE, FakeRemoteClient, _Const
+from tests.backend.test_coppelia_sim import DEFAULT_SCENE, FakeRemoteClient, _Const
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
