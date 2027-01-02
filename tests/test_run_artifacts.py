@@ -516,6 +516,14 @@ class RunArtifactsTests(unittest.TestCase):
              "authorizationaaa: Custom [REDACTED]"),
             ('token=Digest username="u", response="' + planted + '"',
              "token=Digest [REDACTED]"),
+            # Rescue-path (>64-char key) scheme tails, & continuations.
+            ("authorization" + "a" * 60
+             + '=Digest username="u", response="' + planted + '"',
+             "authorization" + "a" * 60 + "=Digest [REDACTED]"),
+            ("authorization" + "a" * 52 + f"=Basic {planted}&tailfake123",
+             "authorization" + "a" * 52 + "=Basic [REDACTED]"),
+            ("token" + "a" * 60 + "=abc&tailfake123",
+             "token" + "a" * 60 + "=[REDACTED]"),
         ]
         preserved = [
             "https://user@h.test/",
