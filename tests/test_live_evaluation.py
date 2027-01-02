@@ -803,6 +803,22 @@ class LiveEvaluationTests(unittest.TestCase):
             (f"RuntimeError: OpenCode vision action request timed out after 3 attempts {budget}: "
              "[Errno 110] Connection timed out",
              "inference_timeout"),
+            # #129 mixed-token strings: the "timed out" verb phrase wins
+            # over transport tokens, transport tokens win over a bare
+            # "timeout" word in trailing body/DNS detail text.
+            (f"RuntimeError: OpenCode Go vision request failed (HTTP 400) after 1 attempts {budget}: "
+             "gateway timeout exceeded",
+             "provider_transport_error"),
+            (f"RuntimeError: OpenCode vision action request failed after 3 attempts {budget}: "
+             "gaierror: timeout looking up host",
+             "provider_transport_error"),
+            ("RuntimeError: request timeout after 60s", "inference_timeout"),
+            # #129 doubly-prefixed budget string still reaches F1.
+            ("RuntimeError: RuntimeError: model did not complete within 12 observation/action turns",
+             "action_budget_exhausted"),
+            ("RuntimeError: RuntimeError: model did not complete within 12 observation/action turns; "
+             "last rejected decision: move failed: IK error",
+             "action_budget_exhausted"),
             ("RuntimeError: bad model response", "episode_error"),
             ("RuntimeError: model returned an invalid action: bad json", "invalid_model_action"),
             ("RuntimeError: completion claim rejected: placement not verified", "verification_failure"),

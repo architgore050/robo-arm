@@ -96,24 +96,35 @@ def _termination_category(error: str | None, success: bool, *, outcome_kind=None
         return "provider_transport_error"
     text = (error or "").lower()
     # F1: budget prefix first, before any feedback term in a trailing
-    # "; last rejected decision: ..." tail. Strip an optional leading
-    # "<type>: " prefix (the live runner prepends "RuntimeError: ").
+    # "; last rejected decision: ..." tail. Strip leading "<type>: "
+    # prefixes (the live runner prepends "RuntimeError: "; #129: repeat
+    # so a doubly-prefixed budget string still reaches this check).
     stripped = text
-    prefix, separator, remainder = text.partition(": ")
-    if separator and prefix and " " not in prefix and all(char.isalnum() or char == "_" for char in prefix):
-        stripped = remainder
+    while True:
+        prefix, separator, remainder = stripped.partition(": ")
+        if separator and prefix and " " not in prefix \
+                and all(char.isalnum() or char == "_" for char in prefix):
+            stripped = remainder
+        else:
+            break
     if stripped.startswith("model did not complete within") or "max_turns" in text:
         return "action_budget_exhausted"
     # F2: strip the budget parenthetical, then verb/transport terms. The
     # parenthetical embeds "per-attempt timeout ..." for every exhausted
-    # request, so any remaining "timeout"/"timed out" is a real one.
+    # request, so strip it before matching. Ordering (#129): the
+    # "timed out" verb phrase (the intent producer's timeout verb) wins
+    # first; transport tokens next, so a mixed custom string such as an
+    # HTTP 400 message with "gateway timeout exceeded" body text, or a
+    # gaierror detail mentioning "timeout", classifies as transport; a
+    # bare "timeout" word counts as inference_timeout only when no
+    # transport signal is present.
     without_parenthetical = text
     start = text.find("(per-attempt timeout")
     if start >= 0:
         end = text.find(")", start)
         if end >= 0:
             without_parenthetical = text[:start] + text[end + 1:]
-    if "timed out" in without_parenthetical or "timeout" in without_parenthetical:
+    if "timed out" in without_parenthetical:
         return "inference_timeout"
     transport_tokens = (
         "http ", "urlopen", "connection", "gaierror", "name or service not known",
@@ -122,6 +133,8 @@ def _termination_category(error: str | None, success: bool, *, outcome_kind=None
     )
     if any(token in without_parenthetical for token in transport_tokens):
         return "provider_transport_error"
+    if "timeout" in without_parenthetical:
+        return "inference_timeout"
     # F3: existing feedback branches, unchanged, on the original text.
     if "invalid action" in text or "json" in text:
         return "invalid_model_action"
