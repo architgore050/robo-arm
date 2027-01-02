@@ -24,7 +24,8 @@ from urllib.parse import urlparse
 
 import numpy as np
 
-from roboarm.backends import resolve_sim_backend, simulator_metadata
+from roboarm.backends import package_version, resolve_sim_backend, simulator_metadata
+from roboarm.intent import PROMPT_VERSION
 from roboarm.run_logging.chat_history import (
     reasoning_format,
     reasoning_present,
@@ -66,7 +67,7 @@ def _json_default(value: Any) -> Any:
 
 
 def _write_json(path: Path, value: Any, *, fsync: bool = False) -> None:
-    text = json.dumps(sanitize(value), indent=2, sort_keys=True, default=_json_default) + "\n"
+    text = json.dumps(sanitize(value), indent=2, sort_keys=True, default=_json_default, allow_nan=False) + "\n"
     with path.open("w", encoding="utf-8") as stream:
         stream.write(text)
         if fsync:
@@ -136,8 +137,15 @@ def _termination_category(error: str | None, success: bool, *, outcome_kind=None
             stripped = remainder
         else:
             break
-    if stripped.startswith("model did not complete within") or "max_turns" in text:
+    if stripped.startswith("model did not complete within"):
         return "action_budget_exhausted"
+    # Check explicit feedback branches before generic timeout/transport tokens so
+    # mixed messages like "completion claim rejected: placement timeout" or
+    # "InvalidModelActionError: invalid JSON (http error 500)" classify accurately.
+    if "invalid action" in text or "invalid json" in text:
+        return "invalid_model_action"
+    if "completion claim" in text:
+        return "verification_failure"
     # F2: strip the budget parenthetical, then verb/transport terms. The
     # parenthetical embeds "per-attempt timeout ..." for every exhausted
     # request, so strip it before matching. Ordering (#129): the
@@ -160,12 +168,16 @@ def _termination_category(error: str | None, success: bool, *, outcome_kind=None
         "nodename nor servname", "temporary failure in name resolution",
         "connection reset", "broken pipe", "[errno",
     )
-    if any(token in without_parenthetical for token in transport_tokens):
+    if "transport_error" in without_parenthetical or any(token in without_parenthetical for token in transport_tokens):
         return "provider_transport_error"
     if "timeout" in without_parenthetical:
         return "inference_timeout"
-    # F3: existing feedback branches, unchanged, on the original text.
-    if "invalid action" in text or "json" in text:
+    if "max_turns" in text:
+        return "action_budget_exhausted"
+    # F3: explicit feedback branches run before bare "grasp" so messages like
+    # "invalid action: grasp ..." or "completion claim ... grasp ..." classify
+    # accurately rather than falling into simulator_action_failure.
+    if "invalid action" in text or "invalid json" in text or "json object" in text or "expecting value" in text:
         return "invalid_model_action"
     if "completion claim" in text or "verification" in text or "placement" in text:
         return "verification_failure"
@@ -254,7 +266,7 @@ class EpisodeArtifacts:
                  "recorded_at_utc": datetime.now(timezone.utc).isoformat(), **dict(payload)}
         self._event_count += 1
         with self.events_path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(sanitize(event), sort_keys=True, default=_json_default) + "\n")
+            stream.write(json.dumps(sanitize(event), sort_keys=True, default=_json_default, allow_nan=False) + "\n")
 
     def record_observation(self, turn: int, observation: Any, *, stage: str = "pre_action") -> Path:
         """Save the exact RGB/depth/segmentation buffers and metadata."""
@@ -334,6 +346,25 @@ class EpisodeArtifacts:
             "accepted": result.accepted,
             "detail": result.detail,
         })
+
+    def record_simulator_metadata(self, outcome: Mapping[str, Any]) -> dict[str, str]:
+        """Reconcile manifest simulator fields with live metadata reported in ``outcome``."""
+        source: Mapping[str, Any] = (
+            outcome["simulator"]
+            if isinstance(outcome.get("simulator"), Mapping)
+            else outcome
+        )
+        updates: dict[str, str] = {}
+        for key in ("sim_backend", "physics_engine", "simulator_version"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                normalized = value.strip()
+                if self.manifest.get(key) != normalized:
+                    self.manifest[key] = normalized
+                    updates[key] = normalized
+        if updates:
+            _write_json(self.directory / "manifest.json", self.manifest)
+        return updates
 
     def finish(self, *, success: bool, outcome: Mapping[str, Any] | Any,
                error: str | None = None, wall_seconds: float | None = None) -> None:
@@ -451,6 +482,7 @@ def run_live_matrix(
     model_ids_by_label: Mapping[str, str] | None = None,
     continue_after_error: bool = True,
     sim_backend: str | None = None,
+    coppelia_settings=None,
 ) -> LiveMatrixReport:
     """Run paired model/scenario/seed episodes and preserve every artifact.
 
@@ -500,10 +532,15 @@ def run_live_matrix(
         raise ValueError("models, scenarios, and seeds must be non-empty")
     if len(set(model_list)) != len(model_list) or len(set(scenario_list)) != len(scenario_list):
         raise ValueError("models and scenarios must not contain duplicates")
+    if any(isinstance(seed, bool) or not isinstance(seed, int) for seed in seed_list):
+        raise ValueError("seeds must be integers")
     if len(set(seed_list)) != len(seed_list):
         raise ValueError("seeds must not contain duplicates")
-    if max_turns < 1 or not 0 <= variation_cm <= 6:
-        raise ValueError("max_turns must be positive and variation_cm must be in [0, 6]")
+    if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1:
+        raise ValueError("max_turns must be a positive integer")
+    if (isinstance(variation_cm, bool) or not isinstance(variation_cm, (int, float))
+            or not math.isfinite(variation_cm) or not 0 <= variation_cm <= 6):
+        raise ValueError("variation_cm must be a finite number in [0, 6]")
     missing = [model for model in model_list if model not in modality_by_model]
     if missing:
         raise ValueError(f"missing input modality for models: {missing}")
@@ -524,9 +561,7 @@ def run_live_matrix(
     if any(model in structured and not isinstance(structured[model], bool) for model in model_list):
         raise ValueError("structured_output_by_model values must be booleans")
     backend = resolve_sim_backend(sim_backend)
-    simulator = simulator_metadata(backend)
-
-    from roboarm.intent import PROMPT_VERSION
+    simulator = simulator_metadata(backend, settings=coppelia_settings)
 
     if episode_runner is None:
         def episode_runner(**kwargs):
@@ -549,15 +584,19 @@ def run_live_matrix(
     run_dir.mkdir(parents=True, exist_ok=False)
     results: list[LiveEpisodeResult] = []
     python_packages = {"python": platform.python_version(), "numpy": np.__version__}
-    try:
-        import pybullet
-        python_packages["pybullet"] = getattr(pybullet, "__version__", "installed")
-    except ImportError:
-        python_packages["pybullet"] = "not-importable"
+    pb_ver = package_version("pybullet")
+    python_packages["pybullet"] = pb_ver if pb_ver is not None else "not-importable"
 
     def _episode_result(*, model, scenario, seed, modality, episode_dir, success, error,
                         episode_started, artifacts, outcome, exception_outcome_kind):
-        distance = outcome.get("distance_cm") if isinstance(outcome, Mapping) else None
+        raw_distance = outcome.get("distance_cm") if isinstance(outcome, Mapping) else None
+        distance = (
+            float(raw_distance)
+            if isinstance(raw_distance, (int, float))
+            and not isinstance(raw_distance, bool)
+            and math.isfinite(raw_distance)
+            else None
+        )
         returned_outcome_kind = outcome.get("outcome_kind") if isinstance(outcome, Mapping) else None
         if not isinstance(returned_outcome_kind, str):
             returned_outcome_kind = None
@@ -635,6 +674,7 @@ def run_live_matrix(
                             outcome = {"value": returned}
                         success = bool(outcome.get("success", False))
                         error = None
+                        artifacts.record_simulator_metadata(outcome)
                         artifacts.finish(success=success, outcome=outcome,
                                          wall_seconds=time.perf_counter() - episode_started)
                         finished = True

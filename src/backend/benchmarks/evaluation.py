@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 
-from roboarm.backends import package_version, resolve_sim_backend, simulator_metadata
+from roboarm.backends import package_version, resolve_sim_backend, sim_factory_for, simulator_metadata
 from roboarm.evaluation import TaskOutcome, evaluate_scenario
 from roboarm.scenarios import scenario_names
 from roboarm.settings import SIM_BACKENDS, SIM_BACKEND_DEFAULT, SIM_BACKEND_ENV
@@ -86,9 +86,11 @@ def evaluate_matrix(scenarios: Iterable[str], seeds: Iterable[int], *,
     :func:`evaluate_scenario` call; both ``None`` (the default) keeps the
     default PyBullet simulator. ``environment`` records the resolved
     backend's static version metadata before any episode runs (an unknown
-    backend is rejected first): for ``coppeliasim`` that is the configured
-    engine and the remote API client version, with ``simulator_version``
-    ``None`` because the backend does not report the application version.
+    backend is rejected first): for ``coppeliasim`` that starts with the
+    configured engine, remote API client version, and ``simulator_version``
+    ``None``, and is augmented with the first non-empty live
+    ``simulator_version`` and ``physics_engine`` observed during episode
+    construction.
     """
     scenario_list = _as_nonempty_tuple(scenarios, "scenarios")
     seed_list = _as_nonempty_tuple(seeds, "seeds")
@@ -109,14 +111,47 @@ def evaluate_matrix(scenarios: Iterable[str], seeds: Iterable[int], *,
         raise ValueError("variation_cm must be between 0 and 6")
     if isinstance(max_actions, bool) or not isinstance(max_actions, int) or max_actions < 1:
         raise ValueError("max_actions must be a positive integer")
-    environment = environment_metadata(resolve_sim_backend(sim_backend))
+    custom_factory = sim_factory is not None and sim_backend is None
+    resolved_backend = None if custom_factory else resolve_sim_backend(sim_backend)
+    environment = (
+        {
+            "sim_backend": "custom",
+            "physics_engine": None,
+            "simulator_version": None,
+            "remote_api_version": None,
+        }
+        if custom_factory
+        else environment_metadata(resolved_backend)
+    )
+    observed: dict[str, str | None] = {}
+    effective_factory = sim_factory
+    if environment.get("simulator_version") is None or custom_factory:
+        base_factory = sim_factory if sim_factory is not None else sim_factory_for(resolved_backend)
+
+        def _recording_factory(scene, *, gui: bool = False):
+            sim = base_factory(scene, gui=gui)
+            if custom_factory:
+                backend_attr = getattr(sim, "backend", None)
+                if backend_attr and not observed.get("sim_backend"):
+                    observed["sim_backend"] = str(backend_attr)
+            version = getattr(sim, "simulator_version", None)
+            if version and not observed.get("simulator_version"):
+                observed["simulator_version"] = str(version)
+            engine = getattr(sim, "physics_engine", None)
+            if engine and not observed.get("physics_engine"):
+                observed["physics_engine"] = str(engine)
+            return sim
+
+        effective_factory = _recording_factory
 
     episodes = tuple(
         evaluate_scenario(name, seed=seed, variation_cm=variation_cm, max_actions=max_actions,
-                          sim_factory=sim_factory, sim_backend=sim_backend)
+                          sim_factory=effective_factory, sim_backend=sim_backend)
         for name in scenario_list
         for seed in seed_list
     )
+    if observed:
+        environment = {**environment, **observed}
     task_summaries = []
     for name in scenario_list:
         task_episodes = tuple(item for item in episodes if item.scenario == name)
@@ -161,7 +196,7 @@ def main() -> None:
     report = evaluate_matrix(selected, seeds, variation_cm=args.variation_cm, max_actions=args.max_actions,
                              sim_backend=args.sim_backend)
     if args.json_output is not None:
-        args.json_output.write_text(json.dumps(asdict(report), indent=2) + "\n", encoding="utf-8")
+        args.json_output.write_text(json.dumps(asdict(report), indent=2, allow_nan=False) + "\n", encoding="utf-8")
     environment = report.environment
     print(f"simulator={environment.get('sim_backend')} engine={environment.get('physics_engine')} "
           f"version={environment.get('simulator_version')}")

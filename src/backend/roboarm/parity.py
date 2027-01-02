@@ -20,7 +20,7 @@ This module is that separation for the scripted baseline
    test gates only the build-stable measures (the action list, the accepted
    and held flags, the oracle booleans, and the end-effector trajectory) and
    prints the object deltas, while :func:`compare_traces` itself compares
-   everything, strictly.
+   every gated snapshot strictly (the initial state is reported, never gated).
    ``variation_cm`` is part of every trace, and :func:`compare_traces` (so the
    ``compare`` and ``replay`` commands) refuses traces whose variation
    differs: a trace recorded at another variation is another scene.
@@ -36,7 +36,17 @@ This module is that separation for the scripted baseline
    position/orientation error, stage agreement (accepted flag, held object),
    the final outcome booleans, the distance to goal per backend, and the mean
    sim/wall time per action.  Divergence is data: every violation is listed
-   with its exact numbers and the ``compare`` command exits 1.
+   with its exact numbers and the ``compare`` command exits 1.  Two rules
+   keep a cross-backend report readable.  The initial state (before action
+   0) is measured and printed with the same tolerances but never counts as a
+   violation: backends legitimately start differently (home joint
+   configuration, how the scene settles), and gating that would fail every
+   cross-backend report whatever the actions do -- the per-action and
+   settled snapshots are what decide.  A stage divergence (one trace stops
+   early, or an action's accepted flag or held object differs) is gated like
+   any violation, and the printed report opens with its first differing
+   action index and both backends' ``detail`` strings, because every later
+   row follows from it.
 
 The tolerances (:data:`DEFAULT_TOLERANCES`) are *characterization*
 tolerances -- the band inside which two backends are considered to have
@@ -59,7 +69,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import replace, asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -76,6 +86,7 @@ from .backends import package_version, resolve_sim_backend, sim_factory_for, sim
 from .constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from .evaluation import ActionEvent, TaskOutcome, evaluate_scenario
 from .scenarios import PlacementEvaluation, evaluate_placement, make_scenario, scenario_names
+from .verification import grasp_constraint_active
 from .settings import (
     COPPELIA_ENGINE_DEFAULT,
     COPPELIA_ENGINE_ENV,
@@ -103,9 +114,12 @@ class Tolerances:
     """Characterization tolerances for :func:`compare_traces` (gap analysis 3.1).
 
     Object and end-effector poses are compared after every action and after
-    the release settle.  These are *not* task-oracle thresholds: the oracle's
-    2 cm IK bound, 3/5 cm placement tolerance, 1.5 cm height, and velocity
-    gates stay untouched on every backend.
+    the release settle.  The initial snapshot (before action 0) is measured
+    with the same tolerances but only reported, never gated: backends
+    legitimately start differently (home joint configuration, settle).  These
+    are *not* task-oracle thresholds: the oracle's 2 cm IK bound, 3/5 cm
+    placement tolerance, 1.5 cm height, and velocity gates stay untouched on
+    every backend.
     """
     object_xy_cm: float = 1.5
     object_z_cm: float = 1.0
@@ -251,6 +265,7 @@ class _Recorder:
     initial: SimState
     actions: list[ActionRecord]
     captures: list[CaptureHashes]
+    version: str | None = None
 
 
 def array_sha256(array: Any) -> str:
@@ -282,7 +297,11 @@ class RecordingSim:
     def __init__(self, sim: Any):
         if not callable(getattr(sim, "read_state", None)):
             raise TypeError("simulator must expose read_state() (the shared TableSim surface)")
-        object.__setattr__(self, "_recorder", _Recorder(sim, sim.read_state(), [], []))
+        object.__setattr__(
+            self,
+            "_recorder",
+            _Recorder(sim, sim.read_state(), [], [], getattr(sim, "simulator_version", None)),
+        )
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._recorder.sim, name)
@@ -308,7 +327,7 @@ class RecordingSim:
     @property
     def version(self) -> str | None:
         """The application version the wrapped simulator declares, if any."""
-        return getattr(self._recorder.sim, "simulator_version", None)
+        return getattr(self._recorder.sim, "simulator_version", None) or self._recorder.version
 
     def execute(self, action: Action) -> ActionResult:
         sim = self._recorder.sim
@@ -368,7 +387,10 @@ def _environment(sim: RecordingSim) -> dict[str, str | None]:
     versions."""
     initial = sim.initial
     if initial.backend in SIM_BACKENDS:
-        metadata = simulator_metadata(initial.backend)
+        if initial.backend == "coppeliasim" and initial.physics_engine in COPPELIA_ENGINES:
+            metadata = simulator_metadata(initial.backend, settings=CoppeliaSettings(engine=initial.physics_engine))
+        else:
+            metadata = simulator_metadata(initial.backend)
     else:
         metadata = {"sim_backend": initial.backend, "simulator_version": None, "physics_engine": None,
                     "remote_api_version": None}
@@ -448,7 +470,9 @@ def replay_trace(trace: Trace, *, sim_factory: Callable[..., Any]) -> Trace:
             outcome = TaskOutcome(trace.scenario, trace.seed, scene.target_id, False, False, False, False, True, 0,
                                   None, "no recorded actions to replay", ())
         else:
-            target = next(obj for obj in proxy.objects if obj.object_id == scene.target_id)
+            target = next((obj for obj in proxy.objects if obj.object_id == scene.target_id), None)
+            if target is None:
+                raise RuntimeError(f"target object {scene.target_id!r} not found in replayed scene")
             grasped = False
             action_count = 0
             outcome = None
@@ -460,7 +484,7 @@ def replay_trace(trace: Trace, *, sim_factory: Callable[..., Any]) -> Trace:
                                           True, action_count, None, result.detail, ())
                     break
                 if index == GRASP_ACTION_INDEX:
-                    grasped = proxy.held is target
+                    grasped = (proxy.held is target and (grasp_constraint_active(proxy) if (hasattr(proxy, 'grasp_constraint_active') or hasattr(proxy, '_grasp_constraint')) else True))
             if outcome is None:
                 if action_count == SCRIPTED_ACTION_COUNT:
                     placement = evaluate_placement(proxy, scene.target_id, scene.goal_xy_cm)
@@ -471,6 +495,10 @@ def replay_trace(trace: Trace, *, sim_factory: Callable[..., Any]) -> Trace:
                               else "episode terminated; one or more manipulation stages failed")
                     outcome = TaskOutcome(trace.scenario, trace.seed, scene.target_id, success, grasped, released,
                                           placed, True, action_count, placement.distance_cm, detail, ())
+                elif action_count > SCRIPTED_ACTION_COUNT:
+                    outcome = TaskOutcome(trace.scenario, trace.seed, scene.target_id, False, grasped, False, False,
+                                          False, action_count, None,
+                                          f"unexpected action count ({action_count} > {SCRIPTED_ACTION_COUNT})", ())
                 else:
                     outcome = TaskOutcome(trace.scenario, trace.seed, scene.target_id, False, grasped, False, False,
                                           False, action_count, None,
@@ -536,10 +564,14 @@ class Violation:
     ``ee_position``, ``ee_orientation`` (metric kinds: ``error`` against
     ``tolerance``, the per-backend values in ``reference``/``candidate``),
     ``object_missing``/``object_unexpected`` (object set), ``stage_accepted``,
-    ``stage_held``, ``action_missing`` (stage), or ``final_<field>`` (an
+    ``stage_held``, ``action_missing`` (stage), ``settled_missing`` (settled
+    snapshot), or ``final_<field>`` (an
     outcome boolean; ``reference``/``candidate`` are the two values).
     ``state`` names the snapshot (``initial``, ``action <i>``, ``settled``,
     or ``final``) and ``action_index`` the action for action-scoped kinds.
+    A divergence at ``initial`` is informational only -- it is reported
+    through ``ParityReport.initial_divergences``, never gated -- because
+    backends legitimately start differently; every other snapshot is gated.
     Positions in ``reference``/``candidate`` are workspace cm (Z above the
     table); ``object_z`` carries the Z component and ``object_xy`` the
     ``(X, Y)`` pair.
@@ -572,6 +604,33 @@ class ActionDifference:
 
 
 @dataclass(frozen=True)
+class StageDivergence:
+    """The first action at which the two traces' stages diverged.
+
+    That is the action of the first stage violation (``stage_accepted``,
+    ``stage_held``, or ``action_missing``): one backend rejected a move the
+    other accepted, grasped (or released) where the other did not, or stopped
+    there so that every later action was issued on one side only.  ``index``
+    is that action and ``kind`` its action kind; the ``reference_*`` and
+    ``candidate_*`` fields carry each trace's accepted flag, held object, and
+    ``ActionResult.detail`` string for it (``None`` for a trace that did not
+    issue it) and its total number of actions.  The facts are gated through
+    :attr:`ParityReport.violations` as before; the report repeats them first
+    because every later row is a consequence of this action.
+    """
+    index: int
+    kind: str
+    reference_accepted: bool | None
+    candidate_accepted: bool | None
+    reference_held: str | None
+    candidate_held: str | None
+    reference_detail: str | None
+    candidate_detail: str | None
+    reference_action_count: int
+    candidate_action_count: int
+
+
+@dataclass(frozen=True)
 class FinalComparison:
     """Outcome, distance, and timing of both traces (wall times are ``None``
     for a trace read from a file, which does not store them)."""
@@ -597,13 +656,23 @@ class ParityReport:
     """Result of :func:`compare_traces`: every error, every violation, and
     ``within_tolerance`` (True iff there are no violations).
 
-    ``frame_hashes_identical`` compares the recorded camera-frame hashes
-    (``None`` when either trace has no captures; ``captures`` holds the
-    per-trace counts).  It is informational only -- different renderers never
-    produce the same pixels, so it never contributes to ``within_tolerance``.
+    ``violations`` are gated: they decide ``within_tolerance`` and so the
+    ``compare``/``replay`` exit code.  ``initial_divergences`` is what the
+    initial snapshot (before action 0) would have contributed -- the same
+    :class:`Violation` records with their exact numbers -- but it is
+    informational only, like ``frame_hashes_identical`` (``None`` when either
+    trace has no captures; ``captures`` holds the per-trace counts; different
+    renderers never produce the same pixels): backends legitimately start
+    differently (home joint configuration, settle), so gating the initial
+    state would fail every cross-backend report whatever the actions do.  The
+    initial deltas stay visible in ``initial`` and in the printed report.
     ``first_action_difference`` is likewise informational: the first index at
     which the two traces issued different ``Action`` values (``None`` when the
     lists are identical); the report prints it as a warning.
+    ``first_stage_divergence`` is the first action whose stage flags differ
+    (see :class:`StageDivergence`; ``None`` when every action agrees on
+    acceptance and held object and both traces issued the same actions); the
+    printed report opens with it.
     """
     scenario: str
     seed: int
@@ -612,7 +681,9 @@ class ParityReport:
     tolerances: Tolerances
     within_tolerance: bool
     violations: tuple[Violation, ...]
+    initial_divergences: tuple[Violation, ...]
     first_action_difference: ActionDifference | None
+    first_stage_divergence: StageDivergence | None
     initial: StateComparison
     actions: tuple[ActionComparison, ...]
     settled: StateComparison | None
@@ -628,9 +699,23 @@ def _quaternion_angle_deg(a: Iterable[float], b: Iterable[float]) -> float:
     Both are normalised first: the simulators report float32-normalised
     quaternions, and the plain ``2 * acos(|a . b|)`` would otherwise report a
     spurious angle (up to ~0.03 deg) for an identical pose."""
-    dot = abs(sum(x * y for x, y in zip(a, b)))
-    norm = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
-    return math.degrees(2.0 * math.acos(min(1.0, dot / norm)))
+    a_t, b_t = tuple(a), tuple(b)
+    if len(a_t) != 4 or len(b_t) != 4 or not all(math.isfinite(v) for v in a_t + b_t):
+        return 180.0
+    scale_a = max(abs(v) for v in a_t)
+    scale_b = max(abs(v) for v in b_t)
+    if scale_a == 0.0 or scale_b == 0.0:
+        return 180.0
+    if a_t == b_t:
+        return 0.0
+    scaled_a = tuple(v / scale_a for v in a_t)
+    scaled_b = tuple(v / scale_b for v in b_t)
+    norm_a = math.hypot(*scaled_a)
+    norm_b = math.hypot(*scaled_b)
+    ua = tuple(v / norm_a for v in scaled_a)
+    ub = tuple(v / norm_b for v in scaled_b)
+    dot = abs(sum(x * y for x, y in zip(ua, ub)))
+    return math.degrees(2.0 * math.acos(min(1.0, dot)))
 
 
 def _workspace_cm(position_m: Iterable[float]) -> tuple[float, float, float]:
@@ -639,12 +724,43 @@ def _workspace_cm(position_m: Iterable[float]) -> tuple[float, float, float]:
     return ((x - WORKSPACE_ORIGIN_M[0]) * 100, (y - WORKSPACE_ORIGIN_M[1]) * 100, (z - TABLE_Z_M) * 100)
 
 
+def _max_or_nan(values: Iterable[float]) -> float:
+    """Maximum of ``values``, returning ``0.0`` when empty and propagating NaN regardless of position."""
+    iterator = iter(values)
+    try:
+        best = next(iterator)
+    except StopIteration:
+        return 0.0
+    if math.isnan(best):
+        return best
+    for value in iterator:
+        if math.isnan(value):
+            return value
+        if value > best:
+            best = value
+    return best
+
+
 def _compare_state(state: str, action_index: int | None, reference: SimState, candidate: SimState,
                    tol: Tolerances) -> tuple[StateComparison, list[Violation]]:
     violations: list[Violation] = []
     errors: list[ObjectError] = []
-    by_id = {obj.object_id: obj for obj in candidate.objects}
+    by_id: dict[str, ObjectState] = {}
+    for obj in candidate.objects:
+        if obj.object_id in by_id:
+            violations.append(Violation(
+                "object_duplicate", state, action_index, obj.object_id, None, None, None, _workspace_cm(obj.position_m),
+                f"{state}: duplicate object {obj.object_id!r} in candidate"))
+            continue
+        by_id[obj.object_id] = obj
+    seen_ref: set[str] = set()
     for ref in reference.objects:
+        if ref.object_id in seen_ref:
+            violations.append(Violation(
+                "object_duplicate", state, action_index, ref.object_id, None, None, _workspace_cm(ref.position_m), None,
+                f"{state}: duplicate object {ref.object_id!r} in reference"))
+            continue
+        seen_ref.add(ref.object_id)
         cand = by_id.pop(ref.object_id, None)
         if cand is None:
             violations.append(Violation(
@@ -653,21 +769,37 @@ def _compare_state(state: str, action_index: int | None, reference: SimState, ca
             continue
         rx, ry, rz = _workspace_cm(ref.position_m)
         cx, cy, cz = _workspace_cm(cand.position_m)
-        xy = math.hypot(cx - rx, cy - ry)
-        z = abs(cz - rz)
+        ref_pos_finite = all(math.isfinite(v) for v in ref.position_m)
+        cand_pos_finite = all(math.isfinite(v) for v in cand.position_m)
+        if not ref_pos_finite or not cand_pos_finite:
+            xy = math.nan
+            z = math.nan
+        else:
+            xy = math.hypot(cx - rx, cy - ry)
+            z = abs(cz - rz)
         angle = _quaternion_angle_deg(ref.quaternion_xyzw, cand.quaternion_xyzw)
         errors.append(ObjectError(ref.object_id, xy, z, angle))
-        if xy > tol.object_xy_cm:
+        if not ref_pos_finite or not cand_pos_finite or not math.isfinite(xy):
+            violations.append(Violation(
+                "object_xy", state, action_index, ref.object_id, xy, tol.object_xy_cm, (rx, ry), (cx, cy),
+                f"{state} {ref.object_id}: XY error is non-finite ({xy}) "
+                f"(reference ({rx:.2f}, {ry:.2f}) cm, candidate ({cx:.2f}, {cy:.2f}) cm)"))
+        elif xy > tol.object_xy_cm:
             violations.append(Violation(
                 "object_xy", state, action_index, ref.object_id, xy, tol.object_xy_cm, (rx, ry), (cx, cy),
                 f"{state} {ref.object_id}: XY error {xy:.3f} cm exceeds {tol.object_xy_cm} cm "
                 f"(reference ({rx:.2f}, {ry:.2f}) cm, candidate ({cx:.2f}, {cy:.2f}) cm)"))
-        if z > tol.object_z_cm:
+        if not ref_pos_finite or not cand_pos_finite or not math.isfinite(z):
+            violations.append(Violation(
+                "object_z", state, action_index, ref.object_id, z, tol.object_z_cm, rz, cz,
+                f"{state} {ref.object_id}: Z error is non-finite ({z}) "
+                f"(reference {rz:.3f} cm, candidate {cz:.3f} cm above the table)"))
+        elif z > tol.object_z_cm:
             violations.append(Violation(
                 "object_z", state, action_index, ref.object_id, z, tol.object_z_cm, rz, cz,
                 f"{state} {ref.object_id}: Z error {z:.3f} cm exceeds {tol.object_z_cm} cm "
                 f"(reference {rz:.3f} cm, candidate {cz:.3f} cm above the table)"))
-        if angle > tol.object_angle_deg:
+        if not math.isfinite(angle) or angle > tol.object_angle_deg:
             violations.append(Violation(
                 "object_angle", state, action_index, ref.object_id, angle, tol.object_angle_deg, ref.quaternion_xyzw,
                 cand.quaternion_xyzw,
@@ -676,22 +808,32 @@ def _compare_state(state: str, action_index: int | None, reference: SimState, ca
         violations.append(Violation(
             "object_unexpected", state, action_index, object_id, None, None, None, _workspace_cm(obj.position_m),
             f"{state}: object {object_id!r} present only in candidate"))
-    ee = math.dist(reference.ee_position_m, candidate.ee_position_m) * 100
+    ee_ref_finite = all(math.isfinite(v) for v in reference.ee_position_m)
+    ee_cand_finite = all(math.isfinite(v) for v in candidate.ee_position_m)
+    if not ee_ref_finite or not ee_cand_finite:
+        ee = math.nan
+    else:
+        ee = math.dist(reference.ee_position_m, candidate.ee_position_m) * 100
     ee_angle = _quaternion_angle_deg(reference.ee_quaternion_xyzw, candidate.ee_quaternion_xyzw)
-    if ee > tol.ee_position_cm:
+    if not ee_ref_finite or not ee_cand_finite or not math.isfinite(ee):
+        violations.append(Violation(
+            "ee_position", state, action_index, None, ee, tol.ee_position_cm, _workspace_cm(reference.ee_position_m),
+            _workspace_cm(candidate.ee_position_m),
+            f"{state}: end-effector position error is non-finite ({ee})"))
+    elif ee > tol.ee_position_cm:
         violations.append(Violation(
             "ee_position", state, action_index, None, ee, tol.ee_position_cm, _workspace_cm(reference.ee_position_m),
             _workspace_cm(candidate.ee_position_m),
             f"{state}: end-effector position error {ee:.3f} cm exceeds {tol.ee_position_cm} cm"))
-    if ee_angle > tol.ee_orientation_deg:
+    if not math.isfinite(ee_angle) or ee_angle > tol.ee_orientation_deg:
         violations.append(Violation(
             "ee_orientation", state, action_index, None, ee_angle, tol.ee_orientation_deg, reference.ee_quaternion_xyzw,
             candidate.ee_quaternion_xyzw,
             f"{state}: end-effector orientation error {ee_angle:.2f} deg exceeds {tol.ee_orientation_deg} deg"))
     comparison = StateComparison(
         state, action_index, tuple(errors),
-        max((e.xy_cm for e in errors), default=0.0), max((e.z_cm for e in errors), default=0.0),
-        max((e.angle_deg for e in errors), default=0.0), ee, ee_angle)
+        _max_or_nan(e.xy_cm for e in errors), _max_or_nan(e.z_cm for e in errors),
+        _max_or_nan(e.angle_deg for e in errors), ee, ee_angle)
     return comparison, violations
 
 
@@ -702,48 +844,62 @@ def compare_traces(reference: Trace, candidate: Trace, *, tolerances: Tolerances
     Both traces must describe the same scenario, seed, and variation.  States
     are compared at the initial snapshot, after every action both traces
     issued, and after the release settle; objects are matched by
-    ``object_id``.  An action one trace issued and the other did not (one
-    backend rejected earlier) is reported as a stage divergence through
-    ``action_missing``, never as a crash.  ``within_tolerance`` is True only
-    when there are no violations at all.  A difference between the two
-    ``Action`` lists is not a violation (two ``record`` traces reflect their
-    own backends' perception); it is reported through
-    ``first_action_difference``.
+    ``object_id``.  The initial snapshot is reported, not gated: backends
+    legitimately start differently (home joint configuration, settle), so
+    its deltas are listed in ``initial_divergences`` and never among the
+    violations; the per-action and settled snapshots are gated.  An action
+    one trace issued and the other did not (one backend rejected earlier) is
+    reported as a stage divergence through ``action_missing``, never as a
+    crash, and ``first_stage_divergence`` names the first action at which the
+    stages differ.  ``within_tolerance`` is True only when there are no
+    violations at all.  A difference between the two ``Action`` lists is not
+    a violation (two ``record`` traces reflect their own backends'
+    perception); it is reported through ``first_action_difference``.
     """
     _require_same_episode(reference, candidate)
     violations: list[Violation] = []
-    initial, found = _compare_state("initial", None, reference.initial, candidate.initial, tolerances)
-    violations += found
+    initial, initial_divergences = _compare_state("initial", None, reference.initial, candidate.initial, tolerances)
     actions: list[ActionComparison] = []
+    stage_divergence: StageDivergence | None = None
     for index in range(max(len(reference.actions), len(candidate.actions))):
         ref = reference.actions[index] if index < len(reference.actions) else None
         cand = candidate.actions[index] if index < len(candidate.actions) else None
+        stage_found: list[Violation] = []
         if ref is None or cand is None:
             issued_in = "reference" if cand is None else "candidate"
-            violations.append(Violation(
+            stage_found.append(Violation(
                 "action_missing", f"action {index}", index, None, None, None, len(reference.actions),
                 len(candidate.actions),
                 f"action {index}: issued in {issued_in} only (reference {len(reference.actions)} actions, "
                 f"candidate {len(candidate.actions)} actions)"))
             actions.append(ActionComparison(index, (ref or cand).action.kind, None, None, None, None, None))
-            continue
-        if ref.accepted != cand.accepted:
-            violations.append(Violation(
-                "stage_accepted", f"action {index}", index, None, None, None, ref.accepted, cand.accepted,
-                f"action {index}: reference accepted={ref.accepted}, candidate accepted={cand.accepted}"))
-        if ref.held_object_id != cand.held_object_id:
-            violations.append(Violation(
-                "stage_held", f"action {index}", index, None, None, None, ref.held_object_id, cand.held_object_id,
-                f"action {index}: held object reference={ref.held_object_id!r}, "
-                f"candidate={cand.held_object_id!r}"))
-        after, found = _compare_state(f"action {index}", index, ref.after, cand.after, tolerances)
-        violations += found
-        actions.append(ActionComparison(index, ref.action.kind, ref.accepted, cand.accepted, ref.held_object_id,
-                                        cand.held_object_id, after))
+            violations += stage_found
+        else:
+            if ref.accepted != cand.accepted:
+                stage_found.append(Violation(
+                    "stage_accepted", f"action {index}", index, None, None, None, ref.accepted, cand.accepted,
+                    f"action {index}: reference accepted={ref.accepted}, candidate accepted={cand.accepted}"))
+            if ref.held_object_id != cand.held_object_id:
+                stage_found.append(Violation(
+                    "stage_held", f"action {index}", index, None, None, None, ref.held_object_id, cand.held_object_id,
+                    f"action {index}: held object reference={ref.held_object_id!r}, "
+                    f"candidate={cand.held_object_id!r}"))
+            after, found = _compare_state(f"action {index}", index, ref.after, cand.after, tolerances)
+            violations += stage_found + found
+            actions.append(ActionComparison(index, ref.action.kind, ref.accepted, cand.accepted, ref.held_object_id,
+                                            cand.held_object_id, after))
+        if stage_divergence is None and stage_found:
+            stage_divergence = _stage_divergence(index, reference, candidate, ref, cand)
     settled = None
     if reference.settled is not None and candidate.settled is not None:
         settled, found = _compare_state("settled", None, reference.settled, candidate.settled, tolerances)
         violations += found
+    elif reference.settled is not None or candidate.settled is not None:
+        present = "reference" if candidate.settled is None else "candidate"
+        violations.append(Violation(
+            "settled_missing", "settled", None, None, None, None,
+            reference.settled is not None, candidate.settled is not None,
+            f"settled: present in {present} only"))
     final = FinalComparison(
         reference.outcome, candidate.outcome, reference.outcome.distance_cm, candidate.outcome.distance_cm,
         reference.mean_sim_time_s(), candidate.mean_sim_time_s(), reference.mean_wall_time_s(),
@@ -761,9 +917,27 @@ def compare_traces(reference: Trace, candidate: Trace, *, tolerances: Tolerances
         scenario=reference.scenario, seed=reference.seed, reference=_backend_label(reference.environment),
         candidate=_backend_label(candidate.environment), tolerances=tolerances,
         within_tolerance=not violations, violations=tuple(violations),
-        first_action_difference=_first_action_difference(reference, candidate), initial=initial,
+        initial_divergences=tuple(initial_divergences),
+        first_action_difference=_first_action_difference(reference, candidate),
+        first_stage_divergence=stage_divergence, initial=initial,
         actions=tuple(actions), settled=settled, final=final, frame_hashes_identical=identical,
         frames_compared=frames, captures=(len(reference.captures), len(candidate.captures)))
+
+
+def _stage_divergence(index: int, reference: Trace, candidate: Trace, ref: ActionRecord | None,
+                      cand: ActionRecord | None) -> StageDivergence:
+    """The :class:`StageDivergence` for action ``index``: each side's stage
+    facts as it recorded them (``None`` for a side that did not issue the
+    action), with both traces' action counts."""
+    return StageDivergence(
+        index=index, kind=(ref or cand).action.kind,
+        reference_accepted=None if ref is None else ref.accepted,
+        candidate_accepted=None if cand is None else cand.accepted,
+        reference_held=None if ref is None else ref.held_object_id,
+        candidate_held=None if cand is None else cand.held_object_id,
+        reference_detail=None if ref is None else ref.detail,
+        candidate_detail=None if cand is None else cand.detail,
+        reference_action_count=len(reference.actions), candidate_action_count=len(candidate.actions))
 
 
 _EPISODE_FIELDS = ("scenario", "seed", "variation_cm")
@@ -819,11 +993,68 @@ def _state_row(label: str, state: StateComparison, ref_accepted: bool | None, ca
             f"| {accepted} | {held} |")
 
 
+def _without_label(message: str, state: str) -> str:
+    """A violation message without its leading snapshot label (``initial:`` or
+    ``initial <object>:``, ``action 3:`` ...), for lines that name the
+    snapshot themselves."""
+    return message[len(state):].lstrip(": ")
+
+
+def _detail_text(detail: str | None) -> str:
+    return "none (not issued)" if detail is None else json.dumps(detail)
+
+
+def _stage_divergence_lines(divergence: StageDivergence | None) -> list[str]:
+    """The lines that open the report when the traces' stages diverged: the
+    first differing action index with how the stages differ, and both
+    backends' ``detail`` strings for that action.  Nothing when they do not."""
+    if divergence is None:
+        return []
+    reasons: list[str] = []
+    if divergence.reference_accepted is None or divergence.candidate_accepted is None:
+        reasons.append("issued in candidate only" if divergence.reference_accepted is None
+                       else "issued in reference only")
+    else:
+        if divergence.reference_accepted != divergence.candidate_accepted:
+            reasons.append(f"accepted reference={divergence.reference_accepted}, "
+                           f"candidate={divergence.candidate_accepted}")
+        if divergence.reference_held != divergence.candidate_held:
+            reasons.append(f"held reference={divergence.reference_held!r}, candidate={divergence.candidate_held!r}")
+    index = divergence.index
+    counts = (f"(reference {divergence.reference_action_count} actions, "
+              f"candidate {divergence.candidate_action_count} actions)")
+    return [
+        f"stage divergence: first differing action index {index} ({divergence.kind}): {'; '.join(reasons)} {counts}",
+        f"stage divergence: action {index} detail reference={_detail_text(divergence.reference_detail)} "
+        f"candidate={_detail_text(divergence.candidate_detail)}",
+    ]
+
+
+def _initial_difference_line(report: ParityReport) -> str | None:
+    """The line reporting a differing initial state (``None`` when the initial
+    snapshots agree within the tolerances).  It is informational: backends
+    legitimately start differently, so the initial state is never gated."""
+    if not report.initial_divergences:
+        return None
+    described = "; ".join(_without_label(divergence.message, divergence.state)
+                          for divergence in report.initial_divergences)
+    return f"initial state differs between backends (not gated): {described}"
+
+
 def format_report(report: ParityReport) -> str:
-    """The parity report as a markdown document (tables plus the violation list)."""
+    """The parity report as a markdown document (tables plus the violation list).
+
+    A stage divergence (one trace stopped early, or an action's accepted flag
+    or held object differs) opens the document -- the first differing action
+    index and both backends' ``detail`` strings come first, because every
+    later row follows from that action -- followed by the header, the
+    informational lines (differing action lists; a differing initial state,
+    reported but not gated), the tables, and the violations.
+    """
     tol = report.tolerances
     final = report.final
-    lines = [
+    lines = _stage_divergence_lines(report.first_stage_divergence)
+    lines += [
         f"parity: scenario={report.scenario} seed={report.seed} reference={report.reference} "
         f"candidate={report.candidate}",
         f"tolerances (characterization, not the task oracle): object XY {tol.object_xy_cm} cm, "
@@ -835,6 +1066,9 @@ def format_report(report: ParityReport) -> str:
         lines.append(f"warning: the traces issued different actions (informational, not gated); first difference at "
                      f"action {difference.index}: reference {_action_text(difference.reference)}, "
                      f"candidate {_action_text(difference.candidate)}")
+    initial_line = _initial_difference_line(report)
+    if initial_line is not None:
+        lines.append(initial_line)
     lines += [
         "",
         "| step | max object XY (cm) | max object Z (cm) | max object angle (deg) | EE position (cm) "
@@ -864,6 +1098,8 @@ def format_report(report: ParityReport) -> str:
         frames = f"not comparable ({report.captures[0]} reference / {report.captures[1]} candidate captures)"
     else:
         frames = f"{'identical' if report.frame_hashes_identical else 'different'} ({report.frames_compared} compared)"
+        if report.captures[0] != report.captures[1]:
+            frames += f"; capture count mismatch ({report.captures[0]} reference / {report.captures[1]} candidate)"
     lines.append(f"| frame hashes (informational) | {frames} | | |")
     lines.append("")
     if report.violations:
@@ -885,10 +1121,23 @@ def _action_to_dict(action: Action) -> dict[str, Any]:
     return {name: getattr(action, name) for name in _ACTION_FIELDS if getattr(action, name) is not None}
 
 
-def _action_from_dict(data: dict[str, Any]) -> Action:
+def _action_from_dict(data: Any, *, context: str = "action") -> Action:
+    if not isinstance(data, dict):
+        raise ValueError(f"invalid parity trace: expected object at {context}, got {type(data).__name__}")
+    kind = _req(data, "kind", context)
+    coords: dict[str, float | None] = {}
+    for coord in ("x_cm", "y_cm", "z_cm"):
+        raw = data.get(coord)
+        if raw is not None:
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+                raise ValueError(f"invalid parity trace: {context}.{coord} must be a finite number, got {raw!r}")
+            coords[coord] = float(raw)
+        else:
+            coords[coord] = None
     goal = data.get("goal_xy_cm")
-    return Action(data["kind"], data.get("x_cm"), data.get("y_cm"), data.get("z_cm"), data.get("state"),
-                  data.get("object_id"), None if goal is None else _floats(goal))
+    goal_pair = None if goal is None else _req_floats(data, "goal_xy_cm", context, length=2)
+    return Action(kind, coords["x_cm"], coords["y_cm"], coords["z_cm"], data.get("state"),
+                  data.get("object_id"), goal_pair)
 
 
 def trace_to_dict(trace: Trace) -> dict[str, Any]:
@@ -936,54 +1185,224 @@ def _floats(values: Iterable[Any]) -> tuple[float, ...]:
     return tuple(float(v) for v in values)
 
 
-def _state_from_dict(data: dict[str, Any]) -> SimState:
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"invalid parity trace: non-finite JSON constant {token!r}")
+
+
+def _req(data: Any, key: str, context: str) -> Any:
+    if not isinstance(data, dict):
+        raise ValueError(f"invalid parity trace: expected object at {context}, got {type(data).__name__}")
+    if key not in data:
+        raise ValueError(f"invalid parity trace: missing required field {context}.{key!r}")
+    return data[key]
+
+
+def _req_bool(data: dict[str, Any], key: str, context: str) -> bool:
+    value = _req(data, key, context)
+    if not isinstance(value, bool):
+        raise ValueError(f"invalid parity trace: {context}.{key} must be a bool, got {type(value).__name__}")
+    return value
+
+
+def _req_finite_number(data: dict[str, Any], key: str, context: str) -> float:
+    value = _req(data, key, context)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"invalid parity trace: {context}.{key} must be a finite number, got {value!r}")
+    return float(value)
+
+
+def _req_int(data: dict[str, Any], key: str, context: str) -> int:
+    value = _req(data, key, context)
+    if type(value) is not int:
+        raise ValueError(f"invalid parity trace: {context}.{key} must be an int, got {value!r}")
+    return value
+
+
+def _req_str(data: dict[str, Any], key: str, context: str) -> str:
+    value = _req(data, key, context)
+    if not isinstance(value, str):
+        raise ValueError(f"invalid parity trace: {context}.{key} must be a str, got {type(value).__name__}")
+    return value
+
+
+def _req_floats(data: dict[str, Any], key: str, context: str, *, length: int | None = None) -> tuple[float, ...]:
+    value = _req(data, key, context)
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"invalid parity trace: {context}.{key} must be a sequence, got {type(value).__name__}")
+    if length is not None and len(value) != length:
+        raise ValueError(f"invalid parity trace: {context}.{key} must have length {length}, got {len(value)}")
+    result: list[float] = []
+    for idx, item in enumerate(value):
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
+            raise ValueError(
+                f"invalid parity trace: {context}.{key}[{idx}] must be a finite number, got {item!r}"
+            )
+        result.append(float(item))
+    return tuple(result)
+
+
+def _req_state_index(value: Any, state_count: int, context: str) -> int:
+    if type(value) is not int:
+        raise ValueError(
+            f"invalid parity trace: {context} must be a non-bool int state index, got {value!r}"
+        )
+    if not (0 <= value < state_count):
+        raise IndexError(
+            f"{context} state index {value} out of range [0, {state_count})"
+        )
+    return value
+
+
+def _req_xy_pair(data: dict[str, Any], key: str, context: str) -> tuple[float, float]:
+    pair = _req_floats(data, key, context, length=2)
+    return (pair[0], pair[1])
+
+
+def _state_from_dict(data: dict[str, Any], *, context: str = "state") -> SimState:
+    raw_objects = _req(data, "objects", context)
+    if not isinstance(raw_objects, (list, tuple)):
+        raise ValueError(f"invalid parity trace: {context}.objects must be a list")
     objects = tuple(
-        ObjectState(int(o["body_id"]), o["object_id"], o["color"], _floats(o["position_m"]),
-                    _floats(o["quaternion_xyzw"]), _floats(o["linear_velocity"]), _floats(o["angular_velocity"]),
-                    bool(o["held"]))
-        for o in data["objects"])
-    held_id = data["held_id"]
-    return SimState(data["backend"], data["physics_engine"], float(data["sim_time_s"]), int(data["step_count"]),
-                    _floats(data["joint_positions_rad"]), _floats(data["finger_positions"]),
-                    _floats(data["ee_position_m"]), _floats(data["ee_quaternion_xyzw"]), objects,
-                    None if held_id is None else int(held_id))
+        ObjectState(
+            _req_int(o, "body_id", f"{context}.objects[{i}]"),
+            _req(o, "object_id", f"{context}.objects[{i}]"),
+            _req(o, "color", f"{context}.objects[{i}]"),
+            _req_floats(o, "position_m", f"{context}.objects[{i}]", length=3),
+            _req_floats(o, "quaternion_xyzw", f"{context}.objects[{i}]", length=4),
+            _req_floats(o, "linear_velocity", f"{context}.objects[{i}]", length=3),
+            _req_floats(o, "angular_velocity", f"{context}.objects[{i}]", length=3),
+            _req_bool(o, "held", f"{context}.objects[{i}]"),
+        )
+        for i, o in enumerate(raw_objects))
+    held_id = _req(data, "held_id", context)
+    return SimState(
+        _req(data, "backend", context),
+        _req(data, "physics_engine", context),
+        _req_finite_number(data, "sim_time_s", context),
+        _req_int(data, "step_count", context),
+        _req_floats(data, "joint_positions_rad", context),
+        _req_floats(data, "finger_positions", context),
+        _req_floats(data, "ee_position_m", context, length=3),
+        _req_floats(data, "ee_quaternion_xyzw", context, length=4),
+        objects,
+        None if held_id is None else _req_int(data, "held_id", context),
+    )
 
 
-def _frame_from_dict(data: dict[str, Any]) -> FrameHashes:
-    return FrameHashes(tuple(int(n) for n in data["shape"]), data["rgb"], data["depth_m"], data["segmentation_ids"])
+def _frame_from_dict(data: dict[str, Any], *, context: str = "frame") -> FrameHashes:
+    raw_shape = _req(data, "shape", context)
+    if not isinstance(raw_shape, (list, tuple)):
+        raise ValueError(f"invalid parity trace: {context}.shape must be a sequence, got {type(raw_shape).__name__}")
+    shape: list[int] = []
+    for idx, dim in enumerate(raw_shape):
+        if type(dim) is not int:
+            raise ValueError(f"invalid parity trace: {context}.shape[{idx}] must be an int, got {dim!r}")
+        shape.append(dim)
+    return FrameHashes(
+        tuple(shape),
+        _req_str(data, "rgb", context),
+        _req_str(data, "depth_m", context),
+        _req_str(data, "segmentation_ids", context),
+    )
 
 
 _TRACE_KEYS = ("origin", "recorded_at", "scenario", "seed", "variation_cm", "max_actions", "environment",
                "states", "actions", "outcome", "placement", "settled", "captures")
 
 
+_OUTCOME_BOOL_FIELDS = ("success", "grasped", "released", "placed", "terminated")
+_PLACEMENT_BOOL_FIELDS = ("success", "released", "at_target", "on_table", "stationary")
+_PLACEMENT_XY_FIELDS = ("target_xy_cm", "actual_xy_cm")
+_PLACEMENT_NUMBER_FIELDS = ("distance_cm", "tolerance_cm")
+
+
 def _trace_from_validated(data: dict[str, Any]) -> Trace:
-    states = [_state_from_dict(item) for item in data["states"]]
+    environment = data["environment"]
+    if not isinstance(environment, dict):
+        raise ValueError(f"invalid parity trace: expected object at environment, got {type(environment).__name__}")
+    states = [_state_from_dict(item, context=f"states[{i}]") for i, item in enumerate(data["states"])]
+    state_count = len(states)
+    raw_settled = data["settled"]
+    settled_state = None if raw_settled is None else states[_req_state_index(raw_settled, state_count, "settled")]
     placement = data["placement"]
-    if placement is not None and "tolerance_cm" not in placement:
-        # Traces recorded before PlacementEvaluation grew tolerance_cm (#143)
-        # omit it; every parity recording path applies the catalog default.
-        placement = {**placement,
-                     "tolerance_cm": PlacementEvaluation.__dataclass_fields__["tolerance_cm"].default}
+    placement_obj: PlacementEvaluation | None = None
+    if placement is not None:
+        if not isinstance(placement, dict):
+            raise ValueError(f"invalid parity trace: expected object at placement, got {type(placement).__name__}")
+        if "tolerance_cm" not in placement:
+            # Traces recorded before PlacementEvaluation grew tolerance_cm (#143)
+            # omit it; every parity recording path applies the catalog default.
+            placement = {**placement,
+                         "tolerance_cm": PlacementEvaluation.__dataclass_fields__["tolerance_cm"].default}
+        placement_kwargs: dict[str, Any] = {}
+        for name in PlacementEvaluation.__dataclass_fields__:
+            if name in _PLACEMENT_XY_FIELDS:
+                placement_kwargs[name] = _req_xy_pair(placement, name, "placement")
+            elif name in _PLACEMENT_BOOL_FIELDS:
+                placement_kwargs[name] = _req_bool(placement, name, "placement")
+            elif name in _PLACEMENT_NUMBER_FIELDS:
+                placement_kwargs[name] = _req_finite_number(placement, name, "placement")
+            else:
+                placement_kwargs[name] = _req(placement, name, "placement")
+        placement_obj = PlacementEvaluation(**placement_kwargs)
+    raw_outcome = data["outcome"]
+    if not isinstance(raw_outcome, dict):
+        raise ValueError(f"invalid parity trace: expected object at outcome, got {type(raw_outcome).__name__}")
+    outcome_kwargs: dict[str, Any] = {}
+    for name in OutcomeRecord.__dataclass_fields__:
+        if name in _OUTCOME_BOOL_FIELDS:
+            outcome_kwargs[name] = _req_bool(raw_outcome, name, "outcome")
+        elif name == "distance_cm":
+            raw_dist = _req(raw_outcome, name, "outcome")
+            if raw_dist is not None:
+                if (isinstance(raw_dist, bool) or not isinstance(raw_dist, (int, float))
+                        or not math.isfinite(raw_dist)):
+                    raise ValueError(
+                        f"invalid parity trace: outcome.distance_cm must be None or a finite number, got {raw_dist!r}"
+                    )
+                raw_dist = float(raw_dist)
+            outcome_kwargs[name] = raw_dist
+        else:
+            outcome_kwargs[name] = _req(raw_outcome, name, "outcome")
+    captures: list[CaptureHashes] = []
+    for i, capture in enumerate(data["captures"]):
+        capture_ctx = f"captures[{i}]"
+        raw_aux = _req(capture, "auxiliary", capture_ctx)
+        if not isinstance(raw_aux, (list, tuple)):
+            raise ValueError(
+                f"invalid parity trace: {capture_ctx}.auxiliary must be a sequence, got {type(raw_aux).__name__}"
+            )
+        captures.append(CaptureHashes(
+            _frame_from_dict(_req(capture, "primary", capture_ctx), context=f"{capture_ctx}.primary"),
+            tuple(_frame_from_dict(aux, context=f"{capture_ctx}.auxiliary[{j}]") for j, aux in enumerate(raw_aux)),
+        ))
+    raw_seed = data["seed"]
+    if type(raw_seed) is not int:
+        raise ValueError(f"trace.seed must be an int, got {raw_seed!r}")
     return Trace(
         schema_version=data["schema_version"], origin=data["origin"], recorded_at=data["recorded_at"],
-        scenario=data["scenario"], seed=int(data["seed"]), variation_cm=float(data["variation_cm"]),
-        max_actions=int(data["max_actions"]), environment=dict(data["environment"]), initial=states[0],
+        scenario=data["scenario"], seed=raw_seed,
+        variation_cm=_req_finite_number(data, "variation_cm", "trace"),
+        max_actions=_req_int(data, "max_actions", "trace"), environment=dict(environment), initial=states[0],
         actions=tuple(
-            ActionRecord(int(item["index"]), _action_from_dict(item["action"]), bool(item["accepted"]),
-                         item["detail"], item["held_object_id"], int(item["steps"]), float(item["sim_time_s"]),
-                         # Wall time is not stored; a trace read from disk reports none.
-                         None, states[item["before"]], states[item["after"]])
-            for item in data["actions"]),
-        outcome=OutcomeRecord(**data["outcome"]),
-        placement=None if placement is None else PlacementEvaluation(
-            *(tuple(placement[name]) if name in ("target_xy_cm", "actual_xy_cm") else placement[name]
-              for name in PlacementEvaluation.__dataclass_fields__)),
-        settled=None if data["settled"] is None else states[data["settled"]],
-        captures=tuple(
-            CaptureHashes(_frame_from_dict(capture["primary"]),
-                          tuple(_frame_from_dict(aux) for aux in capture["auxiliary"]))
-            for capture in data["captures"]))
+            ActionRecord(
+                _req_int(item, "index", f"actions[{i}]"),
+                _action_from_dict(_req(item, "action", f"actions[{i}]"), context=f"actions[{i}].action"),
+                _req_bool(item, "accepted", f"actions[{i}]"),
+                _req(item, "detail", f"actions[{i}]"),
+                _req(item, "held_object_id", f"actions[{i}]"),
+                _req_int(item, "steps", f"actions[{i}]"),
+                _req_finite_number(item, "sim_time_s", f"actions[{i}]"),
+                # Wall time is not stored; a trace read from disk reports none.
+                None,
+                states[_req_state_index(_req(item, "before", f"actions[{i}]"), state_count, f"actions[{i}].before")],
+                states[_req_state_index(_req(item, "after", f"actions[{i}]"), state_count, f"actions[{i}].after")],
+            )
+            for i, item in enumerate(data["actions"])),
+        outcome=OutcomeRecord(**outcome_kwargs),
+        placement=placement_obj,
+        settled=settled_state,
+        captures=tuple(captures))
 
 
 def trace_from_dict(data: Any) -> Trace:
@@ -999,16 +1418,25 @@ def trace_from_dict(data: Any) -> Trace:
     if not isinstance(data, dict):
         raise ValueError(f"not a parity trace: expected a JSON object, got {type(data).__name__}")
     version = data.get("schema_version")
-    if version != TRACE_SCHEMA_VERSION:
+    if type(version) is not int or version != TRACE_SCHEMA_VERSION:
         raise ValueError(f"unsupported trace schema_version {version!r}; expected {TRACE_SCHEMA_VERSION}")
     missing = [key for key in _TRACE_KEYS if key not in data]
     if missing:
         raise ValueError(f"not a parity trace: missing {', '.join(repr(key) for key in missing)}")
+    for key in ("states", "actions", "captures"):
+        if not isinstance(data[key], (list, tuple)):
+            raise ValueError(
+                f"invalid parity trace: {key!r} must be a list or tuple, got {type(data[key]).__name__}"
+            )
     if not data["states"]:
         raise ValueError("not a parity trace: 'states' is empty (states[0] is the initial state)")
     try:
         return _trace_from_validated(data)
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
+    except ValueError as exc:
+        if str(exc).startswith("invalid parity trace:"):
+            raise
+        raise ValueError(f"malformed parity trace: {type(exc).__name__}: {exc}") from exc
+    except (AttributeError, KeyError, IndexError, TypeError) as exc:
         raise ValueError(f"malformed parity trace: {type(exc).__name__}: {exc}") from exc
 
 
@@ -1031,15 +1459,15 @@ def _json_text(value: Any, indent: int = 0) -> str:
     pad = " " * indent
     if isinstance(value, dict):
         if _flat_dict(value):
-            return json.dumps(value)
+            return json.dumps(value, allow_nan=False)
         items = [f"{pad} {json.dumps(key)}: {_json_text(item, indent + 1)}" for key, item in value.items()]
         return "{\n" + ",\n".join(items) + "\n" + pad + "}"
     if isinstance(value, (list, tuple)):
         if _scalar_array(value):
-            return json.dumps(value)
+            return json.dumps(value, allow_nan=False)
         items = [f"{pad} {_json_text(item, indent + 1)}" for item in value]
         return "[\n" + ",\n".join(items) + "\n" + pad + "]"
-    return json.dumps(value)
+    return json.dumps(value, allow_nan=False)
 
 
 def write_trace(trace: Trace, path: str | Path) -> None:
@@ -1049,7 +1477,9 @@ def write_trace(trace: Trace, path: str | Path) -> None:
 
 def read_trace(path: str | Path) -> Trace:
     """Read a trace written by :func:`write_trace`."""
-    return trace_from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+    return trace_from_dict(
+        json.loads(Path(path).read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+    )
 
 
 def fixture_name(scenario: str, seed: int) -> str:
@@ -1070,7 +1500,7 @@ def _sim_factory(backend: str | None, engine: str | None) -> tuple[str, Callable
     if resolved != "coppeliasim":
         raise ValueError("--engine applies to --sim-backend coppeliasim only")
     current = coppelia_settings()
-    settings = CoppeliaSettings(host=current.host, port=current.port, engine=engine)
+    settings = replace(current, engine=engine)
     return resolved, sim_factory_for(resolved, settings)
 
 

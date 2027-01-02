@@ -14,10 +14,14 @@ is sound only under the sim's single-grasp-constraint invariant in ``sim.py``.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import math
+import numbers
 
-from .constants import WORKSPACE_ORIGIN_M
+import numpy as np
+
+from .constants import WORKSPACE_HEIGHT_CM, WORKSPACE_ORIGIN_M, WORKSPACE_WIDTH_CM
 
 
 # Default XY window of the strict (harness done-claim) level; created by
@@ -45,6 +49,19 @@ class PlacementVerification:
     tolerance_cm: float = STRICT_PLACEMENT_TOLERANCE_CM
 
 
+def _require_non_negative_finite(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    return float(value)
+
+
+def grasp_constraint_active(sim) -> bool:
+    """Return whether ``sim`` currently holds an active grasp constraint."""
+    if hasattr(sim, "grasp_constraint_active"):
+        return bool(sim.grasp_constraint_active)
+    return getattr(sim, "_grasp_constraint", None) is not None
+
+
 def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *, level: str = "strict",
                      tolerance_cm: float | None = None, height_tolerance_cm: float = 1.5,
                      max_linear_speed_m_s: float = 0.03,
@@ -69,48 +86,97 @@ def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *, 
     """
     if level not in _LEVEL_TOLERANCES_CM:
         raise ValueError(f"unknown placement level: {level!r}")
+    is_valid_container = (
+        not isinstance(target_xy_cm, (str, bytes))
+        and (
+            (isinstance(target_xy_cm, np.ndarray) and target_xy_cm.ndim == 1)
+            or (isinstance(target_xy_cm, Sequence) and not isinstance(target_xy_cm, np.ndarray))
+        )
+        and len(target_xy_cm) == 2
+    )
+    if not is_valid_container or any(
+        isinstance(coord, (bool, np.bool_))
+        or not isinstance(coord, numbers.Real)
+        or not math.isfinite(float(coord))
+        for coord in target_xy_cm
+    ):
+        raise ValueError(f"target_xy_cm must be a pair of finite numbers, got {target_xy_cm!r}")
     resolved_tolerance_cm = _LEVEL_TOLERANCES_CM[level] if tolerance_cm is None else tolerance_cm
-    if resolved_tolerance_cm < 0:
-        raise ValueError("tolerance_cm must be non-negative")
-    if height_tolerance_cm < 0:
-        raise ValueError("height_tolerance_cm must be non-negative")
-    if settle_steps < 0:
-        raise ValueError("settle_steps must be non-negative")
+    resolved_tolerance_cm = _require_non_negative_finite("tolerance_cm", resolved_tolerance_cm)
+    height_tolerance_cm = _require_non_negative_finite("height_tolerance_cm", height_tolerance_cm)
+    max_linear_speed_m_s = _require_non_negative_finite("max_linear_speed_m_s", max_linear_speed_m_s)
+    max_angular_speed_rad_s = _require_non_negative_finite("max_angular_speed_rad_s", max_angular_speed_rad_s)
+    if isinstance(settle_steps, bool) or not isinstance(settle_steps, int) or settle_steps < 0:
+        raise ValueError(f"settle_steps must be a non-negative integer, got {settle_steps!r}")
     obj = next((item for item in sim.objects if item.object_id == object_id), None)
     if obj is None:
         raise ValueError(f"unknown object_id: {object_id!r}")
-    p = sim.p
+    p = getattr(sim, "p", None)
     step = getattr(sim, "_step", None)
     if step is not None:
-        # TableSim: step through its clock so the settle is counted in
+        # Step through the simulator's clock so the settle is counted in
         # read_state().step_count / sim_time_s; only the arm reset may bypass it.
         step(settle_steps)
-    else:  # stub sims without _step: step the backend directly, if it can step
+    elif settle_steps > 0:  # stub sims without _step: step the backend directly, if it can step
         step_simulation = getattr(p, "stepSimulation", None)
         if step_simulation is not None:
             for _ in range(settle_steps):
                 step_simulation(physicsClientId=sim.client)
         # else: no stepping surface at all -- skip the settle (snapshot), so a
         # stub sim that worked before the settle existed does not crash (#141).
-    pos, _ = p.getBasePositionAndOrientation(obj.body_id, physicsClientId=sim.client)
-    linear, angular = p.getBaseVelocity(obj.body_id, physicsClientId=sim.client)
-    actual_xy_cm = ((pos[0] - WORKSPACE_ORIGIN_M[0]) * 100, (pos[1] - WORKSPACE_ORIGIN_M[1]) * 100)
-    distance_cm = math.hypot(actual_xy_cm[0] - target_xy_cm[0], actual_xy_cm[1] - target_xy_cm[1])
-    released = sim.held is None and sim._grasp_constraint is None
+    get_pose = getattr(sim, "get_body_pose", None)
+    if callable(get_pose):
+        pos, _ = get_pose(obj.body_id)
+    else:
+        pos, _ = p.getBasePositionAndOrientation(obj.body_id, physicsClientId=sim.client)
+    get_velocity = getattr(sim, "get_body_velocity", None)
+    if callable(get_velocity):
+        linear, angular = get_velocity(obj.body_id)
+    else:
+        linear, angular = p.getBaseVelocity(obj.body_id, physicsClientId=sim.client)
+    origin_m = getattr(sim, "workspace_origin_m", WORKSPACE_ORIGIN_M)
+    width_cm = getattr(sim, "width_cm", WORKSPACE_WIDTH_CM)
+    height_cm = getattr(sim, "height_cm", WORKSPACE_HEIGHT_CM)
+    actual_xy_cm = ((pos[0] - origin_m[0]) * 100, (pos[1] - origin_m[1]) * 100)
+    pose_vel_finite = (
+        all(math.isfinite(v) for v in pos)
+        and all(math.isfinite(v) for v in linear)
+        and all(math.isfinite(v) for v in angular)
+        and all(math.isfinite(v) for v in actual_xy_cm)
+    )
+    distance_cm = math.hypot(
+        actual_xy_cm[0] - float(target_xy_cm[0]),
+        actual_xy_cm[1] - float(target_xy_cm[1]),
+    )
+    constraint_active = grasp_constraint_active(sim)
+    released = sim.held is None and not constraint_active
     at_target = distance_cm <= resolved_tolerance_cm
-    try:
-        aabb_min, _aabb_max = p.getAABB(obj.body_id, -1, physicsClientId=sim.client)
+    get_aabb = getattr(sim, "get_body_aabb", None)
+    p_get_aabb = getattr(p, "getAABB", None) if p is not None else None
+    if callable(get_aabb):
+        aabb_min, _aabb_max = get_aabb(obj.body_id)
+        pose_vel_finite = pose_vel_finite and all(math.isfinite(v) for v in aabb_min)
         on_table = abs((aabb_min[2] - sim.table_z) * 100) <= height_tolerance_cm
-    except AttributeError:
-        # Stub sims without getAABB: fall back to upright centre-z. Only the
-        # missing-capability error degrades (#143); a real backend error
-        # propagates instead of silently judging on_table by this formula.
+    elif callable(p_get_aabb):
+        try:
+            aabb_min, _aabb_max = p_get_aabb(obj.body_id, -1, physicsClientId=sim.client)
+            pose_vel_finite = pose_vel_finite and all(math.isfinite(v) for v in aabb_min)
+            on_table = abs((aabb_min[2] - sim.table_z) * 100) <= height_tolerance_cm
+        except AttributeError:
+            # Legacy stub physics exposing a raising getAABB stub: fall back to upright centre-z.
+            on_table = abs(pos[2] - (sim.table_z + obj.height_cm / 200)) * 100 <= height_tolerance_cm
+    else:
+        # Stub sims without get_body_aabb/getAABB: fall back to upright centre-z.
         on_table = abs(pos[2] - (sim.table_z + obj.height_cm / 200)) * 100 <= height_tolerance_cm
+    in_workspace_xy = 0.0 <= actual_xy_cm[0] <= width_cm and 0.0 <= actual_xy_cm[1] <= height_cm
+    on_table = on_table and in_workspace_xy
     stationary = (math.sqrt(sum(v * v for v in linear)) <= max_linear_speed_m_s and
                   math.sqrt(sum(v * v for v in angular)) <= max_angular_speed_rad_s)
-    success = released and at_target and on_table and stationary
+    success = released and at_target and on_table and stationary and pose_vel_finite
     failed = [name for name, passed in (("released", released), ("at target", at_target),
               ("on table", on_table), ("stationary", stationary)) if not passed]
+    if not pose_vel_finite:
+        failed.insert(0, "non-finite pose/velocity")
     detail = "placement verified" if success else "placement failed: " + ", ".join(failed)
     return PlacementVerification(success, released, at_target, on_table, stationary, distance_cm, detail,
                                  actual_xy_cm, level, resolved_tolerance_cm)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -91,7 +92,7 @@ def run(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the RoboArm simulation and modular agentic harness")
     parser.add_argument("task", nargs="?", default="pick up the blue cube and place it near x=54 cm, y=8 cm")
-    parser.add_argument("--gui", action="store_true", help="show the PyBullet 3D workspace window")
+    parser.add_argument("--gui", action="store_true", help="show the simulator 3D workspace window")
     parser.add_argument("--max-turns", type=int, default=24)
     parser.add_argument("--scenario", choices=scenario_names(), default="two_object_sort")
     parser.add_argument("--seed", type=int, default=0)
@@ -122,6 +123,8 @@ def main() -> None:
     if args.evaluate_catalog:
         if args.model:
             parser.error("--evaluate-catalog is offline; omit --model")
+        if args.gui:
+            print("warning: --gui is ignored for --evaluate-catalog (catalog runs are headless)", file=sys.stderr)
         if args.artifact_dir is not None and not args.disable_run_artifacts:
             print("warning: --artifact-dir is ignored for --evaluate-catalog (scripted runs are not logged)")
         outcomes = run_catalog(seed=args.seed, variation_cm=args.variation_cm, max_tasks=args.max_tasks,
@@ -134,6 +137,8 @@ def main() -> None:
         passed = sum(item.success for item in outcomes)
         print(f"summary: {passed}/{len(outcomes)} successful")
         return
+    if args.max_tasks is not None:
+        print("warning: --max-tasks is only used with --evaluate-catalog; ignoring --max-tasks", file=sys.stderr)
     run(
         args.task,
         gui=args.gui,

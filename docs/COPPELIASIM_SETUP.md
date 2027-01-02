@@ -18,7 +18,7 @@ separate baseline, not a delta against PyBullet results; see
 
 | Verified on 2027-01-02 in this sandbox (Debian 13, x86_64, no root) | Not verified here |
 | --- | --- |
-| Version matrix below; offscreen `-h` launch; ZeroMQ connect and stepping; RGB, depth and coded-handle capture; engine switch between MuJoCo and Bullet; IK moves; grasp, carry and release; perspective camera calibration against the PyBullet camera matrices (scorecard row 6b); the backend module (`src/backend/roboarm/coppelia_sim.py`): the opt-in live module, scripted evaluation through `sim_factory_for("coppeliasim")` under both engines, `simulator_version` read back as `4.10.0 rev0`, and a scene object count that is unchanged across episodes. | Other operating systems or builds; GUI start; `-H`; auto-run/quit flags; the ODE and Newton engines; POV-Ray and OpenGL3 renderers; the CLI and the model-in-the-loop harness on Coppelia (`harness.run_episode`, which the CLI wraps). |
+| Version matrix below; offscreen `-h` launch; ZeroMQ connect and stepping; RGB, depth and coded-handle capture; engine switch between MuJoCo and Bullet; IK moves; grasp, carry and release; perspective camera calibration against the PyBullet camera matrices (scorecard row 6b); the backend module (`src/backend/roboarm/backends/coppelia/sim.py`, shim `src/backend/roboarm/coppelia_sim.py`): the opt-in live module, scripted evaluation through `sim_factory_for("coppeliasim")` under both engines, `simulator_version` read back as `4.10.0 rev0`, and a scene object count that is unchanged across episodes. | Other operating systems or builds; GUI start; `-H`; auto-run/quit flags; the ODE and Newton engines; POV-Ray and OpenGL3 renderers; model-in-the-loop runs on Coppelia (`harness.run_episode`, which the CLI's `--model` path and `roboarm.harness` wrap); the scripted CLI command under "Verify the backend" runs through the verified `sim_factory_for("coppeliasim")` evaluation seam. |
 
 Treat everything in the right-hand column as unverified until you have run it
 yourself. Labels: **[verified]** = exercised in this sandbox on 2027-01-02,
@@ -63,7 +63,7 @@ installed at the versioned path.
 ## Install the Python client
 
 ```sh
-.venv/bin/pip install -r requirements-coppelia.txt
+.venv/bin/pip install -r requirements-coppelia.txt  # includes requirements-common.txt (numpy); no PyBullet required
 .venv/bin/python -c "from coppeliasim_zmqremoteapi_client import RemoteAPIClient"
 ```
 
@@ -114,6 +114,36 @@ echo $! > $PIDFILE
 Never attach the backend to a CoppeliaSim instance that holds a scene you
 care about: the backend builds and removes scene objects in the running
 application.
+
+The offscreen application can stop answering the remote API after a long
+run (its TCP port stays open; see the troubleshooting table). When that
+happens, stop the process by the recorded id and relaunch it with the same
+command, wait for the port, then rerun the interrupted command; nothing in
+the repository needs to change.
+
+### Headless Linux with Xvfb + software OpenGL (when Qt `offscreen` returns blank vision frames)
+
+On minimal Linux containers where `QT_QPA_PLATFORM=offscreen` opens ZMQ port
+`23000` but returns all-zero vision-sensor images (no offscreen GLX context),
+install `xvfb` and Qt5 XCB/OpenGL runtime libraries (`libxkbcommon-x11-0`,
+`libxcb-cursor0`, `libxcb-xinerama0`, `libxcb-icccm4`, `libxcb-image0`,
+`libxcb-keysyms1`, `libxcb-render-util0`, `libxcb-shape0`, `libglu1-mesa`) and
+run under `xvfb-run` with software OpenGL:
+
+```sh
+LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x1024x24"   "$CS/coppeliaSim.sh" -h
+```
+
+**Operational notes (verified 2027-01-02):**
+- **Stale Qt IPC lock after `kill -9`:** if a hung `coppeliaSim` process is
+  force-killed and the next launch exits immediately with
+  `CoppeliaSim: another instance is already running, exiting.`, remove stale
+  Qt shared-memory lock files (`rm -f /tmp/qipc_*coppeliaSim*`) before
+  restarting.
+- **Restart between long campaigns:** during back-to-back 21-episode runs
+  (`~473 s` Bullet + `~542 s` MuJoCo under software OpenGL), the ZMQ plugin
+  can stop answering after ~10–15 minutes of continuous stepping. Restart the
+  headless process cleanly between multi-track campaigns.
 
 ## Check the remote API port [verified]
 
@@ -202,7 +232,10 @@ The engine is chosen per run through an environment variable that the wiring
 | `ROBOARM_COPPELIA_ENGINE` | `mujoco`, `bullet` (case-insensitive; normalised to lower-case) | `mujoco` |
 | `ROBOARM_COPPELIA_HOST` | host name | `127.0.0.1` |
 | `ROBOARM_COPPELIA_PORT` | TCP port | `23000` |
+| `ROBOARM_COPPELIA_AUTO_LAUNCH` | `true`/`false` (`1`/`0`, `yes`/`no`, `on`/`off`) — spawn headless CoppeliaSim when loopback port is closed and stop only that spawned process on `close()` | `false` |
+| `ROBOARM_COPPELIA_BIN` | Optional explicit path to `coppeliaSim.sh` or `coppeliaSim` used when `ROBOARM_COPPELIA_AUTO_LAUNCH=true` | empty (auto-discover on `PATH` / `/opt/CoppeliaSim*`) |
 | `ROBOARM_COPPELIA_TEST` | `1` enables the live tests | unset |
+| `ROBOARM_COPPELIA_PANDA_MODEL` | path to `FrankaEmikaPanda.ttm` | unset: `models/robots/non-mobile/FrankaEmikaPanda.ttm` under the application path |
 
 Only MuJoCo and Bullet were exercised on 2027-01-02 and only those two are
 accepted: `ode` and `newton` (ADR 0001 decision 4 lists them as available
@@ -226,15 +259,16 @@ the backend does not implement them). The name is matched case-insensitively
 on both paths: `roboarm.settings` lower-cases `ROBOARM_COPPELIA_ENGINE`, and
 `CoppeliaTableSim(engine=...)` accepts either case and keeps the lower-case
 name, which it reports back as `physics_engine` (`"mujoco"` or `"bullet"`;
-`TableSim` reports `"Bullet"`, so consumers comparing engines should fold
-case). Every report and manifest records the engine next to the simulator
+`TableSim` reports `"bullet"`, matching lower-case convention). Every report and manifest records the engine next to the simulator
 and the remote API client version (`sim_backend`, `physics_engine`,
 `remote_api_version`). `simulator_version` is the installed `pybullet`
-version on the default path; on CoppeliaSim the static metadata stays `null`
+version on the default path; on CoppeliaSim the static pre-connect metadata starts as `null`
 and a constructed `CoppeliaTableSim` declares the application version it read
 (`sim.getInt32Param(sim.intparam_program_version)` with
 `intparam_program_revision`), for example `4.10.0 rev0`, which the harness
-then records.
+(`RunLogger.record_simulator`), the scripted evaluation report
+(`benchmarks.evaluation.evaluate_matrix`) and the parity traces record into
+their JSON (since PR #11; the report header prints it as `version=4.10.0 rev0`).
 
 ## Grasp and release order [verified live 2027-01-02]
 
@@ -316,7 +350,8 @@ not part of the bundle.
 | Changing the engine has no effect | The engine parameter is set while the simulation runs, or the value is wrong. | Set `sim.setInt32Param(sim.intparam_dynamic_engine, eng)` while stopped and confirm with `sim.getInt32Param(sim.intparam_dynamic_engine)` (`4` = MuJoCo, `0` = Bullet). |
 | `sim.step()` returns at once and simulation time does not advance | Stepping is not enabled or the simulation is stopped or paused; `sim.step()` is a no-op then. | Call `sim.setStepping(True)` before `sim.startSimulation()`, and pair it with `sim.setStepping(False)` later because the setting is a per-client counter. |
 | The version integer is `41000`, not `40100` | The measured value on this build is `41000`; the research digest derived `40100` from the header macro and did not observe it. | Decode `41000` as 4.10.0 and `intparam_program_revision` `0` as revision 0. |
-| Episodes are slow | Each `sim.step()` is a remote call: about 6.5 ms in an empty scene and about 11 ms with the robot and a dynamic scene, so a six-action episode takes roughly 25-30 s of wall time against 0.35 s on PyBullet. | Expected for the spike; nothing is broken. Batch reads where possible and keep the application local. |
+| Episodes are slow | Each `sim.step()` is a remote call: about 6.5 ms in an empty scene and 11-13 ms with the robot and a dynamic scene (measured 2027-01-02: 80-90 steps/s). The arm also needs more simulation than PyBullet: the first move from the home pose takes 1.50 s against 0.75 s, and a lateral move while holding an object is executed as an in-place lift plus the transport (1.50-3.0 s against 0.75 s). Measured 2027-01-02 on master `360d394`: a six-action episode takes about 17 s of wall time as a replay (14-21 s) and about 20 s with perception in the scripted catalog, against 0.40 s on PyBullet. | Expected; nothing is broken. Batch reads where possible and keep the application local. |
+| The port stays open but the API stops answering after a long run | Observed on 2027-01-02 after 5-15 minutes of continuous stepping (three times in the first run; once after 33 replays in the re-run): `sim.step()` fails with `the app at 127.0.0.1:23000 did not answer (Again: Resource temporarily unavailable)`. The TCP listener stays up, so a port probe still passes. | Probe the API, not just the port, before each long run; restart the application (stop it by the recorded id, relaunch, wait for the port) and run the interrupted command again. Restarting before each catalog-length run avoided the problem in the re-run. The scripted evaluators write nothing for an episode that fails this way. |
 | Remote errors arrive as plain `Exception` with server text, for example `Object does not exist. (in function 'sim.getObject')` | The client raises the Lua error string unchanged. | Treat it as a simulator error; check that every handle was created while stopped and still exists. |
 | The GUI cannot start for lack of `libxkbcommon-x11` | The default `xcb` Qt platform needs that library, which was not installable without root in this sandbox. | Use `QT_QPA_PLATFORM=offscreen ./coppeliaSim.sh -h`. |
 | `-H` is rejected | No `libcoppeliaSimHeadless.so` in this build. | Use `-h` with the offscreen platform. |

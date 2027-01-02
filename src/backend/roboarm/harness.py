@@ -30,7 +30,7 @@ from .critics import (
     held_id_from_diagnostic,
     held_object_cm_from_diagnostic,
 )
-from .intent import PROMPT_VERSION, choose_actions
+from .intent import InvalidModelActionError, PROMPT_VERSION, choose_actions
 from .perception import perceive
 from .perception_v2 import (
     ObservationV2,
@@ -56,9 +56,9 @@ from .settings import (
 # default is resolved at call time through ``roboarm.backends``), but the
 # suite patches ``harness.TableSim.from_scenario`` and the spec keeps it as
 # the PyBullet module global (design spec sections 3.7 and 7.10).
-from .sim import TableSim, _rehearsal_base_verdict, _unsupported_rehearsal_verdict
+from .backends.common import _rehearsal_base_verdict, _unsupported_rehearsal_verdict
 from .types import ActionResult
-from .verification import STRICT_PLACEMENT_TOLERANCE_CM, verify_placement
+from .verification import STRICT_PLACEMENT_TOLERANCE_CM, grasp_constraint_active, verify_placement
 
 # Cap recorded diagnostic contact points so a dense contact patch cannot
 # bloat run artifacts; ``contact_points_truncated`` flags any capping.
@@ -72,7 +72,7 @@ class _Tee:
     episode -- the harness's logging invariant) and flushes per write so
     the file is live-readable mid-episode, like ``events.jsonl``; the
     caller's stream keeps plain-print semantics, including propagating
-    its errors. ``console.log`` is unsanitized verbatim stdout by design
+    its errors. ``console.log`` is sanitized before writing
     (scope: Python stdout only -- stderr and native PyBullet output are
     not captured); file-first ordering means the artifact copy survives
     a broken-pipe caller stdout. ``fileno`` is deliberately not
@@ -85,7 +85,9 @@ class _Tee:
     def write(self, text):
         for stream in self._streams[1:]:  # artifact file(s)
             try:
-                stream.write(text)
+                from .run_logging.sanitize import sanitize as _sanitize_log
+                safe_text = _sanitize_log(text) if isinstance(text, str) else text
+                stream.write(safe_text)
                 stream.flush()
             except Exception:
                 pass
@@ -108,12 +110,13 @@ class _Tee:
         return getattr(self._streams[0], "encoding", None)
 
 
-def _workspace_pose(pos_m, table_z_m: float) -> dict:
+def _workspace_pose(pos_m, table_z_m: float, origin_m=None) -> dict:
+    origin = WORKSPACE_ORIGIN_M if origin_m is None else origin_m
     x, y, z = float(pos_m[0]), float(pos_m[1]), float(pos_m[2])
     return {
         "world_m": [x, y, z],
-        "workspace_cm": [round((x - WORKSPACE_ORIGIN_M[0]) * 100, 3),
-                         round((y - WORKSPACE_ORIGIN_M[1]) * 100, 3)],
+        "workspace_cm": [round((x - origin[0]) * 100, 3),
+                         round((y - origin[1]) * 100, 3)],
         "z_above_table_cm": round((z - table_z_m) * 100, 3),
     }
 
@@ -287,6 +290,8 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
     except (TypeError, ValueError):
         table_z = TABLE_Z_M
     gt["table_z_m"] = table_z
+    raw_origin = getattr(sim, "workspace_origin_m", WORKSPACE_ORIGIN_M)
+    origin_m = WORKSPACE_ORIGIN_M if raw_origin is None else raw_origin
 
     def plain_action(action):
         if action is None:
@@ -301,7 +306,7 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
         try:
             x, y, z = (float(commanded_action.x_cm), float(commanded_action.y_cm),
                        float(commanded_action.z_cm))
-            target_m = [WORKSPACE_ORIGIN_M[0] + x / 100, WORKSPACE_ORIGIN_M[1] + y / 100, table_z + z / 100 - 0.02]
+            target_m = [origin_m[0] + x / 100, origin_m[1] + y / 100, table_z + z / 100 - 0.02]
             commanded_move = {"workspace_cm": [x, y], "z_cm": z, "ee_target_world_m": target_m}
             commanded["move_target"] = commanded_move
             commanded["commanded_orientation_euler_rad"] = [math.pi, 0.0, 0.0]
@@ -319,7 +324,7 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
 
     def link_pose(link: int) -> dict:
         state = p.getLinkState(robot, link, computeForwardKinematics=True, physicsClientId=client)
-        pose = _workspace_pose(state[4], table_z)
+        pose = _workspace_pose(state[4], table_z, origin_m)
         pose["link"] = int(link)
         return pose
 
@@ -359,10 +364,10 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
         return {
             "min_world_m": [round(v, 6) for v in mn],
             "max_world_m": [round(v, 6) for v in mx],
-            "min_workspace_cm": [round((mn[0] - WORKSPACE_ORIGIN_M[0]) * 100, 3),
-                                 round((mn[1] - WORKSPACE_ORIGIN_M[1]) * 100, 3)],
-            "max_workspace_cm": [round((mx[0] - WORKSPACE_ORIGIN_M[0]) * 100, 3),
-                                 round((mx[1] - WORKSPACE_ORIGIN_M[1]) * 100, 3)],
+            "min_workspace_cm": [round((mn[0] - origin_m[0]) * 100, 3),
+                                 round((mn[1] - origin_m[1]) * 100, 3)],
+            "max_workspace_cm": [round((mx[0] - origin_m[0]) * 100, 3),
+                                 round((mx[1] - origin_m[1]) * 100, 3)],
             "min_z_above_table_cm": round((mn[2] - table_z) * 100, 3),
             "max_z_above_table_cm": round((mx[2] - table_z) * 100, 3),
             "top_z_above_table_cm": round((mx[2] - table_z) * 100, 3),
@@ -392,7 +397,7 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
                     "color": getattr(obj, "color", None),
                     "body_id": body_id,
                     "height_cm": getattr(obj, "height_cm", None),
-                    **_workspace_pose(pos, table_z),
+                    **_workspace_pose(pos, table_z, origin_m),
                     "orientation_quat_xyzw": [float(v) for v in orn] if orn is not None else None,
                 }
                 payload = aabb_or_error(entry, body_id)
@@ -443,7 +448,7 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
                 lowest = payload["min_world_m"]
                 tip_z = payload["min_z_above_table_cm"]
                 tip["lowest_point_world_m"] = lowest
-                tip["lowest_point"] = _workspace_pose(lowest, table_z)
+                tip["lowest_point"] = _workspace_pose(lowest, table_z, origin_m)
                 tip["tip_z_above_table_cm"] = tip_z
                 tip["z_above_table_cm"] = tip_z
                 tip_xy = tip["lowest_point"]["workspace_cm"]
@@ -491,7 +496,11 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
     held = getattr(sim, "held", None)
     held_object_id = getattr(held, "object_id", None) if held is not None else None
     gt["held_object_id"] = held_object_id
-    gt["grasp_constraint_active"] = getattr(sim, "_grasp_constraint", None) is not None
+    try:
+        gt["grasp_constraint_active"] = grasp_constraint_active(sim)
+    except Exception as exc:
+        gt["grasp_constraint_active"] = None
+        errors.append(f"grasp_constraint_active: {type(exc).__name__}: {exc}")
 
     joint_positions: list[dict] = []
     for link in gripper_links:
@@ -570,7 +579,7 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
             if raw_pos is not None:
                 pos_list = [round(float(v), 6) for v in raw_pos]
                 point_entry["contact_position_world_m"] = pos_list
-                ws = _workspace_pose(pos_list, table_z)
+                ws = _workspace_pose(pos_list, table_z, origin_m)
                 point_entry["workspace_cm"] = ws["workspace_cm"]
                 point_entry["z_above_table_cm"] = ws["z_above_table_cm"]
             contact_points.append(point_entry)
@@ -747,16 +756,17 @@ def _observation_payload(observation) -> dict:
 def _simulator_label(sim) -> str:
     """``backend/engine`` as the constructed simulator reports it.
 
-    Alternative backends declare ``backend`` and ``physics_engine``; the
-    PyBullet ``TableSim`` declares neither, so the PyBullet defaults stand
-    in (design spec section 7.11: the startup print names backend + engine).
-    Only non-empty strings count, so a stand-in without the attributes --
-    or a ``Mock``, whose every attribute exists -- still yields a real label.
+    Alternative backends declare ``backend`` and ``physics_engine``; when
+    omitted, defaults to ``pybullet/bullet`` (matching
+    ``TableSim.physics_engine``; design spec section 7.11: the startup
+    print names backend + engine). Only non-empty strings count, so a
+    stand-in without the attributes -- or a ``Mock``, whose every
+    attribute exists -- still yields a real label.
     """
     def text(name: str, default: str) -> str:
         value = getattr(sim, name, None)
         return value if isinstance(value, str) and value else default
-    return f"{text('backend', 'pybullet')}/{text('physics_engine', 'Bullet')}"
+    return f"{text('backend', 'pybullet')}/{text('physics_engine', 'bullet')}"
 
 
 def run_episode(
@@ -961,7 +971,7 @@ def run_episode(
         _console_fh = None
         try:
             _console_fh = open(Path(logger_directory) / "console.log", "w",
-                               encoding="utf-8", buffering=1)
+                               encoding="utf-8", errors="replace", buffering=1)
         except Exception as exc:
             print(f"warning: console.log disabled for {logger_directory}: {exc}")
         if _console_fh is not None:
@@ -976,6 +986,7 @@ def run_episode(
     perception_total_s = 0.0
     inference_total_s = 0.0
     simulation_total_s = 0.0
+    episode_failed = False
     try:
         # Inside the episode try (#148): a start-print failure (e.g. a
         # broken-pipe caller stdout) must run the finally below, which
@@ -1188,6 +1199,7 @@ def run_episode(
             else:
                 objects = ", ".join(
                     f"{obj.color} id={obj.segmentation_id}@({obj.x_cm:.1f},{obj.y_cm:.1f},{obj.height_cm:.1f}cm)"
+                    + ("" if getattr(obj, "depth_valid", True) else f" [depth_valid=false src={getattr(obj, 'source_frame', 'primary')}]")
                     for obj in observation.objects
                 )
             print(f"turn={turn} frame={observation.frame.frame_id} objects={objects or 'no objects'}")
@@ -1208,7 +1220,7 @@ def run_episode(
                 message = str(exc)
                 if turn not in recorded_model_turns:
                     _synthesized_model_event(turn, observation, error=message)
-                if not message.startswith("model returned an invalid action:"):
+                if not (isinstance(exc, InvalidModelActionError) or message.startswith("model returned an invalid action:")):
                     raise
                 inference_total_s += time.perf_counter() - phase
                 reject_turn(turn, None, message)
@@ -1235,7 +1247,9 @@ def run_episode(
                         force_single_next = True
                         replan = True
                         break
-                    target = next(item for item in sim.objects if item.object_id == scene.target_id)
+                    target = next((item for item in sim.objects if item.object_id == scene.target_id), None)
+                    if target is None:
+                        raise ValueError(f"unknown target_id {scene.target_id!r} in simulator objects")
                     expected_visible_id = f"body-{target.body_id}"
                     if perception_session is not None:
                         # v2 path (§7.3): resolve the S# claim scoring-side;
@@ -1266,9 +1280,22 @@ def run_episode(
                         force_single_next = True
                         replan = True
                         break
-                    distance = ((action.goal_xy_cm[0] - scene.goal_xy_cm[0]) ** 2 +
-                                (action.goal_xy_cm[1] - scene.goal_xy_cm[1]) ** 2) ** 0.5
-                    if distance > STRICT_PLACEMENT_TOLERANCE_CM:
+                    goal_xy = action.goal_xy_cm
+                    if (
+                        not isinstance(goal_xy, (tuple, list))
+                        or len(goal_xy) != 2
+                        or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in goal_xy)
+                    ):
+                        reject_turn(
+                            turn, action,
+                            f"completion claim must include a 2-element numeric goal_xy_cm; {expected_goal}",
+                        )
+                        force_single_next = True
+                        replan = True
+                        break
+                    distance = ((goal_xy[0] - scene.goal_xy_cm[0]) ** 2 +
+                                (goal_xy[1] - scene.goal_xy_cm[1]) ** 2) ** 0.5
+                    if not (math.isfinite(distance) and distance <= STRICT_PLACEMENT_TOLERANCE_CM):
                         reject_turn(
                             turn, action,
                             f"completion claim named a goal outside the task's {STRICT_PLACEMENT_TOLERANCE_CM:g} cm tolerance; {expected_goal}",
@@ -1404,6 +1431,7 @@ def run_episode(
             reason += f"; last rejected decision: {last_recovery_feedback}"
         raise RuntimeError(reason)
     except BaseException as exc:
+        episode_failed = True
         outcome_kind = (
             "max_turns_exhausted"
             if isinstance(exc, RuntimeError) and str(exc).startswith("model did not complete within")
@@ -1422,16 +1450,24 @@ def run_episode(
         raise
     finally:
         # Nested finally (#96): the console tee is restored on every exit
-        # path even if sim.close() raises (the one unguarded call here).
+        # path even if sim.close() raises.
         try:
-            if sim is not None:
-                sim.close()
             try:
-                logger.close()
-            except Exception as exc:
-                print(f"warning: run artifact close failed: {exc}")
-            if logger_directory is not None:
-                print(f"run_artifacts={logger_directory}")
+                if sim is not None:
+                    try:
+                        sim.close()
+                    except Exception as exc:
+                        if episode_failed:
+                            print(f"warning: simulator close failed during error cleanup: {exc}")
+                        else:
+                            raise
+            finally:
+                try:
+                    logger.close()
+                except Exception as exc:
+                    print(f"warning: run artifact close failed: {exc}")
+                if logger_directory is not None:
+                    print(f"run_artifacts={logger_directory}")
         finally:
             _console_stack.close()
 
@@ -1480,3 +1516,10 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def __getattr__(name: str):
+    if name == "TableSim":
+        from .backends.pybullet.sim import TableSim
+        return TableSim
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

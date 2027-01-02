@@ -138,6 +138,13 @@ _CREDENTIAL_ASSIGNMENT_RE = re.compile(
     r"|(?P<vb>\[[^\s\"',;&<>\]\)}]+\])"
     r"|(?P<vu>[^\s\"',;&<>\[\]\)}]{1,64}))"
 )
+_NEXT_ASSIGN_SEP_RE = re.compile(r"[:=]")
+_CREDENTIAL_ASSIGN_KEY_RE = re.compile(
+    r"(?P<prefix>\\?[\"']?)"
+    r"(?P<key>[A-Za-z][A-Za-z0-9_.\-~]{0,63})"
+    r"(?P<kquote>\\?[\"']?)"
+    r"\s*[:=]"
+)
 _UNQUOTED_VALUE_TAIL_RE = re.compile(r"[^\s\"',;&<>\[\]\)}]*")
 # `&` tail extension (issue #127): an unquoted `=` value cut at `&` keeps
 # leaking the tail (`password=abc&<tail>`). A following `&segment` with no
@@ -279,6 +286,36 @@ _CREDENTIAL_PATH_RE = re.compile(
 )
 
 
+# Exact allowlist of non-secret desktop/session metadata environment variables
+# whose names happen to contain hints like SESSION (e.g. XDG_SESSION_CLASS=user
+# on stock systemd desktops). Using an exact set rather than blanket prefixes
+# ensures real secrets such as XDG_API_KEY or QT_SECRET_TOKEN are still redacted.
+_NON_SECRET_ENV_NAMES = frozenset({
+    "XDG_SESSION_CLASS",
+    "XDG_SESSION_TYPE",
+    "XDG_SESSION_DESKTOP",
+    "XDG_SESSION_ID",
+    "XDG_SESSION_PATH",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SEAT",
+    "XDG_SEAT_PATH",
+    "XDG_VTNR",
+    "DESKTOP_SESSION",
+    "GDMSESSION",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DBUS_SESSION_BUS_PID",
+    "KDE_SESSION_UID",
+    "SESSION_MANAGER",
+    "SESSION_TYPE",
+    "XSESSION_ICON",
+    "CINNAMON_SESSION_ID",
+    "MATE_DESKTOP_SESSION_ID",
+    "GNOME_DESKTOP_SESSION_ID",
+    "TERM_SESSION_ID",
+    "SHELL_SESSION_ID",
+})
+
+
 def _secret_values() -> list[str]:
     # Derived at use time (issue #117), mirroring session.py: a renamed
     # settings.API_KEY_ENV with no credential hint substring (e.g.
@@ -286,16 +323,21 @@ def _secret_values() -> list[str]:
     secret_env_names = {settings.API_KEY_ENV, *_EXTRA_SECRET_ENV_NAMES}
     values: set[str] = set()
     for name, value in os.environ.items():
+        if not value or len(value) < 4:
+            continue
+        if name in secret_env_names:
+            values.add(value)
+            continue
         upper = name.upper()
-        if value and len(value) >= 4 and (
-            name in secret_env_names or any(hint in upper for hint in _SECRET_ENV_HINTS)
-        ):
+        if upper in _NON_SECRET_ENV_NAMES:
+            continue
+        if any(hint in upper for hint in _SECRET_ENV_HINTS):
             values.add(value)
     return sorted(values, key=len, reverse=True)
 
 
 def _normalize_key(key: Any) -> str:
-    return re.sub(r"[-.]", "_", str(key).lower())
+    return re.sub(r"[-.\s]", "_", str(key).lower())
 
 
 def _key_is_secret(key: Any) -> bool:
@@ -655,9 +697,25 @@ def _redact_credential_assignments(text: str) -> str:
     copied_until = 0
     cursor = 0
     while True:
-        match = _CREDENTIAL_ASSIGNMENT_RE.search(text, cursor)
-        if match is None:
+        sep_match = _NEXT_ASSIGN_SEP_RE.search(text, cursor)
+        if sep_match is None:
             break
+        # Back up past any whitespace before ':'/'=' and up to the max
+        # prefix(2) + key(64) + kquote(2) = 68 chars so no valid match
+        # ending at sep_match can be skipped.
+        sep_pos = sep_match.start()
+        scan_start = sep_pos
+        while scan_start > cursor and text[scan_start - 1].isspace():
+            scan_start -= 1
+        scan_start = max(cursor, scan_start - 68)
+        key_match = _CREDENTIAL_ASSIGN_KEY_RE.search(text, scan_start, sep_pos + 1)
+        if key_match is None:
+            cursor = sep_pos + 1
+            continue
+        match = _CREDENTIAL_ASSIGNMENT_RE.match(text, key_match.start())
+        if match is None:
+            cursor = sep_pos + 1
+            continue
         replacement, next_index = _credential_assignment_replacement(match, text)
         if replacement is None:
             # Do not consume a preserved match: an assignment nested in
@@ -932,8 +990,9 @@ def _redact_credential_path(match: re.Match) -> str:
 def redact_text(text: str) -> str:
     for secret in _secret_values():
         text = text.replace(secret, _REDACTED)
-    text = _URL_USERINFO_RE.sub(_redact_url_userinfo, text)
-    text = _redact_long_scheme_userinfo(text)
+    if "://" in text:
+        text = _URL_USERINFO_RE.sub(_redact_url_userinfo, text)
+        text = _redact_long_scheme_userinfo(text)
     text = _redact_credential_assignments(text)
     text = _AUTHORIZATION_RE.sub(_redact_authorization, text)
     text = _BEARER_RE.sub(f"Bearer {_REDACTED}", text)
@@ -1115,6 +1174,8 @@ def sanitize(
         # pre-existing generic keep preserved NaN/±Inf as floats, which
         # the recorder then emitted as non-strict JSON tokens.
         return _finite_float_or_marker(value) if isinstance(value, float) else value
+    if isinstance(value, BaseException):
+        return redact_text(str(value))
     if hasattr(value, "__dict__"):
         marker = id(value)
         if marker in _seen:

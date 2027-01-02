@@ -112,6 +112,10 @@ COPPELIA_PORT_UPPER_BOUND = 65535
 COPPELIA_ENGINE_ENV = "ROBOARM_COPPELIA_ENGINE"
 COPPELIA_ENGINE_DEFAULT = "mujoco"
 COPPELIA_ENGINES = ("mujoco", "bullet")
+COPPELIA_AUTO_LAUNCH_ENV = "ROBOARM_COPPELIA_AUTO_LAUNCH"
+COPPELIA_AUTO_LAUNCH_DEFAULT = False
+COPPELIA_BIN_ENV = "ROBOARM_COPPELIA_BIN"
+COPPELIA_BIN_DEFAULT = ""
 # Pip distribution of the ZeroMQ remote API client; its installed version is
 # the ``remote_api_version`` every simulator report records (None when the
 # optional client is not installed).
@@ -124,7 +128,7 @@ COPPELIA_CLIENT_PACKAGE = "coppeliasim-zmqremoteapi-client"
 # unchanged unless ROBOARM_PERCEPTION_MODE (or an explicit argument) says so.
 PERCEPTION_MODE_ENV = "ROBOARM_PERCEPTION_MODE"
 PERCEPTION_MODE_DEFAULT = "oracle"
-PERCEPTION_MODES = ("oracle", "fake", "recorded", "sam3", "groundingdino_box", "owl_yolo")
+PERCEPTION_MODES = ("oracle", "fake", "recorded", "sam2", "sam3", "groundingdino_box", "owl_yolo")
 # Geometry-derived grasp eligibility thresholds (§7.1, #232/#233).
 PERCEPTION_BOTTOM_MAX_CM = 3.5
 PERCEPTION_MIN_THICKNESS_CM = 2.0
@@ -281,10 +285,13 @@ class CoppeliaSettings:
     host: str = COPPELIA_HOST_DEFAULT
     port: int = COPPELIA_PORT_DEFAULT
     engine: str = COPPELIA_ENGINE_DEFAULT
+    auto_launch: bool = COPPELIA_AUTO_LAUNCH_DEFAULT
+    coppelia_bin: str = COPPELIA_BIN_DEFAULT
 
     def __post_init__(self) -> None:
         if not isinstance(self.host, str) or not self.host.strip():
             raise ValueError(f"coppelia host must be a non-empty string, got {self.host!r}")
+        object.__setattr__(self, "host", self.host.strip())
         port = self.port
         if isinstance(port, bool) or not isinstance(port, int):
             raise ValueError(f"coppelia port must be an integer, got {self.port!r}")
@@ -293,10 +300,15 @@ class CoppeliaSettings:
                 f"coppelia port must be between 1 and {COPPELIA_PORT_UPPER_BOUND}, got {port!r}")
         # Case-insensitive: the value is normalised to the canonical
         # lower-case name, whichever spelling the caller or the environment used.
-        engine = self.engine.lower() if isinstance(self.engine, str) else self.engine
+        engine = self.engine.strip().lower() if isinstance(self.engine, str) else self.engine
         if engine not in COPPELIA_ENGINES:
             raise ValueError(f"coppelia engine must be one of {COPPELIA_ENGINES}, got {self.engine!r}")
         object.__setattr__(self, "engine", engine)
+        if not isinstance(self.auto_launch, bool):
+            raise ValueError(f"coppelia auto_launch must be a boolean, got {self.auto_launch!r}")
+        if not isinstance(self.coppelia_bin, str):
+            raise ValueError(f"coppelia bin must be a string, got {self.coppelia_bin!r}")
+        object.__setattr__(self, "coppelia_bin", self.coppelia_bin.strip())
 
 
 def _env_float(name: str, default: float) -> float:
@@ -324,6 +336,18 @@ def _env_int(name: str, default: int, *, upper_bound: int | None = None) -> int:
 
 def _env_str(name: str, default: str) -> str:
     return os.getenv(name, "").strip() or default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    folded = raw.lower()
+    if folded in ("1", "true", "yes", "on"):
+        return True
+    if folded in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be a boolean (true/false/1/0/yes/no/on/off), got {raw!r}")
 
 
 def _env_choice(name: str, default: str, allowed: tuple[str, ...], *, fold_case: bool = False) -> str:
@@ -470,12 +494,16 @@ def coppelia_settings() -> CoppeliaSettings:
             host=_env_str(COPPELIA_HOST_ENV, COPPELIA_HOST_DEFAULT),
             port=_env_int(COPPELIA_PORT_ENV, COPPELIA_PORT_DEFAULT, upper_bound=COPPELIA_PORT_UPPER_BOUND),
             engine=_env_choice(COPPELIA_ENGINE_ENV, COPPELIA_ENGINE_DEFAULT, COPPELIA_ENGINES, fold_case=True),
+            auto_launch=_env_bool(COPPELIA_AUTO_LAUNCH_ENV, COPPELIA_AUTO_LAUNCH_DEFAULT),
+            coppelia_bin=_env_str(COPPELIA_BIN_ENV, COPPELIA_BIN_DEFAULT),
         )
     except ValueError as exc:
         for label, env_name in (
             ("host", COPPELIA_HOST_ENV),
             ("port", COPPELIA_PORT_ENV),
             ("engine", COPPELIA_ENGINE_ENV),
+            ("auto_launch", COPPELIA_AUTO_LAUNCH_ENV),
+            ("bin", COPPELIA_BIN_ENV),
         ):
             if str(exc).startswith(f"coppelia {label} "):
                 raise ValueError(f"{env_name}: {exc}") from exc
@@ -495,10 +523,13 @@ def load_local_env(path: str | Path = ".env") -> None:
     file = Path(path)
     if not file.is_file():
         return
-    for raw in file.read_text().splitlines():
+    for raw in file.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+        val = value.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1]
+        os.environ.setdefault(key.strip(), val)
 

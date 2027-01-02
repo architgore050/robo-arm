@@ -21,6 +21,7 @@ import os
 import platform
 import re
 import subprocess
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -94,11 +95,22 @@ def _model_request_policy_snapshot() -> dict[str, Any]:
         return {"available": False, "error_type": type(exc).__name__}
 
 
-def _write_json(path: Path, value: Any) -> None:
-    path.write_text(
-        json.dumps(sanitize(value), indent=2, sort_keys=True, default=json_default) + "\n",
-        encoding="utf-8",
+def _write_json(path: Path, value: Any, *, already_sanitized: bool = False) -> None:
+    payload = value if already_sanitized else sanitize(value)
+    text = (
+        json.dumps(payload, indent=2, sort_keys=True, default=json_default, allow_nan=False)
+        + "\n"
     )
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _git_revision() -> str | None:
@@ -324,7 +336,7 @@ class RunLogger:
         pybullet_backend = manifest["sim_backend"] == "pybullet"
         if pybullet_backend:
             manifest.setdefault("simulator_version", manifest["pybullet_version"])
-            manifest.setdefault("physics_engine", "Bullet")
+            manifest.setdefault("physics_engine", "bullet")
         else:
             static = _static_simulator_metadata(manifest["sim_backend"])
             manifest.setdefault("simulator_version", static["simulator_version"])
@@ -351,7 +363,7 @@ class RunLogger:
             "timeout_policy_snapshot_source",
             "resolved_at_start_per_turn_trace_repeats_values")
         self.manifest = sanitize(manifest)
-        _write_json(self.directory / "manifest.json", self.manifest)
+        _write_json(self.directory / "manifest.json", self.manifest, already_sanitized=True)
         self._event_count = 0
         self._finished = False
         self._summary: dict[str, Any] | None = None
@@ -360,6 +372,7 @@ class RunLogger:
         self._images_by_frame: dict[int, list[dict[str, Any]]] = {}
         self._call_count = 0
         self.turns_started = 0
+        self.observations_logged = 0
         self.model_requests = 0
         self.request_attempts = 0
         self.request_retries = 0
@@ -391,12 +404,17 @@ class RunLogger:
         # same claim twice; dedupe to one warning per turn).
         self._done_contradiction_turns: set[int] = set()
         self._events_sync_degraded = False
-        self._events = self.events_path.open("w", encoding="utf-8")
-        self._append("episode_start", None, {
-            "task": self.manifest.get("task"),
-            "task_prompt": self.manifest.get("task_prompt"),
-            "model_id": self.manifest.get("model_id"),
-        })
+        try:
+            self._events = self.events_path.open("w", encoding="utf-8")
+            self._append("episode_start", None, {
+                "task": self.manifest.get("task"),
+                "task_prompt": self.manifest.get("task_prompt"),
+                "model_id": self.manifest.get("model_id"),
+            })
+        except Exception:
+            if hasattr(self, "_events") and not self._events.closed:
+                self._events.close()
+            raise
 
     # -- low-level event writing -------------------------------------------
     def _append(self, kind: str, turn: int | None, payload: Mapping[str, Any] | None = None,
@@ -429,8 +447,9 @@ class RunLogger:
                     computed[f"diagnostic_ground_truth.{section}"] = tag
         event["provenance"] = computed
         event["provenance_schema_version"] = PROVENANCE_SCHEMA_VERSION
+        event_line = json.dumps(sanitize(event), sort_keys=True, default=json_default, allow_nan=False) + "\n"
+        self._events.write(event_line)
         self._event_count += 1
-        self._events.write(json.dumps(sanitize(event), sort_keys=True, default=json_default) + "\n")
         self._sync_events()
 
     def _sync_events(self) -> None:
@@ -480,6 +499,7 @@ class RunLogger:
         if isinstance(frame_id, int):
             self._frame_turn[frame_id] = turn
         self.turns_started = max(self.turns_started, _safe_int(turn))
+        self.observations_logged += 1
 
         views = payload.pop("views", []) or []
         images: list[dict[str, Any]] = []
@@ -534,7 +554,7 @@ class RunLogger:
             "sensor_file": sensor_file,
             "sensor_error": sensor_error,
         }
-        self._turn_images[int(turn)] = images
+        self._turn_images[_safe_int(turn)] = images
         if isinstance(frame_id, int):
             self._images_by_frame[frame_id] = images
         self._append("observation", turn, event_payload, diagnostic)
@@ -591,7 +611,7 @@ class RunLogger:
             chat = build_chat_artifact(trace, turn=turn, call_id=call_id, image_refs=image_refs)
             frame_part = f"-frame{_safe_path_component(frame_id)}" if frame_id is not None else ""
             chat_rel = f"chat/{turn_label}-call{self._call_count}{frame_part}.json"
-            _write_json(self.directory / chat_rel, chat)
+            _write_json(self.directory / chat_rel, chat, already_sanitized=True)
             chat_file = chat_rel
         except Exception as exc:
             chat_error = f"{type(exc).__name__}: {exc}"
@@ -928,7 +948,7 @@ class RunLogger:
                 updates[key] = value
         if updates:
             self.manifest = sanitize({**self.manifest, **updates})
-            _write_json(self.directory / "manifest.json", self.manifest)
+            _write_json(self.directory / "manifest.json", self.manifest, already_sanitized=True)
         return updates
 
     def log_rejection(self, turn: int, action: Any, reason: str, *,
@@ -1050,7 +1070,6 @@ class RunLogger:
                timings: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if self._finished and self._summary is not None:
             return self._summary
-        self._finished = True
         if isinstance(error, BaseException):
             error_type = type(error).__name__
             error_message = str(error)
@@ -1098,7 +1117,7 @@ class RunLogger:
                 verification_data.get("distance_cm") if isinstance(verification_data, Mapping) else None),
             "counts": {
                 "turns": self.turns_started,
-                "observations": self.turns_started,
+                "observations": self.observations_logged,
                 "model_requests": self.model_requests,
                 "request_attempts": self.request_attempts,
                 "request_retries": self.request_retries,
@@ -1159,14 +1178,15 @@ class RunLogger:
         # oracle fields; per-event/chat tags ride in their own files.
         summary["provenance_schema_version"] = PROVENANCE_SCHEMA_VERSION
         summary["provenance"] = provenance_for_event("episode_end", summary)
-        self._summary = sanitize(summary)
-        try:
-            self._append("episode_end", None, self._summary)
-            _write_json(self.directory / "summary.json", self._summary)
-            (self.directory / "summary.md").write_text(
-                self._render_summary_markdown(self._summary), encoding="utf-8")
-        finally:
-            self.close()
+        sanitized_summary = sanitize(summary)
+        _write_json(self.directory / "summary.json", sanitized_summary, already_sanitized=True)
+        (self.directory / "summary.md").write_text(
+            self._render_summary_markdown(sanitized_summary), encoding="utf-8")
+        if not self._events.closed:
+            self._append("episode_end", None, sanitized_summary)
+        self._summary = sanitized_summary
+        self._finished = True
+        self.close()
         return self._summary
 
     def _cost_summary(self) -> dict[str, Any]:

@@ -9,6 +9,7 @@ from .perception import perceive
 from .perception_v2 import PerceptionQuery, PerceptionSession, provider_for_mode
 from .scenarios import evaluate_placement, make_scenario, scenario_names
 from .settings import perception_mode as resolve_perception_mode
+from .verification import grasp_constraint_active
 # Construction goes through ``roboarm.backends`` (``sim_factory_for`` resolves
 # the late-bound ``default_sim_factory`` for the PyBullet default), so the
 # default simulator is no longer built through this name.  It stays because
@@ -17,7 +18,6 @@ from .settings import perception_mode as resolve_perception_mode
 # name (``patch("roboarm.evaluation.TableSim", FakeSim)``) redirects nothing
 # any more: pass ``sim_factory``/``sim_backend`` or patch
 # ``TableSim.from_scenario`` instead.
-from .sim import TableSim
 from .types import Action, ActionResult, grasp_z_for_height
 
 
@@ -92,13 +92,14 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
     selects its factory through :func:`roboarm.backends.sim_factory_for`
     when no ``sim_factory`` is given; an explicit ``sim_factory`` wins.
     """
-    if max_actions < 1:
-        raise ValueError("max_actions must be positive")
+    if isinstance(max_actions, bool) or not isinstance(max_actions, int) or max_actions < 1:
+        raise ValueError("max_actions must be a positive integer")
     mode = perception_mode if perception_mode is not None else resolve_perception_mode()
     scene = make_scenario(name, seed, variation_cm)
     if sim_factory is None:
         sim_factory = sim_factory_for(resolve_sim_backend(sim_backend))
     sim = sim_factory(scene, gui=gui)
+    primary_exc: BaseException | None = None
     try:
         target = next(obj for obj in sim.objects if obj.object_id == scene.target_id)
         if perception_provider is not None or mode != "oracle":
@@ -174,7 +175,7 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
                                    action_count, None, result.detail, tuple(trace),
                                    perception_variant=variant, perception_mode=stamped_mode)
             if index == 2:
-                grasped = sim.held is target
+                grasped = (sim.held is target and (grasp_constraint_active(sim) if (hasattr(sim, 'grasp_constraint_active') or hasattr(sim, '_grasp_constraint')) else True))
         terminated = action_count == len(actions)
         if not terminated:
             return TaskOutcome(name, seed, scene.target_id, False, grasped, released, False, False,
@@ -189,8 +190,17 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
         return TaskOutcome(name, seed, scene.target_id, success, grasped, released, placed, terminated,
                            action_count, score.distance_cm, detail, tuple(trace),
                            perception_variant=variant, perception_mode=stamped_mode)
+    except BaseException as exc:
+        primary_exc = exc
+        raise
     finally:
-        sim.close()
+        if primary_exc is not None:
+            try:
+                sim.close()
+            except Exception:
+                pass
+        else:
+            sim.close()
 
 
 def run_catalog(*, seed: int = 0, variation_cm: float = 0.0, max_tasks: int | None = None,
@@ -204,10 +214,17 @@ def run_catalog(*, seed: int = 0, variation_cm: float = 0.0, max_tasks: int | No
     """
     names = scenario_names()
     if max_tasks is not None:
-        if max_tasks < 1:
-            raise ValueError("max_tasks must be positive")
+        if isinstance(max_tasks, bool) or not isinstance(max_tasks, int) or max_tasks < 1:
+            raise ValueError("max_tasks must be a positive integer")
         names = names[:max_tasks]
     return tuple(evaluate_scenario(name, seed=seed, variation_cm=variation_cm,
                                    sim_factory=sim_factory, sim_backend=sim_backend,
                                    perception_mode=perception_mode)
                  for name in names)
+
+
+def __getattr__(name: str):
+    if name == "TableSim":
+        from .backends.pybullet.sim import TableSim
+        return TableSim
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

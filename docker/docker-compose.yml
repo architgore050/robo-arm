@@ -3,3 +3,28 @@ services:
     build:
       context: ..
       dockerfile: docker/backend.Dockerfile
+
+  roboarm-coppelia:
+    profiles: ["coppelia"]
+    build:
+      context: ..
+      dockerfile: docker/coppelia.Dockerfile
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f}
+        COPPELIASIM_SHA256: ${COPPELIASIM_SHA256:-7449f483f7974a664b036da524e2e45aee0753f30b08580533cc482c0d3129c8}
+    image: robo-arm-coppelia:4.10.0
+    # Override ROBOARM_UID/ROBOARM_GID on Linux hosts if ../artifacts is owned by a different UID.
+    user: "${ROBOARM_UID:-10001}:${ROBOARM_GID:-10001}"
+    # Bind the unauthenticated CoppeliaSim ZMQ Remote API to loopback only.
+    ports:
+      - "127.0.0.1:23000:23000"
+    environment:
+      ROBOARM_SIM_BACKEND: coppeliasim
+      ROBOARM_COPPELIA_ENGINE: ${ROBOARM_COPPELIA_ENGINE:-mujoco}
+      ROBOARM_COPPELIA_LAB: ${ROBOARM_COPPELIA_LAB:-dual_arm_handoff_lab}
+      ROBOARM_COPPELIA_HOST: 127.0.0.1
+      ROBOARM_COPPELIA_PORT: 23000
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    volumes:
+      - ../artifacts:/app/artifacts
+    restart: unless-stopped

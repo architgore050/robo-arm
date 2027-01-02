@@ -50,10 +50,14 @@ gate).  ``"coded_handle"`` is for renderers whose mask carries backend
 instance handles instead (Coppelia coded-handle passes): identity is the
 mask id, the colour name comes from ``CameraInfo.instance_colors``, the
 RGB gate is not applied, and ids missing from the map (robot, table,
-floor) are skipped.  Any other scheme raises ``ValueError``.  The
-estimate semantics above are the same under both schemes; only the
+floor) are skipped.  ``"sam2"`` is like ``"pybullet_body_link"`` except
+the masks are RGB proposals from SAM 2.1 (``roboarm.perception_sam2``)
+instead of renderer instance ids.  Any other scheme raises
+``ValueError``.  The estimate semantics above are the same under all
+schemes; only the
 gate that decides whether an instance is a scene object differs.
 """
+import math
 from typing import Literal
 
 import numpy as np
@@ -81,22 +85,57 @@ def _estimates_from_frame(frame, source_frame: Literal["primary", "wrist"]) -> d
     """Per-frame estimates keyed by segmentation id, read per the camera's scheme."""
     rgb = np.asarray(frame.rgb)
     depth = np.asarray(frame.depth_m)
-    seg = np.asarray(frame.segmentation_ids, dtype=np.int32)
+    seg_raw = np.asarray(frame.segmentation_ids)
+    if not np.issubdtype(seg_raw.dtype, np.integer):
+        raise ValueError(
+            f"segmentation_ids must have an integer dtype, got {seg_raw.dtype}"
+        )
+    seg = seg_raw.astype(np.int32, copy=False)
+    if (
+        seg.ndim != 2
+        or depth.shape != seg.shape
+        or rgb.ndim != 3
+        or rgb.shape[:2] != seg.shape
+        or rgb.shape[2] < 3
+    ):
+        raise ValueError(
+            f"frame shape mismatch: rgb={rgb.shape}, depth={depth.shape}, seg={seg.shape}"
+        )
     h, w = seg.shape
     info = frame.camera
     view = np.asarray(info.view_matrix).reshape((4, 4), order="F")
     projection = np.asarray(info.projection_matrix).reshape((4, 4), order="F")
-    inverse = np.linalg.inv(projection @ view)
+    try:
+        inverse = np.linalg.inv(projection @ view)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError(f"singular camera projection-view matrix: {exc}") from exc
     near, far = info.near_m, info.far_m
-    zbuf = (far - far * near / depth) / (far - near)
+    if (
+        isinstance(near, bool)
+        or isinstance(far, bool)
+        or not (math.isfinite(near) and math.isfinite(far) and 0 < near < far)
+    ):
+        raise ValueError(
+            f"camera depth range must be finite with 0 < near < far, got near={near!r}, far={far!r}"
+        )
+    safe_depth = np.where(np.isfinite(depth) & (depth > near) & (depth < far), depth, far)
+    zbuf = (far - far * near / safe_depth) / (far - near)
     rows, cols = np.indices((h, w))
     clip = np.stack((2 * (cols + .5) / w - 1, 1 - 2 * (rows + .5) / h, 2 * zbuf - 1, np.ones_like(zbuf)), axis=-1)
     world = clip @ inverse.T
-    world = world[..., :3] / world[..., 3:4]
+    w_comp = world[..., 3]
+    valid_w = np.isfinite(w_comp) & (np.abs(w_comp) > 1e-12)
+    safe_w = np.where(valid_w, w_comp, 1.0)[..., np.newaxis]
+    world = np.where(valid_w[..., np.newaxis], world[..., :3] / safe_w, np.nan)
+    world_finite = valid_w & np.all(np.isfinite(world), axis=-1)
     instances = seg & ((1 << 24) - 1)
     estimates: dict[int, ObjectEstimate] = {}
     scheme = info.segmentation_scheme
-    if scheme == "pybullet_body_link":
+    if scheme in ("pybullet_body_link", "sam2"):
+        # "sam2" masks come from an RGB segmentation model (see
+        # roboarm.perception_sam2.apply_sam2): instance ids are proposal
+        # indices, so identity comes from the same rendered-colour gate as
+        # the PyBullet scheme, never from simulator state.
         color_rgb = {name: rgb_value for name, (_, rgb_value) in COLORS.items()}
     elif scheme == "coded_handle":
         # A coded-handle pass paints every object in its handle code rather
@@ -133,7 +172,7 @@ def _estimates_from_frame(frame, source_frame: Literal["primary", "wrist"]) -> d
         # Strictly inside (near, far): depths clamped at a plane are not
         # measurements of this object.  Emitted even when count is 0-4
         # (flagged below), so an object that passed the gate never vanishes.
-        valid = mask & np.isfinite(depth) & (depth > near) & (depth < far)
+        valid = mask & world_finite & np.isfinite(depth) & (depth > near) & (depth < far)
         count = int(valid.sum())
         depth_fraction = count / total_px if total_px else 0.0
         depth_valid = count >= _MIN_VALID_PX and depth_fraction >= _MIN_DEPTH_VALID_FRACTION
@@ -191,18 +230,22 @@ def perceive(frame) -> Observation:
     for aux_frame in getattr(frame, "auxiliary_frames", ()) or ():
         for body_id, estimate in _estimates_from_frame(aux_frame, "wrist").items():
             auxiliary.setdefault(body_id, []).append(estimate)
+    def _fusion_rank(item: ObjectEstimate) -> tuple[bool, bool, int]:
+        return (item.depth_valid, _primary_is_healthy(item), item.visible_px)
+
     fused = []
     for body_id in sorted(set(primary) | set(auxiliary)):
         primary_estimate = primary.get(body_id)
         aux_estimates = auxiliary.get(body_id, [])
         if primary_estimate is None:
-            fused.append(max(aux_estimates, key=lambda item: item.visible_px))
+            fused.append(max(aux_estimates, key=_fusion_rank))
         elif not aux_estimates or _primary_is_healthy(primary_estimate):
             fused.append(primary_estimate)
         else:
-            best_auxiliary = max(aux_estimates, key=lambda item: item.visible_px)
+            best_auxiliary = max(aux_estimates, key=_fusion_rank)
             fused.append(
-                best_auxiliary if best_auxiliary.visible_px > primary_estimate.visible_px
+                best_auxiliary
+                if _fusion_rank(best_auxiliary) > _fusion_rank(primary_estimate)
                 else primary_estimate
             )
     return Observation(frame, tuple(fused))

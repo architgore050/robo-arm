@@ -39,6 +39,10 @@ _SESSION_ID = os.getenv("OPENCODE_SESSION_ID", "").strip() or str(uuid.uuid4())
 REQUEST_TIMEOUT_SECONDS = MODEL_REQUEST_TIMEOUT_SECONDS
 MAX_REQUEST_ATTEMPTS = MODEL_REQUEST_MAX_ATTEMPTS
 PROMPT_VERSION = "bounded-rgbd-next-action-v5"
+_SEGMENTATION_SCHEME_DESCRIPTIONS = {
+    "pybullet_body_link": "PyBullet body IDs; -1 background",
+    "coded_handle": "CoppeliaSim coded object handles; 16777215 background",
+}
 MAX_BATCH_ACTIONS = 5
 
 
@@ -181,6 +185,13 @@ def _attempt_record(attempt, started, outcome, status_code, error, http_error_bo
     }
 
 
+def _redact_detail(text: str | None) -> str | None:
+    if text is None:
+        return None
+    from .run_logging.sanitize import redact_text
+    return redact_text(str(text))
+
+
 def _http_error_body_text(exc):
     """First HTTP_ERROR_BODY_LIMIT_CHARS chars of an HTTP error body, or
     None when there is none. Reads HTTP_ERROR_BODY_READ_BYTES bytes, decodes
@@ -203,7 +214,8 @@ def _http_error_body_text(exc):
             text = str(raw)
         except Exception:
             return None
-    return text[:HTTP_ERROR_BODY_LIMIT_CHARS] or None
+    truncated = text[:HTTP_ERROR_BODY_LIMIT_CHARS]
+    return _redact_detail(truncated) if truncated else None
 
 
 def _extract_choice_message(body):
@@ -212,10 +224,11 @@ def _extract_choice_message(body):
     Shape-invalid (``invalid_response``) means the envelope cannot yield a
     content value: body is not a JSON object, ``choices`` is missing/not a
     non-empty array, the choice or message is not an object, ``content`` is
-    missing, or content is neither a string nor an object. Failures while
-    parsing that content as JSON or validating action fields afterwards are
-    a separate invalid-action path: the attempt stays ``ok`` (transport and
-    envelope shape succeeded). Returns (choice, message, content).
+    missing, or content is neither a string, an object, nor a list with at
+    least one text block. Failures while parsing that content as JSON or
+    validating action fields afterwards are a separate invalid-action path:
+    the attempt stays ``ok`` (transport and envelope shape succeeded).
+    Returns (choice, message, content).
     """
     if not isinstance(body, dict):
         raise ValueError(f"response body must be a JSON object, got {type(body).__name__}")
@@ -229,7 +242,16 @@ def _extract_choice_message(body):
     if not isinstance(response_message, dict):
         raise ValueError("response message must be a JSON object")
     content = response_message["content"]
-    if not isinstance(content, (str, dict)):
+    if isinstance(content, list):
+        parts = [
+            block["text"]
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        ]
+        if not parts:
+            raise ValueError("response message content list contains no usable text blocks")
+        content = "".join(parts)
+    elif not isinstance(content, (str, dict)):
         raise ValueError(
             f"response message content must be a string or object, got {type(content).__name__}"
         )
@@ -323,12 +345,49 @@ def _png_bytes(rgb) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
 
 
+class InvalidModelActionError(RuntimeError):
+    """Raised when the model's action payload violates the action schema."""
+
+
+def _reject_nonfinite_json_constant(token: str):
+    raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
+
+
+def _reject_duplicate_json_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _strict_json_loads(raw: str):
+    return json.loads(
+        raw,
+        parse_constant=_reject_nonfinite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
+def _strict_finite_number(value, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return float(value)
+
+
 def _parse_action(result: dict, observation: Observation) -> Action:
     if not isinstance(result, dict):
         raise ValueError("each action must be a JSON object")
     kind = result["kind"]
     if kind == "done":
-        object_id = str(result["object_id"])
+        extra = set(result) - {"kind", "object_id", "goal_xy_cm"}
+        if extra:
+            raise ValueError(f"unexpected fields in done action: {sorted(extra)}")
+        raw_id = result["object_id"]
+        if not isinstance(raw_id, str) or not raw_id:
+            raise ValueError(f"completion object_id must be a non-empty string, got {raw_id!r}")
+        object_id = raw_id
         visible_ids = set()
         for o in observation.objects:
             visibility = getattr(o, "visibility", None)
@@ -339,17 +398,30 @@ def _parse_action(result: dict, observation: Observation) -> Action:
                 visible_ids.add(o.object_id)
         if object_id not in visible_ids:
             raise ValueError("completion target must be currently visible with valid depth")
-        goal_x, goal_y = (float(value) for value in result["goal_xy_cm"])
+        raw_goal = result["goal_xy_cm"]
+        if not isinstance(raw_goal, (list, tuple)) or len(raw_goal) != 2:
+            raise ValueError("goal_xy_cm must be a 2-element list of numbers")
+        goal_x = _strict_finite_number(raw_goal[0], "goal_xy_cm[0]")
+        goal_y = _strict_finite_number(raw_goal[1], "goal_xy_cm[1]")
         if not (0 <= goal_x <= WORKSPACE_WIDTH_CM and 0 <= goal_y <= WORKSPACE_HEIGHT_CM):
             raise ValueError(f"completion target is outside the {WORKSPACE_WIDTH_CM:g} x {WORKSPACE_HEIGHT_CM:g} cm workspace")
         return Action("done", object_id=object_id, goal_xy_cm=(goal_x, goal_y))
     if kind == "move":
-        x, y, z = (float(result[k]) for k in ("x_cm", "y_cm", "z_cm"))
+        extra = set(result) - {"kind", "x_cm", "y_cm", "z_cm"}
+        if extra:
+            raise ValueError(f"unexpected fields in move action: {sorted(extra)}")
+        x = _strict_finite_number(result["x_cm"], "x_cm")
+        y = _strict_finite_number(result["y_cm"], "y_cm")
+        z = _strict_finite_number(result["z_cm"], "z_cm")
         if not (0 <= x <= WORKSPACE_WIDTH_CM and 0 <= y <= WORKSPACE_HEIGHT_CM and 0 <= z <= WORKSPACE_MAX_Z_CM):
             raise ValueError("model action is outside the simulation workspace")
         return Action("move", x, y, z)
-    if kind == "gripper" and result["state"] in ("open", "closed"):
-        return Action("gripper", state=result["state"])
+    if kind == "gripper":
+        extra = set(result) - {"kind", "state"}
+        if extra:
+            raise ValueError(f"unexpected fields in gripper action: {sorted(extra)}")
+        if result["state"] in ("open", "closed"):
+            return Action("gripper", state=result["state"])
     raise ValueError("unsupported action")
 
 
@@ -397,9 +469,11 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
     is_v2 = isinstance(observation, ObservationV2)
     details = ([_v2_object_dict(o) for o in observation.objects] if is_v2
                else _v1_details(observation))
+    seg_scheme = getattr(frame.camera, "segmentation_scheme", None) or "pybullet_body_link"
+    seg_desc = _SEGMENTATION_SCHEME_DESCRIPTIONS.get(seg_scheme, f"{seg_scheme} segmentation IDs")
     camera = {"frame_id": frame.frame_id, "captured_at": frame.captured_at,
         "width_px": frame.camera.width, "height_px": frame.camera.height,
-        "depth_units": "metres camera-space Z", "segmentation_ids": "PyBullet body IDs; -1 background",
+        "depth_units": "metres camera-space Z", "segmentation_ids": seg_desc,
         "eye_m": frame.camera.eye_m, "target_m": frame.camera.target_m,
         "near_m": frame.camera.near_m, "far_m": frame.camera.far_m}
     auxiliary_frames = tuple(getattr(frame, "auxiliary_frames", ()))
@@ -480,7 +554,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         image_slots = [(name, item.rgb, item) for name, item in
                        zip(summary["image_order"], (frame, *auxiliary_frames))]
     image_frames = (frame, *auxiliary_frames)
-    summary_text = json.dumps(summary)
+    summary_text = json.dumps(summary, allow_nan=False)
     image_payloads = []
     image_refs = []
     if include_image:
@@ -565,7 +639,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "error": None,
         "callback_error": None,
     }
-    request = urllib.request.Request(BASE_URL.rstrip("/") + "/chat/completions", data=json.dumps(payload).encode(), headers={
+    request = urllib.request.Request(BASE_URL.rstrip("/") + "/chat/completions", data=json.dumps(payload, allow_nan=False).encode(), headers={
         "Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": "roboarm-demo/1.0",
         "x-opencode-session": session_id or _SESSION_ID})
     request_started = time.perf_counter()
@@ -585,15 +659,19 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                     request_trace["status_code"] = status if isinstance(status, int) else 200
                     raw_body = response.read()
                 try:
-                    body = json.loads(raw_body)
-                except ValueError as exc:
-                    # Uniform attempt schema even when the body is unparseable:
-                    # record invalid_response before the invalid-action path.
+                    raw_text = raw_body.decode("utf-8") if isinstance(raw_body, (bytes, bytearray)) else raw_body
+                    body = json.loads(raw_text, object_pairs_hook=_reject_duplicate_json_keys)
+                except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, ValueError, TypeError) as exc:
+                    err_detail = _redact_detail(f"{type(exc).__name__}: {exc}")
                     request_trace["attempt_records"].append(_attempt_record(
                         attempt + 1, attempt_started, "invalid_response",
-                        request_trace["status_code"], f"{type(exc).__name__}: {exc}",
+                        request_trace["status_code"], err_detail,
                         timeout_s=attempt_timeout))
-                    raise
+                    err_msg = _redact_detail(
+                        f"model returned an invalid action: response body is not valid JSON: {exc}"
+                    )
+                    request_trace["error"] = err_msg
+                    raise InvalidModelActionError(err_msg) from exc
                 try:
                     extracted_choice, extracted_message, extracted_content = (
                         _extract_choice_message(body))
@@ -602,7 +680,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                     # content is shape-invalid (#13), not a successful "ok".
                     request_trace["attempt_records"].append(_attempt_record(
                         attempt + 1, attempt_started, "invalid_response",
-                        request_trace["status_code"], f"{type(exc).__name__}: {exc}",
+                        request_trace["status_code"], _redact_detail(f"{type(exc).__name__}: {exc}"),
                         timeout_s=attempt_timeout))
                     raise
                 request_trace["attempt_records"].append(_attempt_record(
@@ -612,17 +690,17 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
             except urllib.error.HTTPError as exc:
                 request_trace["status_code"] = exc.code
                 last_error = exc
-                error_text = f"HTTP {exc.code}: {exc.reason}"
+                error_text = _redact_detail(f"HTTP {exc.code}: {exc.reason}")
                 request_trace["attempt_errors"].append(error_text)
                 request_trace["attempt_records"].append(_attempt_record(
                     attempt + 1, attempt_started, "http_error", exc.code,
                     error_text, http_error_body=_http_error_body_text(exc), timeout_s=attempt_timeout))
-                if exc.code not in (429, 500, 502, 503, 504) or attempt + 1 == policy.max_attempts:
+                if exc.code not in (408, 429, 500, 502, 503, 504) or attempt + 1 == policy.max_attempts:
                     break
             except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
                 last_error = exc
                 reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-                error_text = f"{type(reason).__name__}: {reason}"
+                error_text = _redact_detail(f"{type(reason).__name__}: {reason}")
                 request_trace["attempt_errors"].append(error_text)
                 request_trace["attempt_records"].append(_attempt_record(
                     attempt + 1, attempt_started,
@@ -638,7 +716,8 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
             sleep_between_attempts(delay)
         request_trace["latency_seconds"] = time.perf_counter() - request_started
         if body is None:
-            request_trace["error"] = str(last_error)
+            safe_last_error = _redact_detail(str(last_error))
+            request_trace["error"] = safe_last_error
             timeouts_text = ", ".join(
                 f"{policy.attempt_timeout(index):g}s" for index in range(policy.max_attempts)
             )
@@ -653,10 +732,10 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                 exc.outcome_kind = "http_error"
                 raise exc from last_error
             verb = "timed out" if _is_timeout_error(last_error) else "failed"
-            exc = RuntimeError(f"OpenCode vision action request {verb} {budget}: {last_error}")
+            exc = RuntimeError(f"OpenCode vision action request {verb} {budget}: {safe_last_error}")
             exc.outcome_kind = "timeout" if verb == "timed out" else "transport_error"
             raise exc from last_error
-        request_trace["usage"] = body.get("usage") if isinstance(body, dict) else None
+        request_trace["usage"] = _strict_json_safe(body.get("usage")) if isinstance(body, dict) else None
         _usage = request_trace["usage"]
         if isinstance(_usage, dict) and isinstance(_usage.get("completion_tokens"), int) \
                 and not isinstance(_usage.get("completion_tokens"), bool):
@@ -668,7 +747,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         # (see _extract_choice_message), so extraction cannot fail here.
         choice = extracted_choice
         response_message = extracted_message
-        request_trace["response_message"] = response_message
+        request_trace["response_message"] = _strict_json_safe(response_message)
         request_trace["response_finish_reason"] = choice.get("finish_reason") if isinstance(choice, dict) else None
         request_trace["response_id"] = body.get("id") if isinstance(body, dict) else None
         fingerprint = body.get("system_fingerprint") if isinstance(body, dict) else None
@@ -688,8 +767,8 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         request_trace["response_reasoning_present"] = reasoning_present
         request_trace["reasoning_chars"] = _reasoning_chars(response_message)
         message = extracted_content
-        request_trace["raw_response"] = message
-        result = json.loads(message) if isinstance(message, str) else message
+        request_trace["raw_response"] = _strict_json_safe(message)
+        result = _strict_json_loads(message) if isinstance(message, str) else message
         if isinstance(result, dict) and "actions" in result:
             if set(result) != {"actions"} or not isinstance(result["actions"], list):
                 raise ValueError("actions must be the only field and contain a JSON array")
@@ -709,9 +788,10 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         if len(actions) == 1:
             request_trace["parsed_action"] = asdict(actions[0])
         return actions
-    except (KeyError, TypeError, ValueError, IndexError) as exc:
-        request_trace["error"] = str(exc)
-        raise RuntimeError(f"model returned an invalid action: {exc}") from exc
+    except (KeyError, TypeError, ValueError, IndexError, RecursionError) as exc:
+        safe_err = _redact_detail(str(exc))
+        request_trace["error"] = safe_err
+        raise InvalidModelActionError(f"model returned an invalid action: {safe_err}") from exc
     finally:
         if on_request is not None:
             if request_trace["latency_seconds"] is None:
