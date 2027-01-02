@@ -539,17 +539,17 @@ class _CoppeliaSession:
             try:
                 self.client = RemoteAPIClient(self.host, self.port)
             except Exception as exc:
-                self._terminate_proc()
+                self._close_quietly()
                 raise RuntimeError(f"could not create the ZMQ remote API client for {self.host}:{self.port}: "
                                    f"{type(exc).__name__}: {exc}") from exc
-            self.client.socket.RCVTIMEO = RECEIVE_TIMEOUT_MS
             self._owns_client = True
         try:
+            if self._owns_client:
+                self.client.socket.RCVTIMEO = RECEIVE_TIMEOUT_MS
             self.sim = self._require("sim")
             self.simIK = self._require("simIK")
         except Exception:
-            if self._proc is not None:
-                self._terminate_proc()
+            self._close_quietly()
             raise
         self._open = True
 
@@ -576,6 +576,13 @@ class _CoppeliaSession:
         except Exception:
             return False
         return True
+
+    def _close_quietly(self) -> None:
+        """Best-effort teardown on connect() failure so the original error is preserved."""
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def close(self) -> None:
         """Release the namespaces; a client or process the backend created is shut down, injected ones are left alone."""

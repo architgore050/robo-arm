@@ -84,8 +84,10 @@ def simulator_metadata(backend: str) -> dict[str, str | None]:
     ``CoppeliaTableSim`` reports the application version it read, for
     example ``"4.10.0 rev0"``, through ``CoppeliaTableSim.simulator_version``.
     A harness run records it through that attribute when it is a non-empty
-    string (``RunLogger.record_simulator``); the scripted report keeps the
-    static ``None``.  ``remote_api_version`` is the installed
+    string (``RunLogger.record_simulator``); when static ``simulator_version``
+    is ``None``, ``benchmarks.evaluation.evaluate_matrix`` wraps
+    ``sim_factory`` to record the first non-empty ``simulator_version`` and
+    ``physics_engine`` reported by constructed simulator instances.  ``remote_api_version`` is the installed
     ``coppeliasim-zmqremoteapi-client`` (``None`` when absent).
     Raises ``ValueError`` for an unknown backend name or an engine the
     backend does not implement.
