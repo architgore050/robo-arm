@@ -4166,6 +4166,182 @@ class RunArtifactsTests(unittest.TestCase):
                     if field in part:
                         self.assertIsNotNone(part[field], (field, part))
 
+    def test_provenance_tags_measured_commanded_and_inferred_fields(self):
+        # XR-Harness delta #1: every tagged container carries one
+        # `provenance` mapping (dotted path -> measured/commanded/
+        # inferred) plus provenance_schema_version; per-field classes:
+        # perceived estimates + computed grasp_z = inferred, GT +
+        # oracle/execution outcomes = measured, actions = commanded.
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            logger.log_observation(
+                1, _observation_payload(make_observation(1)),
+                diagnostic={"objects": [{"object_id": "blue-cube"}],
+                            "fingertips": [{"link": 9, "tip_z_above_table_cm": 1.0}]})
+            logger.log_model_call(1, {
+                "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1, "retry_count": 0,
+                "raw_response": "{}", "parsed_actions": [asdict(Action("move", 1, 2, 3))],
+                "error": None, "response_message": {"role": "assistant", "content": "{}"},
+                "sensor_summary": {"recent_turns": [], "objects_from_rgbd_segmentation": [{
+                    "id": "body-5", "x_cm": 20.0, "height_cm": 5.0, "grasp_z_cm": 5.6,
+                    "width_cm": 5.0, "confidence": 0.9, "source_frame": "primary"}]}})
+            logger.log_action_result(1, Action("move", 1, 2, 3), ActionResult(True, "accepted"))
+            ver = PlacementVerification(True, True, True, True, True, 0.5, "placement verified")
+            logger.log_verification(2, Action("done", object_id="body-5", goal_xy_cm=(54, 8)), ver)
+            logger.finish(success=True, outcome_kind="verified_success",
+                          verification=ver, wall_seconds=0.1)
+
+            events = load_events(directory)
+            for event in events:  # strict JSON survives the new fields
+                json.dumps(event, allow_nan=False)
+            observation = next(e for e in events if e["kind"] == "observation")
+            self.assertEqual(observation["provenance_schema_version"], 1)
+            self.assertEqual(observation["provenance"]["objects[].height_cm"], "inferred")
+            self.assertEqual(observation["provenance"]["objects[].x_cm"], "inferred")
+            self.assertEqual(observation["provenance"]["camera"], "measured")
+            self.assertEqual(observation["provenance"]["diagnostic_ground_truth"], "measured")
+            gt = observation["diagnostic_ground_truth"]
+            self.assertTrue(gt["not_model_visible"])
+            self.assertEqual(gt["provenance"]["objects"], "measured")
+            self.assertEqual(gt["provenance"]["fingertips"], "measured")
+            self.assertEqual(gt["provenance_schema_version"], 1)
+
+            model_event = next(e for e in events if e["kind"] == "model_request")
+            chat = json.loads((directory / model_event["chat_file"]).read_text())
+            json.dumps(chat, allow_nan=False)
+            prefix = "sensor_summary.objects_from_rgbd_segmentation[]"
+            self.assertEqual(chat["provenance"][f"{prefix}.height_cm"], "inferred")
+            # grasp_z_cm is computed from the inferred height: inferred,
+            # never a measured top.
+            self.assertEqual(chat["provenance"][f"{prefix}.grasp_z_cm"], "inferred")
+            self.assertEqual(chat["provenance"]["parsed_actions"], "commanded")
+            self.assertEqual(chat["provenance_schema_version"], 1)
+            self.assertEqual(model_event["provenance"]["parsed_actions"], "commanded")
+
+            action_event = next(e for e in events if e["kind"] == "action_result")
+            self.assertEqual(action_event["provenance"]["action"], "commanded")
+            self.assertEqual(action_event["provenance"]["accepted"], "measured")
+            verification_event = next(e for e in events if e["kind"] == "verification")
+            self.assertEqual(verification_event["provenance"]["action"], "commanded")
+            self.assertEqual(verification_event["provenance"]["verification"], "measured")
+            self.assertEqual(verification_event["provenance"]["distance_cm"], "measured")
+
+            manifest = json.loads((directory / "manifest.json").read_text())
+            self.assertEqual(manifest["provenance_schema_version"], 1)
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["provenance"]["verification"], "measured")
+            self.assertEqual(summary["provenance"]["final_distance_cm"], "measured")
+            markdown = (directory / "summary.md").read_text()
+            self.assertIn("measured", markdown)
+            self.assertIn("commanded", markdown)
+            self.assertIn("inferred", markdown)
+            self.assertIn("estimate_as_fact", markdown)
+
+            # A non-finite perceived value still strict-JSON dumps (the
+            # sanitizer marker path) with the provenance tag intact.
+            nan_dir = Path(tempdir) / "nan"
+            nan_logger = create_run_logger(nan_dir, task="pick blue", model_id="muse-ember-1.1")
+            nan_logger.log_observation(1, {
+                "frame_id": 1, "captured_at": 1.0, "camera": {}, "views": [],
+                "objects": [{"object_id": "body-5", "height_cm": float("nan"),
+                             "confidence": 0.5, "source_frame": "primary"}]})
+            nan_logger.finish(success=False, outcome_kind="terminal_error", wall_seconds=0.1)
+            for line in (nan_dir / "events.jsonl").read_text().splitlines():
+                json.dumps(json.loads(line), allow_nan=False)
+
+    def test_estimate_as_fact_done_claim_contradicted_by_oracle(self):
+        # A `done` claim the physics oracle contradicts is the narrow
+        # fact-claiming case: claimed goal stays commanded, verdict
+        # measured, exactly one warning per turn (verification +
+        # rejection of the same claim dedupe).
+        done = Action("done", object_id="body-5", goal_xy_cm=(54, 8))
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            logger.log_verification(1, done, PlacementVerification(
+                False, False, False, True, True, 12.5, "placement failed: at target"))
+            logger.log_rejection(1, done, "completion claim rejected: placement failed: at target")
+            logger.finish(success=False, outcome_kind="max_turns_exhausted", wall_seconds=0.1)
+            events = load_events(directory)
+            warnings = [e for e in events if e["kind"] == "estimate_as_fact"]
+            self.assertEqual(len(warnings), 1)
+            warning = warnings[0]
+            self.assertEqual(warning["check"], "done_claim_contradicted")
+            self.assertEqual(warning["claimed_object_id"], "body-5")
+            self.assertEqual(list(warning["claimed_goal_xy_cm"]), [54, 8])
+            self.assertEqual(warning["verification_distance_cm"], 12.5)
+            self.assertFalse(warning["verification_success"])
+            self.assertEqual(warning["provenance"]["claimed_goal_xy_cm"], "commanded")
+            self.assertEqual(warning["provenance"]["verification_distance_cm"], "measured")
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["counts"]["estimate_as_fact_events"], 1)
+            self.assertIn("Estimate-as-fact warnings",
+                          (directory / "summary.md").read_text())
+
+            # Rejection-only contradiction (wrong goal, rejected before
+            # verification) fires the same single warning; a confirmed
+            # done claim and a rejected move never fire.
+            other = Path(tempdir) / "rejected"
+            other_logger = create_run_logger(other, task="pick blue", model_id="muse-ember-1.1")
+            other_logger.log_rejection(1, done, "completion claim named a goal outside tolerance")
+            other_logger.log_rejection(2, Action("move", 0, 0, 0), "move rejected by guard")
+            other_logger.log_verification(3, done, PlacementVerification(
+                True, True, True, True, True, 0.0, "placement verified"))
+            other_logger.finish(success=False, outcome_kind="max_turns_exhausted", wall_seconds=0.1)
+            other_warnings = [e for e in load_events(other) if e["kind"] == "estimate_as_fact"]
+            self.assertEqual(len(other_warnings), 1)
+            self.assertEqual(other_warnings[0]["check"], "done_claim_contradicted")
+            self.assertIn("outside tolerance", other_warnings[0]["reason"])
+
+    def test_estimate_as_fact_unattributed_height_width_only(self):
+        # Perceived height/width with neither confidence nor a source
+        # locator fires once per object; the attributed intent-summary
+        # shape (confidence + source_frame, incl. grasp_z_cm) never does.
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            logger.log_observation(1, {
+                "frame_id": 1, "captured_at": 1.0, "camera": {}, "views": [],
+                "objects": [{"object_id": "body-5", "height_cm": 5.0, "width_cm": 4.0}]})
+            logger.log_model_call(1, {
+                "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1, "retry_count": 0,
+                "raw_response": "{}", "parsed_actions": [], "error": None,
+                "response_message": {"role": "assistant", "content": "{}"},
+                "sensor_summary": {"recent_turns": [], "objects_from_rgbd_segmentation": [{
+                    "id": "body-5", "height_cm": 5.0, "grasp_z_cm": 5.6,
+                    "confidence": 0.9, "source_frame": "primary"}]}})
+            logger.finish(success=False, outcome_kind="terminal_error", wall_seconds=0.1)
+            warnings = [e for e in load_events(directory) if e["kind"] == "estimate_as_fact"]
+            self.assertEqual(len(warnings), 1)
+            self.assertEqual(warnings[0]["check"], "unattributed_estimate")
+            self.assertEqual(warnings[0]["context"], "observation.objects")
+            self.assertEqual(warnings[0]["object_id"], "body-5")
+            self.assertEqual(warnings[0]["fields"], ["height_cm", "width_cm"])
+            self.assertEqual(warnings[0]["missing"],
+                             ["confidence", "source_frame/detector/source"])
+            self.assertEqual(warnings[0]["provenance"]["fields"], "inferred")
+
+    def test_legacy_artifacts_without_provenance_still_load(self):
+        # Pre-provenance artifacts carry neither key and must load
+        # unchanged; parity fixtures (untouched by this change) load too.
+        legacy_event = {"event_index": 0, "kind": "observation", "turn": 1,
+                        "objects": [{"height_cm": 5.0}]}
+        legacy_chat = {"turn": 1, "parsed_actions": [], "sensor_summary": None}
+        with tempfile.TemporaryDirectory() as tempdir:
+            events_path = Path(tempdir) / "events.jsonl"
+            events_path.write_text(json.dumps(legacy_event) + "\n", encoding="utf-8")
+            loaded = [json.loads(line) for line in events_path.read_text().splitlines()]
+            self.assertEqual(loaded, [legacy_event])
+            self.assertNotIn("provenance", loaded[0])
+            self.assertEqual(json.loads(json.dumps(legacy_chat)), legacy_chat)
+        fixtures = sorted((Path(__file__).parent / "fixtures" / "parity").glob("*.json"))
+        self.assertGreaterEqual(len(fixtures), 21)
+        for fixture in fixtures:
+            trace = json.loads(fixture.read_text(encoding="utf-8"))
+            self.assertIn("actions", trace)
+            self.assertNotIn("provenance", trace)
+
     def test_real_sim_wrist_and_primary_pngs_are_320x240(self):
         from roboarm.sim import TableSim
 

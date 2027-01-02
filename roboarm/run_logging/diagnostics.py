@@ -63,11 +63,16 @@ in any model prompt, sensor summary, or chat request):
   is present.
 - Sections unavailable in a given simulator degrade to per-entry
   ``*_error``/``error`` strings instead of failing capture.
+- ``provenance``/``provenance_schema_version``: stamped by
+  ``label_diagnostic`` (see ``provenance.py``) -- every GT section
+  present tagged ``measured``. Absent in older artifacts, which remain
+  readable untagged.
 """
 from __future__ import annotations
 
 from typing import Any, Mapping
 
+from .provenance import PROVENANCE_SCHEMA_VERSION, diagnostic_provenance
 from .sanitize import sanitize
 
 # Manifest stamp; bump rule in the module docstring above.
@@ -75,10 +80,20 @@ DIAGNOSTICS_SCHEMA_VERSION = 1
 
 
 def label_diagnostic(payload: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """Sanitize a diagnostic payload and mark it ``not_model_visible``."""
+    """Sanitize a diagnostic payload and mark it ``not_model_visible``.
+
+    Also stamps provenance (XR-Harness delta #1, see ``provenance.py``):
+    every GT section present is tagged ``measured`` -- the whole payload
+    is simulator physics read back by the harness, including clearance
+    arithmetic derived from measured AABBs (never from perception).
+    Writer-owned like ``not_model_visible``: a caller-supplied
+    ``provenance`` is replaced, not merged.
+    """
     if payload is None:
         return None
     clean = sanitize(dict(payload))
     if isinstance(clean, dict):
         clean["not_model_visible"] = True
+        clean["provenance"] = diagnostic_provenance(clean)
+        clean["provenance_schema_version"] = PROVENANCE_SCHEMA_VERSION
     return clean

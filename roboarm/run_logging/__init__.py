@@ -30,6 +30,15 @@ from .chat_history import (
 )
 from .diagnostics import label_diagnostic
 from .media import encode_png, save_png, save_sensor_npz, sha256_hex
+from .provenance import (
+    COMMANDED,
+    INFERRED,
+    MEASURED,
+    PROVENANCE_LEGEND,
+    PROVENANCE_SCHEMA_VERSION,
+    provenance_for_chat,
+    provenance_for_event,
+)
 from .sanitize import json_default, redact_text, sanitize
 from .session import (
     NULL_LOGGER,
@@ -41,8 +50,13 @@ from .session import (
 )
 
 __all__ = [
+    "COMMANDED",
+    "INFERRED",
+    "MEASURED",
     "NULL_LOGGER",
     "NullRunLogger",
+    "PROVENANCE_LEGEND",
+    "PROVENANCE_SCHEMA_VERSION",
     "RunLogger",
     "build_chat_artifact",
     "create_run_logger",
@@ -50,6 +64,8 @@ __all__ = [
     "encode_png",
     "json_default",
     "label_diagnostic",
+    "provenance_for_chat",
+    "provenance_for_event",
     "reasoning_format",
     "reasoning_present",
     "reasoning_readable",
