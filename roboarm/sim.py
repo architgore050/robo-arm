@@ -63,7 +63,7 @@ def _move_accepted(position_error_m, orientation_error_deg,
             and orientation_error_deg <= orientation_tolerance_deg)
 
 
-<def _quaternion_axis_angle(axis, angle_deg) -> tuple[float, float, float, float]:
+def _quaternion_axis_angle(axis, angle_deg) -> tuple[float, float, float, float]:
     """Unit xyzw quaternion for ``angle_deg`` about ``axis`` (right-hand rule)."""
     half = math.radians(angle_deg) / 2
     scale = math.sin(half)

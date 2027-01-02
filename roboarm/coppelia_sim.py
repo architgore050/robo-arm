@@ -39,7 +39,7 @@ from .constants import (
     WORKSPACE_WIDTH_CM,
 )
 from .settings import COPPELIA_HOST_DEFAULT, COPPELIA_PORT_DEFAULT
-<from .sim import (
+from .sim import (
     SimObject,
     _aabbs_overlap,
     _action_angles,
