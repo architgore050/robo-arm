@@ -20,7 +20,7 @@ FROM ${BASE_IMAGE}
 ARG COPPELIASIM_RELEASE=V4_10_0_rev0
 ARG COPPELIASIM_ARCHIVE=CoppeliaSim_Edu_V4_10_0_rev0_Ubuntu22_04.tar.xz
 ARG COPPELIASIM_URL=https://downloads.coppeliarobotics.com/previousVersions/${COPPELIASIM_RELEASE}/${COPPELIASIM_ARCHIVE}
-ARG COPPELIASIM_SHA256=0578b198429c2818ec81e0201096feb9eb1a7b1e68aa9efdc127b9576d2281e5
+ARG COPPELIASIM_SHA256=7449f483f7974a664b036da524e2e45aee0753f30b08580533cc482c0d3129c8
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -37,10 +37,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 WORKDIR /app
 
-# Install headless Xvfb, Qt/XCB/OpenGL runtime libraries, curl/xz-utils, and Python 3.
+# Install headless Xvfb, Qt/XCB/OpenGL runtime libraries, curl/xz-utils, and Python 3.12
+# (requirements-common.txt pins numpy==2.6.0, which requires Python >= 3.12 to match CI).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl xz-utils \
-      python3 python3-pip python3-venv \
+      ca-certificates curl xz-utils gnupg software-properties-common \
       xvfb libgl1 libglu1-mesa \
       libx11-6 libxcb1 libxau6 \
       libxkbcommon-x11-0 libxcb-cursor0 libxcb-xinerama0 \
@@ -48,6 +48,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libxcb-render-util0 libxcb-shape0 \
       libavcodec58 libavformat58 libswscale5 \
       libraw1394-11 libmpfr6 libusb-1.0-0 \
+    && add-apt-repository -y ppa:deadsnakes/ppa \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      python3.12 python3.12-venv \
     && rm -rf /var/lib/apt/lists/*
 
 # Fetch and cryptographically verify CoppeliaSim Edu 4.10.0 rev0 (Ubuntu 22.04).
@@ -57,7 +60,7 @@ RUN curl -fsSL "${COPPELIASIM_URL}" -o "/tmp/${COPPELIASIM_ARCHIVE}" \
     && rm -f "/tmp/${COPPELIASIM_ARCHIVE}"
 
 # Dedicated virtualenv avoids --break-system-packages and surfaces pip errors directly.
-RUN python3 -m venv /opt/venv
+RUN python3.12 -m venv /opt/venv
 
 # Install CoppeliaSim Python client + numpy (no PyBullet required).
 # Uses POSIX find (compatible with /bin/sh) so offline /wheelhouse installs work
