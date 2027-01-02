@@ -8,7 +8,8 @@ fields (``total_tokens`` etc.) and the narrative key ``author`` are kept.
 String values additionally have environment credential values, bearer
 tokens, ``sk-...`` tokens, and credential URL query parameters scrubbed.
 Free text likewise has credential ``key[:=]value`` assignments (including
-JSON-in-string and header forms), ``Authorization`` scheme/raw values, and
+JSON-in-string and header forms), ``Authorization`` scheme/raw values
+(including multi-parameter ``Digest`` values), and
 credential URL userinfo passwords, ``sig`` parameters, and credential
 path segments scrubbed. Mapping-valued ``*_tokens_details``/``tokens``
 usage subtrees recurse counts-only (numeric/``None`` leaves and
@@ -38,6 +39,11 @@ _SECRET_ENV_HINTS = (
 )
 _REDACTED = "[REDACTED]"
 
+# Substring vocabulary is shared by structured keys and free text by
+# design (issues #127/#32): lookalikes such as `authorship=`,
+# `tokenizer=` and `secretary=` therefore redact in artifact copies --
+# the same semantics the structured path has always had, kept so a
+# credential substring inside a longer real key name cannot slip by.
 _KEY_SUBSTRINGS = (
     "api_key", "apikey", "token", "secret", "auth", "session", "cookie",
     "password", "credential", "passwd", "private_key", "accesskey",
@@ -58,7 +64,7 @@ _SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
 # narrative like "token count is 3" survives.
 _TOKEN_VALUE_RE = re.compile(r"(?i)\b(token)(\s+)(\S+)")
 _URL_PARAM_RE = re.compile(r"([?&])([A-Za-z0-9_.\-~]+)=([^&\s\"'<>]+)")
-_NUMERIC_VALUE_RE = re.compile(r"-?\d+(\.\d+)?")
+_NUMERIC_VALUE_RE = re.compile(r"-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 # Free-text credential assignment: bare key=value, header key: value, and
 # JSON-in-string pairs. The key is gated by _key_is_secret in the callback,
 # so the vocabulary lives in exactly one place. Unquoted values stop at
@@ -85,9 +91,19 @@ _CREDENTIAL_ASSIGNMENT_RE = re.compile(
     r"(?P<sep>\s*[:=]\s*)"
     r"(?:(?P<vqopen>\\?\")(?P<vq>(?:[^\"\\]|\\(?!\"))*)(?P<vqclose>\\?\")"
     r"|(?P<vsopen>\\?')(?P<vs>(?:[^'\\]|\\(?!'))*)(?P<vsclose>\\?')"
+    r"|(?P<vb>\[[^\s\"',;&<>\]\)}]+\])"
     r"|(?P<vu>[^\s\"',;&<>\[\]\)}]{1,64}))"
 )
 _UNQUOTED_VALUE_TAIL_RE = re.compile(r"[^\s\"',;&<>\[\]\)}]*")
+# `&` tail extension (issue #127): an unquoted `=` value cut at `&` keeps
+# leaking the tail (`password=abc&<tail>`). A following `&segment` with no
+# `=` before the next delimiter is a value continuation, not a new URL
+# parameter (`&ok=1` keeps its boundary), so a redacted `=` assignment
+# extends over such segments. Space/comma/semicolon tails stay cut: they
+# are narrative and JSON/cookie separators, indistinguishable from a
+# continuation (accepted bound, solutions/32 §7).
+_AMP_SEGMENT_RE = re.compile(r"[^\s\"',;&<>\[\]\)}=]+")
+_BRACKETED_VALUE_RE = re.compile(r"\[(?P<value>[^\s\"',;&<>\]\)}]+)\]")
 # Long-key rescue (issue #133): maximal key-char runs of 65+ chars, their
 # separator, and quoted/unquoted values delimited exactly as in
 # _CREDENTIAL_ASSIGNMENT_RE above.
@@ -99,12 +115,27 @@ _SINGLE_QUOTED_VALUE_RE = re.compile(
     r"(?P<open>\\?')(?P<value>(?:[^'\\]|\\(?!'))*)(?P<close>\\?')")
 _UNQUOTED_VALUE_RUN_RE = re.compile(r"[^\s\"',;&<>\[\]\)}]+")
 _AUTHORIZATION_RE = re.compile(
-    r"(?i)\b(authorization)(\s*[:=]\s*)"
-    r"(?:([A-Za-z][A-Za-z0-9_-]*)\s+)?"
+    r"(?i)\b(?P<key>authorization)(?P<sep>\s*[:=]\s*)"
+    # Multi-parameter Digest values (issue #127): the whole
+    # `name=value` parameter list (quoted or bare values, comma/space
+    # separated) is consumed as the payload, so a trailing
+    # `response="<fake>"` cannot strand past the first token.
+    r"(?:(?P<dscheme>Digest)\s+"
+    r"(?P<dparams>(?:[A-Za-z][A-Za-z0-9_-]*="
+    r"(?:\"[^\"]*\"|\[REDACTED\]|[^\s,;\"'<>\[\]\)}]+)"
+    r"(?:\s*,\s*|\s+)?)+)"
+    r"|(?:(?P<scheme>[A-Za-z][A-Za-z0-9_-]*)\s+)?"
     # The [REDACTED] alternative keeps an already-redacted scheme+payload
     # (Authorization=Basic [REDACTED]) a fixed point instead of letting
     # the single-token `=` rule re-redact the scheme word on a re-pass.
-    r"((?:\[REDACTED\]|[^\s,;\"'<>\[\]\)}]+))"
+    r"(?P<value>(?:\[REDACTED\]|[^\s,;\"'<>\[\]\)}]+)))"
+)
+# Parameter tail after a `Digest` scheme word in a non-exact assignment
+# (padded authorization keys, `token=Digest ...`; issue #181 extends the
+# assignment scanner to consume it -- see _SCHEME_TAIL_RE there).
+_DIGEST_PARAMS_TAIL_RE = re.compile(
+    r"(?:(?:\s*,\s*|\s+)[A-Za-z][A-Za-z0-9_-]*="
+    r"(?:\"[^\"]*\"|\[REDACTED\]|[^\s,;\"'<>\[\]\)}]+))+"
 )
 # Scheme is bounded (issue #124); username is delimiter-bounded only
 # (issue #133): a username scan can only start after a <=32-char scheme
@@ -114,9 +145,17 @@ _AUTHORIZATION_RE = re.compile(
 _URL_USERINFO_RE = re.compile(
     r"([A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s/:@\"'<>]+:)([^\s/@\"'<>]+)(@)"
 )
+# Credential path segments (issues #127): the credential word must be a
+# whole `-`/`_`-separated component of the segment (exact, prefixed such
+# as `x-token`, suffixed such as `reset-password`, or plural such as
+# `tokens`), so `/x-token/<v>`, `/tokens/<v>` and `/reset-password/<v>`
+# redact while substring lookalikes (`/design/`, `/signal/`,
+# `/tokenizer/`) survive -- the §2.7 anti-substring stance, extended to
+# compound segments only.
 _CREDENTIAL_PATH_RE = re.compile(
-    r"(?i)/(api[-_]?key|credentials|credential|signature|token|secret|"
-    r"session|password|passwd|sig|reset)/([^\s/\"'<>?#\[\]\)},;]+)"
+    r"(?i)/((?:[A-Za-z0-9]+[-_])*(?:api[-_]?key|apikey|credentials?|tokens?|"
+    r"secrets?|signature|token|secret|session|password|passwd|sig|reset)"
+    r"(?:[-_][A-Za-z0-9]+)*)/([^\s/\"'<>?#\[\]\)},;]+)"
 )
 
 
@@ -170,16 +209,29 @@ def _is_credential_shaped(value: str) -> bool:
     # Bound for unquoted-colon assignments and single-token Authorization
     # values, so narrative like "token: expected ..." survives. (The bare
     # "token <value>" rule above keeps its own looser bound, as before.)
+    # Issue #127: a short mixed letter+digit value (`password: hunter2`)
+    # is credential-shaped even below 8 chars, while the pure-alpha
+    # short-colon bound stays preserved by design (`token: abc`,
+    # `secret: xyz`, `token: abcdefgh` -- indistinguishable from the
+    # `token: expected ...` narrative carve-out; solutions/32 §2.2.3/§7).
     if len(value) >= 12:
         return True
-    return len(value) >= 8 and (
+    if len(value) >= 8 and (
         any(ch.isdigit() for ch in value) or any(c in value for c in "-_./+=")
-    )
+    ):
+        return True
+    return len(value) >= 4 and any(ch.isdigit() for ch in value) \
+        and any(ch.isalpha() for ch in value)
 
 
 def _redact_url_params(text: str) -> str:
     def replace(match: re.Match) -> str:
         param = match.group(2)
+        # Numeric token counts keep the structured-path carve-out in URL
+        # form too (`?total_tokens=1e5`, issue #127).
+        if _is_token_count_name(_normalize_key(param)) \
+                and _NUMERIC_VALUE_RE.fullmatch(match.group(3)):
+            return match.group(0)
         if _key_is_secret(param):
             return f"{match.group(1)}{param}={_REDACTED}"
         return match.group(0)
@@ -211,12 +263,19 @@ def _credential_assignment_replacement(
     normalized = _normalize_key(key)
     if not _key_is_secret(key):
         return None, key_end
+    bracketed = False
     if match.group("vq") is not None:
         value = match.group("vq")
         open_delim, close_delim, quoted = match.group("vqopen"), match.group("vqclose"), True
     elif match.group("vs") is not None:
         value = match.group("vs")
         open_delim, close_delim, quoted = match.group("vsopen"), match.group("vsclose"), True
+    elif match.group("vb") is not None:
+        # Bracketed value (`token=[<fake>]`, issue #127): the marker
+        # itself carries the brackets, so `[REDACTED]` output
+        # re-matches and reproduces itself (idempotent).
+        value = match.group("vb")[1:-1]
+        open_delim, close_delim, quoted, bracketed = "", "", False, True
     else:
         value, open_delim, close_delim, quoted = match.group("vu"), "", "", False
     if not value:
@@ -228,7 +287,7 @@ def _credential_assignment_replacement(
         return None, key_end
     effective_end = match.end()
     full_value = value
-    if not quoted and len(value) == 64:
+    if not quoted and not bracketed and len(value) == 64:
         tail = _UNQUOTED_VALUE_TAIL_RE.match(text, match.end())
         if tail is not None and tail.end() > match.end():
             effective_end = tail.end()
@@ -245,6 +304,16 @@ def _credential_assignment_replacement(
     if "=" not in sep and not quoted and "-" not in key \
             and not _is_credential_shaped(full_value):
         return None, key_end
+    if not quoted and not bracketed and "=" in sep:
+        # Extend over `&segment` continuations with no following `=`
+        # (see _AMP_SEGMENT_RE); `&name=value` boundaries stay intact.
+        while effective_end < len(text) and text[effective_end] == "&":
+            segment = _AMP_SEGMENT_RE.match(text, effective_end + 1)
+            if segment is None or (
+                segment.end() < len(text) and text[segment.end()] == "="
+            ):
+                break
+            effective_end = segment.end()
     return (
         f"{match.group('prefix')}{key}{match.group('kquote')}{sep}"
         f"{open_delim}{_REDACTED}{close_delim}",
@@ -319,12 +388,20 @@ def _redact_long_credential_assignments(text: str) -> str:
             _DOUBLE_QUOTED_VALUE_RE.match(text, value_start)
             or _SINGLE_QUOTED_VALUE_RE.match(text, value_start)
         )
+        bracketed = False
         if quoted_match is not None:
             value = quoted_match.group("value")
             content_start = quoted_match.start("value")
             close_delim = quoted_match.group("close")
             effective_end = quoted_match.end()
             quoted = True
+        elif (bracket_match := _BRACKETED_VALUE_RE.match(text, value_start)) is not None:
+            value = bracket_match.group("value")
+            content_start = value_start
+            close_delim = ""
+            effective_end = bracket_match.end()
+            quoted = False
+            bracketed = True
         else:
             value_match = _UNQUOTED_VALUE_RUN_RE.match(text, value_start)
             if value_match is None:
@@ -343,6 +420,16 @@ def _redact_long_credential_assignments(text: str) -> str:
         if sep == ":" and not quoted and "-" not in key \
                 and not _is_credential_shaped(value):
             continue
+        if not quoted and not bracketed and sep == "=":
+            # `&segment` continuation extension, mirroring the primary
+            # scanner (issue #127; see _AMP_SEGMENT_RE).
+            while effective_end < length and text[effective_end] == "&":
+                segment = _AMP_SEGMENT_RE.match(text, effective_end + 1)
+                if segment is None or (
+                    segment.end() < length and text[segment.end()] == "="
+                ):
+                    break
+                effective_end = segment.end()
         parts.append(text[copied_until:content_start])
         parts.append(_REDACTED)
         parts.append(close_delim)
@@ -353,11 +440,14 @@ def _redact_long_credential_assignments(text: str) -> str:
 
 
 def _redact_authorization(match: re.Match) -> str:
-    _word, sep, scheme, value = match.groups()
+    if match.group("dscheme") is not None:
+        return f"{match.group('key')}{match.group('sep')}" \
+            f"{match.group('dscheme')} {_REDACTED}"
+    scheme, value = match.group("scheme"), match.group("value")
     if scheme is not None:
-        return f"{match.group(1)}{sep}{scheme} {_REDACTED}"
-    if "=" in sep or _is_credential_shaped(value):
-        return f"{match.group(1)}{sep}{_REDACTED}"
+        return f"{match.group('key')}{match.group('sep')}{scheme} {_REDACTED}"
+    if "=" in match.group("sep") or _is_credential_shaped(value):
+        return f"{match.group('key')}{match.group('sep')}{_REDACTED}"
     return match.group(0)
 
 

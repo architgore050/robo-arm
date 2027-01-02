@@ -423,6 +423,73 @@ class RunArtifactsTests(unittest.TestCase):
                     once_dict = sanitize({"raw_response": text})
                     self.assertEqual(sanitize(once_dict), once_dict)
 
+    def test_sanitize_issue127_grouped_residuals(self):
+        # Issue #127 (PR #119 grouped residuals): Digest multi-parameter
+        # values, compound credential path segments, unquoted `&`/
+        # bracketed value tails, short mixed-alnum colon values, and
+        # exponent numeric token counts. Sub-items the issue marks as
+        # spec-accepted bounds (solutions/32 §2/§7) are pinned as
+        # preserved below: short pure-alpha unquoted-colon values
+        # (`token: abc` -- indistinguishable from the `token: expected`
+        # narrative carve-out), space-delimiter tails, and the inherited
+        # substring-vocabulary false positives (`authorship=` etc.,
+        # same semantics as the structured path).
+        planted = "planted-value-12345"
+        redacted_forms = [
+            ("password: hunter2", "password: [REDACTED]"),
+            ("password=abc&tailfake123", "password=[REDACTED]"),
+            ("password=abc&ok=1", "password=[REDACTED]&ok=1"),
+            ("token=[bracketfake123]", "token=[REDACTED]"),
+            ('Authorization: Digest username="u", '
+             'response="digestfake123", nonce="n123"',
+             "Authorization: Digest [REDACTED]"),
+            ("authorization: digest response=fake12345",
+             "authorization: digest [REDACTED]"),
+            (f"https://h.test/x-token/{planted}/next",
+             "https://h.test/x-token/[REDACTED]/next"),
+            (f"https://h.test/tokens/{planted}/next",
+             "https://h.test/tokens/[REDACTED]/next"),
+            (f"https://h.test/reset-password/{planted}/done",
+             "https://h.test/reset-password/[REDACTED]/done"),
+            (f"https://h.test/access-token/{planted}",
+             "https://h.test/access-token/[REDACTED]"),
+        ]
+        preserved = [
+            "token: abc",
+            "secret: xyz",
+            "token: abcdefgh",
+            "token: expected a move action",
+            "session: 3 blocks moved",
+            "total_tokens=1e5",
+            "total_tokens=1.5e-3",
+            "?total_tokens=1e5&ok=1",
+            '{"total_tokens": 1e5}',
+            "https://h.test/design/pathfake123",
+            "https://h.test/signal/pathfake123",
+            "https://h.test/tokenizer/pathfake123",
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in redacted_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text in preserved:
+                with self.subTest(text=text):
+                    self.assertEqual(sanitize(text), text)
+            # Space-delimiter tail stays cut (accepted bound): the word
+            # after the space is narrative-separator text, not consumed.
+            self.assertEqual(
+                sanitize("password=abc12345678 word"),
+                "password=[REDACTED] word")
+            # Inherited substring false positives keep the structured
+            # path's semantics in free text (accepted bound, #127 item 5).
+            for key in ("authorship", "tokenizer", "secretary"):
+                with self.subTest(key=key):
+                    cleaned = sanitize(f"{key}={planted}")
+                    self.assertNotIn(planted, cleaned)
+                    self.assertIn("[REDACTED]", cleaned)
+
     def test_sanitize_long_unspaced_token_is_linear(self):
         # Issue #124 regression: a 32KB unspaced token took ~12s with the
         # unbounded key quantifier. Bounded keys keep the scan linear;
