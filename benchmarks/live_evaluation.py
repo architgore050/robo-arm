@@ -610,6 +610,7 @@ def run_live_matrix(
                     error: str | None = None
                     exception_outcome_kind = None
                     finished = False
+                    recorded = False
                     try:
                         returned = episode_runner(
                             model_id=model_ids.get(model, model),
@@ -652,6 +653,7 @@ def run_live_matrix(
                                 episode_dir=episode_dir, success=success, error=error,
                                 episode_started=episode_started, artifacts=artifacts, outcome=outcome,
                                 exception_outcome_kind=exception_outcome_kind))
+                            recorded = True
                             try:
                                 artifacts.finish(success=False, outcome=error_outcome, error=error,
                                                  wall_seconds=time.perf_counter() - episode_started)
@@ -669,8 +671,26 @@ def run_live_matrix(
                                 # re-raise it instead of swallowing it.
                                 raise pending
                             raise
-                        artifacts.finish(success=False, outcome=error_outcome, error=error,
-                                         wall_seconds=time.perf_counter() - episode_started)
+                        # #205: the continue_after_error=True (default)
+                        # branch gets the same append-before-finish
+                        # ordering as #201 above. The episode is recorded
+                        # first, so a finish failure cannot drop it or
+                        # abort the matrix; it is swallowed here (the
+                        # runner error is already the recorded error)
+                        # and the remaining episodes still run. A
+                        # BaseException from finish is not swallowed: it
+                        # propagates with the episode already recorded.
+                        results.append(_episode_result(
+                            model=model, scenario=scenario, seed=seed, modality=modality,
+                            episode_dir=episode_dir, success=success, error=error,
+                            episode_started=episode_started, artifacts=artifacts, outcome=outcome,
+                            exception_outcome_kind=exception_outcome_kind))
+                        recorded = True
+                        try:
+                            artifacts.finish(success=False, outcome=error_outcome, error=error,
+                                             wall_seconds=time.perf_counter() - episode_started)
+                        except Exception:
+                            pass  # episode already recorded; never abort the matrix for it
                         finished = True
                     except BaseException as exc:
                         # #169: structured precedence applies to interrupts
@@ -690,6 +710,7 @@ def run_live_matrix(
                             episode_dir=episode_dir, success=success, error=error,
                             episode_started=episode_started, artifacts=artifacts, outcome=outcome,
                             exception_outcome_kind=exception_outcome_kind))
+                        recorded = True
                         if not finished:
                             aborted_outcome: dict[str, Any] = {"aborted": True}
                             if exception_outcome_kind:
@@ -700,11 +721,12 @@ def run_live_matrix(
                             except Exception:
                                 pass  # never mask the interrupt with a recording failure
                         raise
-                    results.append(_episode_result(
-                        model=model, scenario=scenario, seed=seed, modality=modality,
-                        episode_dir=episode_dir, success=success, error=error,
-                        episode_started=episode_started, artifacts=artifacts, outcome=outcome,
-                        exception_outcome_kind=exception_outcome_kind))
+                    if not recorded:
+                        results.append(_episode_result(
+                            model=model, scenario=scenario, seed=seed, modality=modality,
+                            episode_dir=episode_dir, success=success, error=error,
+                            episode_started=episode_started, artifacts=artifacts, outcome=outcome,
+                            exception_outcome_kind=exception_outcome_kind))
                     _, payload = _summary_payload(
                         run_id, model_list, scenario_list, seed_list, results,
                         complete=False, interrupted_by=None)

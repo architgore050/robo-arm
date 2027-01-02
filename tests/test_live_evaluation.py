@@ -847,6 +847,70 @@ class LiveEvaluationTests(unittest.TestCase):
             self.assertFalse(summary["episodes"][0]["success"])
             self.assertEqual(summary["episodes"][0]["error"], "RuntimeError: bad model response")
 
+    def test_finish_failure_on_continue_path_records_episode_and_continues(self):
+        # #205 (mirroring #201): ordinary-Exception runner under the
+        # default continue_after_error=True, plus a failing
+        # EpisodeArtifacts.finish — each episode must still be appended
+        # and counted, the finish failure swallowed, and the matrix must
+        # continue to completion instead of aborting with the episode
+        # dropped (previously episode_count == 0).
+        def runner(**kwargs):
+            raise RuntimeError("plain bad")
+
+        def boom_finish(self, **kwargs):
+            raise RuntimeError("finish boom")
+
+        with tempfile.TemporaryDirectory() as tempdir, \
+                patch.object(EpisodeArtifacts, "finish", boom_finish):
+            report = run_live_matrix(
+                models=("vision",), scenarios=("two_object_sort",), seeds=(0, 1),
+                artifact_root=tempdir, episode_runner=runner,
+                task_factory=lambda s, seed: "task",
+                modality_by_model={"vision": "rgb+sensor_summary"},
+            )
+            self.assertEqual(len(report.episodes), 2)
+            self.assertEqual([episode.seed for episode in report.episodes], [0, 1])
+            self.assertTrue(all(not episode.success for episode in report.episodes))
+            self.assertTrue(all(episode.error == "RuntimeError: plain bad"
+                                  for episode in report.episodes))
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["episode_count"], 2)
+            self.assertTrue(summary["complete"])
+            self.assertIsNone(summary["interrupted_by"])
+
+    def test_finish_failure_on_continue_path_then_successful_episode(self):
+        # #205: a finish failure on a continued error episode must not
+        # prevent the next (successful) episode from running and being
+        # recorded as a success.
+        finish_calls = []
+
+        def runner(**kwargs):
+            if kwargs["seed"] == 0:
+                raise RuntimeError("plain bad")
+            return {"success": True}
+
+        def flaky_finish(self, **kwargs):
+            finish_calls.append(1)
+            if len(finish_calls) == 1:
+                raise RuntimeError("finish boom")
+            return None
+
+        with tempfile.TemporaryDirectory() as tempdir, \
+                patch.object(EpisodeArtifacts, "finish", flaky_finish):
+            report = run_live_matrix(
+                models=("vision",), scenarios=("two_object_sort",), seeds=(0, 1),
+                artifact_root=tempdir, episode_runner=runner,
+                task_factory=lambda s, seed: "task",
+                modality_by_model={"vision": "rgb+sensor_summary"},
+            )
+            self.assertEqual(len(report.episodes), 2)
+            self.assertFalse(report.episodes[0].success)
+            self.assertEqual(report.episodes[0].error, "RuntimeError: plain bad")
+            self.assertTrue(report.episodes[1].success)
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["episode_count"], 2)
+            self.assertTrue(summary["complete"])
+
     def test_termination_category_exact_string_fallback_table(self):
         budget = ("(per-attempt timeout 60s, nominal worst-case turn budget 183s; "
                   "per-attempt socket timeouts, not a total deadline)")
