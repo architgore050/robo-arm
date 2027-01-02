@@ -671,6 +671,88 @@ class RunArtifactsTests(unittest.TestCase):
                     self.assertLess(time.perf_counter() - start, 1.0)
                     self.assertNotIn(planted, cleaned)
 
+    def test_sanitize_issue209_210_211_review_regressions(self):
+        # PR #206 review follow-ups. #209: alphanumeric/hyphen/underscore
+        # custom scheme words (OAuth2/MAC-HMAC/...) stranded payloads
+        # after secret keys -- the `.isalpha()` gate now admits
+        # scheme-shaped words (short, non-alpha at index >= 3, no long
+        # digit run; digit-leading/long values keep the plain-value
+        # path), and an already-redacted colon payload is a fixed point
+        # (a shaped scheme word like `OAuth2` must not re-redact on
+        # pass 2).
+        # #210: `&segment`/`&param=value` continuations after quoted
+        # Digest parameters stranded on the primary and exact-key
+        # scanners (non-idempotent on the assignment form); all three
+        # scanners now consume them, keeping `&ok=1` boundaries.
+        # #211: colon-bearing passwords regressed to verbatim when `:`
+        # left the password class; admitted again (stops at `/`/`?`/`#`,
+        # ports and path/query `@`s stay preserved).
+        planted = "planted-value-12345"
+        long_token_key = "token" + "a" * 60
+        long_auth_key = "authorization" + "a" * 60
+        redacted_forms = [
+            (f"api_key=OAuth2 {planted}", "api_key=OAuth2 [REDACTED]"),
+            (f"api_key=MAC-HMAC {planted}", "api_key=MAC-HMAC [REDACTED]"),
+            (f"api_key=Custom2x {planted}", "api_key=Custom2x [REDACTED]"),
+            (f"token=MAC_OAuth {planted}", "token=MAC_OAuth [REDACTED]"),
+            (f"api_key: MAC-HMAC {planted}", "api_key: MAC-HMAC [REDACTED]"),
+            (f"{long_token_key}=OAuth2 {planted}",
+             f"{long_token_key}=OAuth2 [REDACTED]"),
+            (f"{long_token_key}: MAC-HMAC {planted}",
+             f"{long_token_key}: MAC-HMAC [REDACTED]"),
+            (f"{long_auth_key}=OAuth2 {planted}",
+             f"{long_auth_key}=OAuth2 [REDACTED]"),
+            ("api_key: OAuth2 [REDACTED]", "api_key: OAuth2 [REDACTED]"),
+            (f'token=Digest username="u"&{planted}',
+             "token=Digest [REDACTED]"),
+            (f'Authorization: Digest username="u"&{planted}',
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Digest username="u"&nonce={planted}',
+             "token=Digest [REDACTED]"),
+            (f'token=Digest username="u"&nonce="{planted}"',
+             "token=Digest [REDACTED]"),
+            (f'Authorization: Digest username="u"&nonce={planted}',
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Digest username="u"&"{planted}"',
+             "token=Digest [REDACTED]"),
+            (f"{long_token_key}=Digest username=\"u\"&{planted}",
+             f"{long_token_key}=Digest [REDACTED]"),
+            (f'token=Digest username="u"&{planted}&ok=1',
+             "token=Digest [REDACTED]&ok=1"),
+            (f"https://user:pa:ss@{planted}@h.test/p",
+             "https://user:[REDACTED]@h.test/p"),
+        ]
+        preserved = [
+            "token: expected a move action",
+            "token: Custom scheme explained",
+            "https://user@h.test/",
+            "https://user@h.test:8080/path",
+            "https://user:pass@h.test/p@x?next=a@b",
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in redacted_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text in preserved:
+                with self.subTest(text=text):
+                    if "user:pass" in text:
+                        self.assertNotIn("pass", sanitize(text))
+                        continue
+                    self.assertEqual(sanitize(text), text)
+            # Colon-heavy password scans stay linear.
+            for text in (
+                "https://user:" + "p:" * 50000,
+                ("https://user:p:a@" + planted + "@h.test/p ") * 1000,
+            ):
+                with self.subTest(length=len(text)):
+                    start = time.perf_counter()
+                    cleaned = sanitize(text)
+                    self.assertLess(time.perf_counter() - start, 1.0)
+                    self.assertNotIn(planted, cleaned)
+
     def test_sanitize_issue181_probes_are_linear(self):
         # Issue #181 timing: literal-`@` usernames, digit-heavy schemes,
         # and scheme-word tails must not reintroduce quadratic scans
