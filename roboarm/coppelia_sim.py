@@ -451,15 +451,27 @@ class _CoppeliaSession:
     def close(self) -> None:
         """Release the namespaces; a client the backend created is shut down, an injected one is left alone."""
         self._open = False
+        failures: list[tuple[str, Exception]] = []
         if self._owns_client and self.client is not None:
             try:
                 self.client.socket.close()
+            except Exception as exc:
+                failures.append(("socket.close", exc))
+            try:
                 self.client.context.term()
             except Exception as exc:
-                raise RuntimeError(f"closing the ZMQ remote API client for {self.host}:{self.port} failed: "
-                                   f"{type(exc).__name__}: {exc}") from exc
+                failures.append(("context.term", exc))
             self._owns_client = False
         self.sim = self.simIK = None
+        if failures:
+            if len(failures) == 1:
+                _, exc = failures[0]
+                detail = f"{type(exc).__name__}: {exc}"
+            else:
+                detail = "; ".join(f"{step}: {type(exc).__name__}: {exc}" for step, exc in failures)
+            raise RuntimeError(
+                f"closing the ZMQ remote API client for {self.host}:{self.port} failed: {detail}"
+            ) from failures[-1][1]
 
     # -- simulation lifecycle ---------------------------------------------------------
     @_remote
@@ -1552,6 +1564,8 @@ class CoppeliaTableSim:
         if self._grasp_constraint is not None:
             if self._attached_body_id is not None:
                 self._session.set_object_parent(self._attached_body_id, self._session.sim.handle_world, True)
+                self._attached_body_id = None
+                self.held = None
             self._session.remove_objects([self._grasp_constraint])
             self._untrack(self._grasp_constraint)
             self._grasp_constraint = None
@@ -1630,7 +1644,6 @@ class CoppeliaTableSim:
         self.arm_joints, self.gripper_joints, self.pads = [], [], []
         self._joint_limits, self._ik_solution = [], None
         self.camera = self.wrist_camera = None
-        self.simulator_version = None
         if close_session and not errors:
             session.close()
         if errors:
