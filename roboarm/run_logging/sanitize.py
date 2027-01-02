@@ -176,9 +176,13 @@ _SCHEME_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-"
 )
 # Known Authorization scheme words whose payload a scheme-word tail
-# consumes (issue #181). Authorization-prefixed keys additionally treat
-# any purely alphabetic first word as a scheme, mirroring the exact-key
-# Authorization rule (see _credential_assignment_replacement).
+# consumes (issue #181). Purely alphabetic first words are additionally
+# treated as (possibly custom) scheme words after authorization-prefixed
+# keys (any separator, mirroring the exact-key Authorization rule) and
+# after any secret key on the strong `=` anchor, plus on unquoted colons
+# when the payload itself is credential-shaped (#203 -- see
+# _credential_assignment_replacement). Colon narrative with an
+# unshaped payload (`token: expected ...`) stays preserved.
 _AUTH_SCHEME_WORDS = frozenset({
     "basic", "bearer", "digest", "negotiate", "ntlm", "hmac", "mutual",
     "token", "aws4-hmac-sha256",
@@ -272,6 +276,17 @@ def _is_credential_shaped(value: str) -> bool:
         and any(ch.isalpha() for ch in value)
 
 
+def _scheme_payload_is_shaped(payload: str) -> bool:
+    """Credential-shaped check for a scheme-tail payload (#203).
+
+    Surrounding matching quotes are stripped first, so a quoted
+    payload (`token: Custom "<fake>"`) is judged on its contents.
+    """
+    if len(payload) >= 2 and payload[0] in "\"'" and payload[-1] == payload[0]:
+        payload = payload[1:-1]
+    return _is_credential_shaped(payload)
+
+
 def _redact_url_params(text: str) -> str:
     def replace(match: re.Match) -> str:
         param = match.group(2)
@@ -346,15 +361,21 @@ def _credential_assignment_replacement(
         return None, effective_end
     sep = match.group("sep")
     if not quoted and not bracketed:
-        # Scheme-word payload tails (issue #181): a known auth scheme
-        # word -- or, after an authorization-prefixed (padded) key, any
-        # purely alphabetic first word, mirroring the exact-key
-        # Authorization rule -- followed by its payload consumes the
-        # payload instead of stranding it (`token=Basic <fake>`,
-        # `authorizationaaa=Basic <fake>`). The scheme word is preserved,
-        # mirroring _redact_authorization, and an already-redacted
-        # payload reproduces verbatim (idempotent). Digest parameter
-        # lists are consumed whole.
+        # Scheme-word payload tails (issues #181/#203): a known auth
+        # scheme word, or any purely alphabetic first word treated as
+        # a (possibly custom, e.g. MAC/OAuth/ApiKey) scheme word,
+        # followed by its payload consumes the payload instead of
+        # stranding it (`token=Basic <fake>`,
+        # `authorizationaaa=Basic <fake>`, `api_key=MAC <fake>`). The
+        # scheme word is preserved, mirroring _redact_authorization,
+        # and an already-redacted payload reproduces verbatim
+        # (idempotent). Digest parameter lists are consumed whole.
+        # Unknown scheme words are consumed unconditionally after
+        # authorization-prefixed keys and on the strong `=` anchor
+        # (accepted narrative cost: `token=Hello world` redacts
+        # `world`); on an unquoted colon they are consumed only when
+        # the payload is credential-shaped, so colon narrative
+        # (`token: expected a move action`) stays preserved.
         if full_value.lower() == "digest":
             params = _DIGEST_PARAMS_TAIL_RE.match(text, effective_end)
             if params is not None:
@@ -363,13 +384,17 @@ def _credential_assignment_replacement(
                     f"{full_value} {_REDACTED}",
                     params.end(),
                 )
-        if full_value.lower() in _AUTH_SCHEME_WORDS or (
-            normalized.startswith("authorization")
-            and full_value.isalpha()
+        known_scheme = full_value.lower() in _AUTH_SCHEME_WORDS
+        alpha_scheme = full_value.isalpha() \
             and _SCHEME_WORD_RE.fullmatch(full_value)
-        ):
+        if known_scheme or alpha_scheme:
             tail = _SCHEME_TAIL_RE.match(text, effective_end)
-            if tail is not None:
+            if tail is not None and (
+                known_scheme
+                or normalized.startswith("authorization")
+                or "=" in sep
+                or _scheme_payload_is_shaped(tail.group("payload"))
+            ):
                 tail_end = tail.end()
                 if "=" in sep:
                     # `&segment` continuation of the payload, mirroring
@@ -510,20 +535,26 @@ def _redact_long_credential_assignments(text: str) -> str:
             continue
         if not quoted and not bracketed:
             # Scheme-word payload tails, mirroring the primary scanner
-            # (issue #181): preserved scheme word, payload consumed.
+            # (issues #181/#203): preserved scheme word, payload
+            # consumed -- known schemes anywhere, unknown alphabetic
+            # schemes after authorization-prefixed keys, on `=` anchors,
+            # or on colons with a credential-shaped payload.
             scheme_tail_end = None
             if value.lower() == "digest":
                 params = _DIGEST_PARAMS_TAIL_RE.match(text, effective_end)
                 if params is not None:
                     scheme_tail_end = params.end()
-            if scheme_tail_end is None and (
-                value.lower() in _AUTH_SCHEME_WORDS
-                or (normalized.startswith("authorization")
-                    and value.isalpha()
-                    and _SCHEME_WORD_RE.fullmatch(value))
-            ):
+            known_scheme = value.lower() in _AUTH_SCHEME_WORDS
+            alpha_scheme = value.isalpha() \
+                and _SCHEME_WORD_RE.fullmatch(value)
+            if scheme_tail_end is None and (known_scheme or alpha_scheme):
                 tail = _SCHEME_TAIL_RE.match(text, effective_end)
-                if tail is not None:
+                if tail is not None and (
+                    known_scheme
+                    or normalized.startswith("authorization")
+                    or sep == "="
+                    or _scheme_payload_is_shaped(tail.group("payload"))
+                ):
                     scheme_tail_end = tail.end()
             if scheme_tail_end is not None and sep == "=":
                 while scheme_tail_end < length and text[scheme_tail_end] == "&":

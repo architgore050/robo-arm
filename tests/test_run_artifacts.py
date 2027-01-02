@@ -543,6 +543,51 @@ class RunArtifactsTests(unittest.TestCase):
                 with self.subTest(text=text):
                     self.assertEqual(sanitize(text), text)
 
+    def test_sanitize_issue203_custom_scheme_words(self):
+        # Issue #203: unknown/custom scheme words (MAC/OAuth/ApiKey/
+        # Custom) after NON-authorization secret keys redacted only
+        # the scheme word and stranded the payload. They are now
+        # consumed like known schemes: unconditionally on the strong
+        # `=` anchor and after authorization-prefixed keys (any
+        # separator), and on unquoted colons when the payload is
+        # credential-shaped. The scheme word is preserved and outputs
+        # stay idempotent. Accepted narrative cost, pinned: on `=`,
+        # `token=Hello world` redacts `world` (the `=` anchor already
+        # redacted `Hello` before #203); colon narrative survives.
+        planted = "planted-value-12345"
+        redacted_forms = [
+            (f"api_key=ApiKey {planted}", "api_key=ApiKey [REDACTED]"),
+            (f"api_key=MAC {planted}", "api_key=MAC [REDACTED]"),
+            (f"api_key=OAuth {planted}", "api_key=OAuth [REDACTED]"),
+            (f"token=Custom {planted}", "token=Custom [REDACTED]"),
+            (f"password=Custom {planted}&tailfake123",
+             "password=Custom [REDACTED]"),
+            (f"api_key: Custom {planted}", "api_key: Custom [REDACTED]"),
+            (f'token: Custom "{planted}"', "token: Custom [REDACTED]"),
+            ("token=Hello world", "token=Hello [REDACTED]"),
+            # >64-char rescue mirrors the primary scanner.
+            ("token" + "a" * 60 + f"=Custom {planted}",
+             "token" + "a" * 60 + "=Custom [REDACTED]"),
+            ("api_key" + "a" * 60 + f": Custom {planted}",
+             "api_key" + "a" * 60 + ": Custom [REDACTED]"),
+        ]
+        preserved = [
+            "token: expected a move action",
+            "token: Hello world",
+            "token: Custom scheme explained",
+            "session: 3 blocks moved",
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in redacted_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text in preserved:
+                with self.subTest(text=text):
+                    self.assertEqual(sanitize(text), text)
+
     def test_sanitize_issue181_probes_are_linear(self):
         # Issue #181 timing: literal-`@` usernames, digit-heavy schemes,
         # and scheme-word tails must not reintroduce quadratic scans
