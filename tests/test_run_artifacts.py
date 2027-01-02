@@ -2081,10 +2081,13 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual([r["status_code"] for r in chat["attempt_records"]], [None, 200])
             policy = manifest["settings"]["model_request_policy"]
             self.assertTrue(policy["available"])
-            self.assertEqual(policy["timeout_seconds"], 60.0)
+            self.assertEqual(policy["timeout_seconds"], 29.202)
+            self.assertEqual(policy["attempt_timeouts_seconds"], [29.202, 44.651, 87.441])
+            self.assertEqual(policy["attempt_timeout_basis"]["sample_count"], 160)
+            self.assertEqual(policy["attempt_timeout_basis"]["p75_seconds"], 19.468)
             self.assertEqual(policy["max_attempts"], 3)
-            self.assertEqual(policy["worst_case_seconds"], 183.0)
-            for field in ("timeout_seconds", "max_attempts",
+            self.assertAlmostEqual(policy["worst_case_seconds"], 164.294, places=6)
+            for field in ("timeout_seconds", "attempt_timeouts_seconds", "max_attempts",
                           "backoff_base_seconds", "backoff_max_seconds"):
                 self.assertEqual(policy[f"{field}_source"], "default", field)
             image_parts = [p for p in chat["request_messages"][1]["content"] if p["type"] == "image_url"]
@@ -2151,8 +2154,10 @@ class RunArtifactsTests(unittest.TestCase):
             manifest = json.loads((directory / "manifest.json").read_text())
             policy = manifest["settings"]["model_request_policy"]
             self.assertEqual(policy["timeout_seconds"], 5.0)
+            self.assertEqual(policy["attempt_timeouts_seconds"], [5.0, 5.0, 5.0])
             self.assertEqual(policy["worst_case_seconds"], 18.0)
             self.assertEqual(policy["timeout_seconds_source"], "env")
+            self.assertEqual(policy["attempt_timeouts_seconds_source"], "default")
             self.assertEqual(policy["max_attempts_source"], "default")
             self.assertEqual(policy["backoff_base_seconds_source"], "default")
             self.assertEqual(policy["backoff_max_seconds_source"], "default")
@@ -2169,6 +2174,7 @@ class RunArtifactsTests(unittest.TestCase):
             policy = json.loads((directory / "manifest.json").read_text())[
                 "settings"]["model_request_policy"]
             self.assertEqual(policy["timeout_seconds"], 60.0)
+            self.assertEqual(policy["attempt_timeouts_seconds"], [60.0, 60.0, 60.0])
             self.assertEqual(policy["timeout_seconds_source"], "env")
             self.assertEqual(policy["max_attempts_source"], "env")
             self.assertEqual(policy["backoff_base_seconds_source"], "default")
@@ -2209,7 +2215,7 @@ class RunArtifactsTests(unittest.TestCase):
             ("shell wins over .env file", "ROBOARM_MODEL_TIMEOUT_SECONDS=7\n",
              {"ROBOARM_MODEL_TIMEOUT_SECONDS": "9"}, 9.0, "env"),
             (".env empty entry is default", "ROBOARM_MODEL_TIMEOUT_SECONDS=\n", {},
-             60.0, "default"),
+             29.202, "default"),
         ]
         for name, file_text, shell_env, expected_value, expected_source in cases:
             with self.subTest(name=name):
@@ -2244,7 +2250,7 @@ class RunArtifactsTests(unittest.TestCase):
                 manifest = json.loads((directory / "manifest.json").read_text())
                 policy = manifest["settings"]["model_request_policy"]
                 self.assertTrue(policy["available"])
-                for field in ("timeout_seconds", "max_attempts",
+                for field in ("timeout_seconds", "attempt_timeouts_seconds", "max_attempts",
                               "backoff_base_seconds", "backoff_max_seconds"):
                     self.assertEqual(policy[f"{field}_source"], "default", field)
 
@@ -3006,7 +3012,7 @@ class RunArtifactsTests(unittest.TestCase):
     def test_harness_preserves_intent_outcome_kind_annotation(self):
         annotated = RuntimeError(
             "OpenCode Go vision request failed (HTTP 503) after 3 attempts "
-            "(per-attempt timeout 60s, nominal worst-case turn budget 183s; "
+            "(per-attempt timeouts 29.202s, 44.651s, 87.441s, nominal worst-case turn budget 164.294s; "
             "per-attempt socket timeouts, not a total deadline)")
         annotated.outcome_kind = "http_error"
         with tempfile.TemporaryDirectory() as tempdir:

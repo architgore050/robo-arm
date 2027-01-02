@@ -32,7 +32,9 @@ from .types import Action, Observation, grasp_z_for_height
 load_local_env()
 _SESSION_ID = os.getenv("OPENCODE_SESSION_ID", "").strip() or str(uuid.uuid4())
 # Backwards-compatible aliases; the canonical policy lives in roboarm.settings
-# (60 s per attempt, 3 attempts, jittered exponential backoff; ~183 s/turn worst).
+# (percentile-based per-attempt timeout sequence, 3 attempts, jittered
+# exponential backoff). REQUEST_TIMEOUT_SECONDS is the first attempt's
+# timeout under the default policy.
 REQUEST_TIMEOUT_SECONDS = MODEL_REQUEST_TIMEOUT_SECONDS
 MAX_REQUEST_ATTEMPTS = MODEL_REQUEST_MAX_ATTEMPTS
 PROMPT_VERSION = "bounded-rgbd-next-action-v5"
@@ -74,11 +76,12 @@ HTTP_ERROR_BODY_READ_BYTES = 2048
 RESPONSE_CHOICE_FIELD_LIMIT_BYTES = 2048
 
 
-def _attempt_record(attempt, started, outcome, status_code, error, http_error_body=None):
+def _attempt_record(attempt, started, outcome, status_code, error, http_error_body=None, timeout_s=None):
     """One uniform attempt record; backoff_s_after is filled in only if this
     attempt is actually followed by a retry sleep (0.0 otherwise)."""
     return {
         "attempt": attempt,
+        "timeout_s": timeout_s,
         "latency_s": _rounded_latency(started),
         "outcome": outcome,
         "status_code": status_code,
@@ -184,6 +187,30 @@ def _bounded_choice_value(value):
     }
 
 
+REASONING_MESSAGE_KEYS = ("reasoning_content", "reasoning", "thinking", "reasoning_details")
+
+
+def _reasoning_chars(response_message) -> int:
+    """Character-length proxy for provider reasoning in a message (no blob
+    retained): string fields count their length; structured values count
+    their JSON serialisation length. Cheap latency-correlation signal."""
+    if not isinstance(response_message, dict):
+        return 0
+    total = 0
+    for key in REASONING_MESSAGE_KEYS:
+        value = response_message.get(key)
+        if value in (None, "", [], {}):
+            continue
+        if isinstance(value, str):
+            total += len(value)
+        else:
+            try:
+                total += len(json.dumps(value, sort_keys=True, default=str))
+            except (TypeError, ValueError):
+                total += len(str(value))
+    return total
+
+
 def _response_choice_fields(choice):
     """choices[0] fields other than message/finish_reason (already traced
     separately), retained in bounded strict-JSON-safe form (#85)."""
@@ -253,10 +280,18 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         raise RuntimeError(f"{API_KEY_ENV} is not set; configure it in the environment or .env")
     policy = model_request_policy()
     if request_timeout_seconds is not None or max_request_attempts is not None:
+        # Explicit scalar request_timeout_seconds applies uniformly to every
+        # attempt (backward compatible): a one-element sequence is extended
+        # by ModelRequestPolicy normalisation. Without it the policy
+        # sequence is kept and truncated/extended to the attempt count.
+        effective_attempts = policy.max_attempts if max_request_attempts is None else max_request_attempts
         policy = replace(
             policy,
-            timeout_seconds=policy.timeout_seconds if request_timeout_seconds is None else request_timeout_seconds,
-            max_attempts=policy.max_attempts if max_request_attempts is None else max_request_attempts,
+            attempt_timeouts_seconds=(
+                policy.attempt_timeouts_seconds if request_timeout_seconds is None
+                else (request_timeout_seconds,)
+            ),
+            max_attempts=effective_attempts,
         )
     # Resolved at call time so tests can patch intent.time.sleep; injectable for unit tests.
     sleep_between_attempts = time.sleep if sleep is None else sleep
@@ -397,6 +432,8 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "response_choice_fields": None,
         "reasoning_present": False,
         "response_reasoning_present": False,
+        "completion_tokens": None,
+        "reasoning_chars": 0,
         "raw_response": None,
         "parsed_action": None,
         "status_code": None,
@@ -405,6 +442,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "attempt_records": [],
         "retry_count": 0,
         "request_timeout_seconds": policy.timeout_seconds,
+        "attempt_timeouts_seconds": list(policy.attempt_timeouts_seconds),
         "max_attempts": policy.max_attempts,
         "backoff_base_seconds": policy.backoff_base_seconds,
         "backoff_max_seconds": policy.backoff_max_seconds,
@@ -427,8 +465,9 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         for attempt in range(policy.max_attempts):
             request_trace["attempts"] += 1
             attempt_started = time.perf_counter()
+            attempt_timeout = policy.attempt_timeout(attempt)
             try:
-                with urllib.request.urlopen(request, timeout=policy.timeout_seconds) as response:
+                with urllib.request.urlopen(request, timeout=attempt_timeout) as response:
                     status = getattr(response, "status", 200)
                     request_trace["status_code"] = status if isinstance(status, int) else 200
                     raw_body = response.read()
@@ -439,7 +478,8 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                     # record invalid_response before the invalid-action path.
                     request_trace["attempt_records"].append(_attempt_record(
                         attempt + 1, attempt_started, "invalid_response",
-                        request_trace["status_code"], f"{type(exc).__name__}: {exc}"))
+                        request_trace["status_code"], f"{type(exc).__name__}: {exc}",
+                        timeout_s=attempt_timeout))
                     raise
                 try:
                     extracted_choice, extracted_message, extracted_content = (
@@ -449,11 +489,12 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                     # content is shape-invalid (#13), not a successful "ok".
                     request_trace["attempt_records"].append(_attempt_record(
                         attempt + 1, attempt_started, "invalid_response",
-                        request_trace["status_code"], f"{type(exc).__name__}: {exc}"))
+                        request_trace["status_code"], f"{type(exc).__name__}: {exc}",
+                        timeout_s=attempt_timeout))
                     raise
                 request_trace["attempt_records"].append(_attempt_record(
                     attempt + 1, attempt_started, "ok",
-                    request_trace["status_code"], None))
+                    request_trace["status_code"], None, timeout_s=attempt_timeout))
                 break
             except urllib.error.HTTPError as exc:
                 request_trace["status_code"] = exc.code
@@ -462,7 +503,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                 request_trace["attempt_errors"].append(error_text)
                 request_trace["attempt_records"].append(_attempt_record(
                     attempt + 1, attempt_started, "http_error", exc.code,
-                    error_text, http_error_body=_http_error_body_text(exc)))
+                    error_text, http_error_body=_http_error_body_text(exc), timeout_s=attempt_timeout))
                 if exc.code not in (429, 500, 502, 503, 504) or attempt + 1 == policy.max_attempts:
                     break
             except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
@@ -473,7 +514,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                 request_trace["attempt_records"].append(_attempt_record(
                     attempt + 1, attempt_started,
                     "timeout" if _is_timeout_error(exc) else "transport_error",
-                    None, error_text))
+                    None, error_text, timeout_s=attempt_timeout))
                 if attempt + 1 == policy.max_attempts:
                     break
             delay = float(_backoff_delay(policy, attempt, rng))
@@ -485,9 +526,12 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         request_trace["latency_seconds"] = time.perf_counter() - request_started
         if body is None:
             request_trace["error"] = str(last_error)
+            timeouts_text = ", ".join(
+                f"{policy.attempt_timeout(index):g}s" for index in range(policy.max_attempts)
+            )
             budget = (
                 f"after {request_trace['attempts']} attempts "
-                f"(per-attempt timeout {policy.timeout_seconds:g}s, "
+                f"(per-attempt timeouts {timeouts_text}, "
                 f"nominal worst-case turn budget {policy.worst_case_seconds:g}s; "
                 f"per-attempt socket timeouts, not a total deadline)"
             )
@@ -500,6 +544,10 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
             exc.outcome_kind = "timeout" if verb == "timed out" else "transport_error"
             raise exc from last_error
         request_trace["usage"] = body.get("usage") if isinstance(body, dict) else None
+        _usage = request_trace["usage"]
+        if isinstance(_usage, dict) and isinstance(_usage.get("completion_tokens"), int) \
+                and not isinstance(_usage.get("completion_tokens"), bool):
+            request_trace["completion_tokens"] = _usage["completion_tokens"]
         # Preserve the provider message object verbatim (all fields, e.g.
         # reasoning_content/tool_calls when present) for artifact logging;
         # parsing below still uses only its content, exactly as before.
@@ -522,9 +570,10 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         request_trace["response_choice_fields"] = _response_choice_fields(choice)
         reasoning_present = isinstance(response_message, dict) and any(
             response_message.get(key) not in (None, "", [], {})
-            for key in ("reasoning_content", "reasoning", "thinking", "reasoning_details"))
+            for key in REASONING_MESSAGE_KEYS)
         request_trace["reasoning_present"] = reasoning_present
         request_trace["response_reasoning_present"] = reasoning_present
+        request_trace["reasoning_chars"] = _reasoning_chars(response_message)
         message = extracted_content
         request_trace["raw_response"] = message
         result = json.loads(message) if isinstance(message, str) else message
