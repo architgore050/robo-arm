@@ -19,7 +19,7 @@ With ``NULL_LOGGER`` every method is a no-op with the identical surface,
 so disabled logging needs no conditionals at call sites. The package is
 domain-independent: it imports no pybullet, sim, perception, intent, or
 harness code, and receives only plain payloads/arrays from callers.
-(``roboarm/run_logging`` rather than ``roboarm/logging`` to avoid any
+(``src/backend/roboarm/run_logging`` rather than ``src/backend/roboarm/logging`` to avoid any
 confusion with the stdlib ``logging`` module.)
 """
 from .chat_history import (

@@ -11,11 +11,11 @@ This module is that separation for the scripted baseline
    after each action, ``ActionResult.accepted/detail``, the settled state
    the oracle measured, the ``TaskOutcome`` fields, the placement score, and
    sha256 hashes (never pixels) of every camera frame the evaluator
-   captured.  The PyBullet traces under ``tests/fixtures/parity`` are the
+   captured.  The PyBullet traces under ``tests/backend/fixtures/parity`` are the
    committed reference: seven scenarios x seeds 0, 1, 2 recorded with
    ``--variation-cm 2``, so every seed is a distinct seeded scene and the set
    keeps its honest failures (episodes the oracle rejects, with the rejected
-   action and no placement).  ``tests/test_parity.py`` re-records them on
+   action and no placement).  ``tests/backend/test_parity.py`` re-records them on
    every run; because pybullet is not bit-reproducible across builds, that
    test gates only the build-stable measures (the action list, the accepted
    and held flags, the oracle booleans, and the end-effector trajectory) and
@@ -41,7 +41,7 @@ This module is that separation for the scripted baseline
 The tolerances (:data:`DEFAULT_TOLERANCES`) are *characterization*
 tolerances -- the band inside which two backends are considered to have
 produced the same episode.  They are not, and never touch, the task oracle:
-``roboarm/verification.py`` keeps its thresholds unchanged on every backend
+``src/backend/roboarm/verification.py`` keeps its thresholds unchanged on every backend
 (comparability track, gap analysis section 3.2), so an episode that fails
 the oracle stays a recorded failure.
 

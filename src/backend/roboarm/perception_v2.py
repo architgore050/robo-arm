@@ -7,7 +7,7 @@ both-row-ends-band ``bottom_cm`` per §7.1/#232/#233), a deterministic
 referring-expression resolver (§6.3), NDJSON-free annotated receipts
 (§6.4), and the scoring-side GT association (§7.3) that is the only path
 from an ``S#`` back to a simulator body. The v1 ``perceive()`` in
-``roboarm/perception.py`` is untouched: with ``perception_mode="oracle"``
+``src/backend/roboarm/perception.py`` is untouched: with ``perception_mode="oracle"``
 (default through P1) every existing consumer keeps its exact behaviour,
 and the oracle *provider* here reuses the same segmentation/palette
 semantics as v1 so the session path is labelled, never silent.

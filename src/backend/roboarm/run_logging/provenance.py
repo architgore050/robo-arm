@@ -90,7 +90,7 @@ tagged ``inferred`` and NOT flagged):
    object per log call.
 
 Out of scope (documented residual): the scripted baseline in
-``roboarm/evaluation.py`` is not run-logged (no run directory), so its
+``src/backend/roboarm/evaluation.py`` is not run-logged (no run directory), so its
 ``z = max(5.0, height_cm)`` place descent produces no event here; its
 actions are already tagged ``commanded``-shaped in parity traces by
 virtue of being issued actions, and its grasp descent uses the same

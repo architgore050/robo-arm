@@ -1,7 +1,7 @@
 """Agentic RoboArm probes adapted from CALVIN's tabletop lift tasks.
 
 These are compatibility probes, not CALVIN benchmark results. The upstream
-CALVIN policy implementation remains untouched under ``benchmarks/upstream``.
+CALVIN policy implementation remains untouched under ``src/backend/benchmarks/upstream``.
 RoboArm cannot faithfully represent CALVIN's lift-only oracle, articulated
 fixtures, action space, proprioception, or long-horizon chains. To exercise its
 existing closed-loop model harness, supported object-lift instructions are

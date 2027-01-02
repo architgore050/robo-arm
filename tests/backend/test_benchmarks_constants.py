@@ -3,9 +3,9 @@
 PR #175 moved every benchmarks-local copy onto its RoboArm-owned source
 (``scenario_names()``, ``intent.PROMPT_VERSION``, ``settings.CATALOG_URL``,
 ``verification.STRICT_PLACEMENT_TOLERANCE_CM``), but reintroducing a literal
-under ``benchmarks/`` was caught only by review/grep. This guard is that grep
-as an automated, AST-based test over ``benchmarks/**/*.py`` (the git-ignored
-third-party ``benchmarks/upstream/`` checkout is excluded):
+under ``src/backend/benchmarks/`` was caught only by review/grep. This guard is that grep
+as an automated, AST-based test over ``src/backend/benchmarks/**/*.py`` (the git-ignored
+third-party ``src/backend/benchmarks/upstream/`` checkout is excluded):
 
 - no string literal may contain the prompt-version stem or the catalog host
   (checked after simple constant folding of ``+`` concatenation, bytes
@@ -18,7 +18,7 @@ third-party ``benchmarks/upstream/`` checkout is excluded):
   scenario names (single-scenario defaults in the converted adapters are
   legitimate and stay allowed; a catalog enumeration must call
   ``scenario_names()``);
-- in ``benchmarks/converted/`` adapters, no tolerance-named assignment
+- in ``src/backend/benchmarks/converted/`` adapters, no tolerance-named assignment
   (including signature defaults, augmented assignment, tuple-unpacked and
   composed ``float(...)``/``int(...)``/``abs(...)``/``round(...)``/arithmetic
   RHS incl. ``**``), dict entry, or keyword may take a
@@ -63,8 +63,8 @@ from pathlib import Path
 from roboarm import settings
 from roboarm.scenarios import scenario_names
 
-REPOSITORY = Path(__file__).resolve().parents[1]
-BENCHMARKS = REPOSITORY / "benchmarks"
+REPOSITORY = Path(__file__).resolve().parents[2]
+BENCHMARKS = REPOSITORY / "src" / "backend" / "benchmarks"
 FORBIDDEN_SUBSTRINGS = ("bounded-rgbd-next-action", "opencode.ai")
 TOLERANCE_NAMES = frozenset({"tolerance_cm", "max_goal_distance_cm"})
 _TOLERANCE_PROSE = re.compile(r"\bwithin\s+\d+(?:\.\d+)?\s*cm\b")
@@ -663,11 +663,11 @@ class BenchmarksConstantsTests(unittest.TestCase):
         relative = {path.relative_to(REPOSITORY).as_posix() for path in files}
         # Non-vacuous: the guard must actually scan the migrated modules.
         for expected in (
-            "benchmarks/live_evaluation.py",
-            "benchmarks/model_catalog.py",
-            "benchmarks/converted/libero_agentic.py",
-            "benchmarks/converted/calvin_agentic.py",
-            "benchmarks/converted/simpler_agentic.py",
+            "src/backend/benchmarks/live_evaluation.py",
+            "src/backend/benchmarks/model_catalog.py",
+            "src/backend/benchmarks/converted/libero_agentic.py",
+            "src/backend/benchmarks/converted/calvin_agentic.py",
+            "src/backend/benchmarks/converted/simpler_agentic.py",
         ):
             self.assertIn(expected, relative)
         violations = []

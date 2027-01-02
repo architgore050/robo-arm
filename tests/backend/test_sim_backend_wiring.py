@@ -51,7 +51,7 @@ try:
 except metadata.PackageNotFoundError:
     _CLIENT_VERSION = None
 _PYBULLET_VERSION = metadata.version("pybullet")
-_REPOSITORY = Path(__file__).resolve().parents[1]
+_REPOSITORY = Path(__file__).resolve().parents[2]
 _SIMULATOR_VARIABLES = (SIM_BACKEND_ENV, COPPELIA_HOST_ENV, COPPELIA_PORT_ENV, "ROBOARM_COPPELIA_ENGINE")
 
 
@@ -699,7 +699,7 @@ class LazyImportTests(unittest.TestCase):
             "print('lazy-import-ok')\n"
         )
         completed = subprocess.run([sys.executable, "-c", script], cwd=_REPOSITORY, env={
-            "PYTHONPATH": str(_REPOSITORY), "PYTHONUTF8": "1"}, capture_output=True, text=True, timeout=120)
+            "PYTHONPATH": str(_REPOSITORY / "src" / "backend"), "PYTHONUTF8": "1"}, capture_output=True, text=True, timeout=120)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("lazy-import-ok", completed.stdout)
 

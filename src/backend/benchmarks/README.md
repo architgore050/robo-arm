@@ -2,7 +2,7 @@
 
 This area records local schema bridges and findings from inspecting three
 upstream manipulation benchmark checkouts. Their source may be kept locally
-under `benchmarks/upstream/` for development and review; that directory is
+under `src/backend/benchmarks/upstream/` for development and review; that directory is
 git-ignored (`.gitignore:46`) and absent on a fresh clone — no RoboArm code,
 test, or smoke check depends on it. We did not install or execute their simulator stacks, and did not
 download benchmark datasets, checkpoints, or additional task assets.
@@ -65,7 +65,7 @@ PyBullet camera and checks that all three adapters preserve the RGB-D image
 and segmentation array shapes. It also checks the pure action mapping helpers.
 The smoke check does not load or execute any upstream benchmark package.
 
-Upstream checkouts under `benchmarks/upstream/` are git-ignored and are not
+Upstream checkouts under `src/backend/benchmarks/upstream/` are git-ignored and are not
 present on a fresh clone or worktree (present only where a developer has
 cloned them locally). Follow each upstream repository's installation
 instructions only in a separate environment if you need to run its official
