@@ -721,7 +721,9 @@ def run_episode(
     evaluated per executed action over records built from the diagnostic
     capture already taken for ``log_action_result``; their ``critic_alert``
     events and summary counts are recording-only and never alter acceptance,
-    recovery feedback, the model-visible prompt/history, or stdout.
+    recovery feedback, the model-visible prompt/history, or stdout. A critic
+    failure is likewise recording-only: it warns/records ``critic_error``
+    once, latches critics off, and the episode continues unchanged (#245).
     """
     selected_model = model_id or MODEL
     image_enabled = (
@@ -891,6 +893,27 @@ def run_episode(
         critic_records: list[CriticRecord] = []
         critic_seq = 0
         critic_alerts_emitted = 0
+        critic_failed = False
+
+        def _note_critic_error(turn: int, exc: Exception) -> None:
+            # Last-resort shadow guard (#245): extraction in roboarm.critics
+            # is defensive by contract, but no critic failure may ever crash
+            # or alter an episode. Warn and record once (through the
+            # guarded optional ``record_critic_error`` logger method, like
+            # the post-action-image failure path), then latch critics off
+            # for the rest of the episode instead of failing every action.
+            # Reached only from the _append_critic_record call site, and
+            # _append early-returns once latched, so this runs at most once.
+            nonlocal critic_failed
+            critic_failed = True
+            print(f"warning: runtime critic failed on turn {turn}: "
+                  f"{type(exc).__name__}: {exc}")
+            record_error = getattr(logger, "record_critic_error", None)
+            if callable(record_error):
+                try:
+                    record_error(turn, exc)
+                except Exception as record_exc:
+                    print(f"warning: critic error recording failed: {record_exc}")
 
         def _evaluate_critics() -> None:
             nonlocal critic_alerts_emitted
@@ -913,12 +936,14 @@ def run_episode(
 
         def _append_critic_record(turn: int, action, result, diagnostic) -> None:
             nonlocal critic_seq
+            if critic_failed:
+                return
             critic_seq += 1
             target = None
             if getattr(action, "kind", None) == "move":
                 try:
                     target = (float(action.x_cm), float(action.y_cm), float(action.z_cm))
-                except (TypeError, ValueError, AttributeError):
+                except (TypeError, ValueError, AttributeError, OverflowError):
                     target = None
             held_known, held_id = held_id_from_diagnostic(diagnostic)
             critic_records.append(CriticRecord(
@@ -1167,7 +1192,15 @@ def run_episode(
                     simulation_s=simulation_s,
                     rehearsal_verdict=rehearsal_verdict,
                 )
-                _append_critic_record(turn, action, result, diagnostic)
+                try:
+                    _append_critic_record(turn, action, result, diagnostic)
+                except Exception as exc:
+                    # Shadow critics never crash an episode (#245): the
+                    # extraction layer degrades malformed diagnostics to
+                    # unknown; this guard is the last resort for anything
+                    # else. Outcome/acceptance/model-visible state are
+                    # untouched (see _note_critic_error).
+                    _note_critic_error(turn, exc)
                 if action.kind == "gripper" and _logger_active():
                     # Post-action image right after the gripper moved (only
                     # gripper actions, to bound cost): fresh capture before
