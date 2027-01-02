@@ -12,8 +12,10 @@ third-party ``benchmarks/upstream/`` checkout is excluded):
   scenario names (single-scenario defaults in the converted adapters are
   legitimate and stay allowed; a catalog enumeration must call
   ``scenario_names()``);
-- in ``benchmarks/converted/`` adapters, no tolerance-named assignment,
-  dict entry, or keyword may take a numeric literal, and no string may carry
+- in ``benchmarks/converted/`` adapters, no tolerance-named assignment
+  (including signature defaults, augmented assignment, tuple-unpacked and
+  composed ``float(...)``/arithmetic RHS), dict entry, or keyword may take a
+  numeric literal, and no string may carry
   a hardcoded ``within N cm`` placement prose (the canonical value renders
   through an f-string instead). A bare ``3.0`` ban is deliberately *not*
   used: converted adapters legitimately carry many numeric literals
@@ -62,10 +64,52 @@ def _docstring_constant_ids(tree: ast.AST) -> frozenset[int]:
 
 
 def _numeric_constant(node: ast.expr | None) -> int | float | None:
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-        node = node.operand
+    """Fold a purely numeric literal expression (#195), else ``None``.
+
+    Covers direct constants, ``+x``/``-x``, single-arg ``float(x)``/``int(x)``
+    wraps, and arithmetic (``+ - * / // %``) over numeric literals. Anything
+    referencing a name (e.g. the canonical tolerance constant) is not a
+    literal and returns ``None``.
+    """
+    if node is None:
+        return None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        operand = _numeric_constant(node.operand)
+        if operand is None:
+            return None
+        return -operand if isinstance(node.op, ast.USub) else +operand
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
         return node.value
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in ("float", "int")
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        value = _numeric_constant(node.args[0])
+        return None if value is None else (float(value) if node.func.id == "float" else int(value))
+    if isinstance(node, ast.BinOp) and isinstance(
+        node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)
+    ):
+        left = _numeric_constant(node.left)
+        right = _numeric_constant(node.right)
+        if left is None or right is None:
+            return None
+        try:
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                return left / right
+            if isinstance(node.op, ast.FloorDiv):
+                return left // right
+            return left % right
+        except ZeroDivisionError:
+            return None
     return None
 
 
@@ -87,6 +131,42 @@ def _assigned_names(target: ast.expr) -> list[str]:
             names.extend(_assigned_names(element))
         return names
     return []
+
+
+def _numeric_assignments(target: ast.expr, value: ast.expr | None) -> list[tuple[str, int | float]]:
+    """Pair tolerance-checkable ``(name, numeric_value)`` from an assignment.
+
+    Handles plain targets and tuple/list unpacking (``tolerance_cm, x = 2.5, 1``,
+    recursively), with each RHS element folded by :func:`_numeric_constant`.
+    A starred or length-mismatched unpack yields nothing for that pair.
+    """
+    if value is None:
+        return []
+    if isinstance(target, (ast.Tuple, ast.List)):
+        if not isinstance(value, (ast.Tuple, ast.List)) or len(target.elts) != len(value.elts):
+            return []
+        if any(isinstance(element, ast.Starred) for element in target.elts):
+            return []
+        pairs: list[tuple[str, int | float]] = []
+        for sub_target, sub_value in zip(target.elts, value.elts):
+            pairs.extend(_numeric_assignments(sub_target, sub_value))
+        return pairs
+    numeric = _numeric_constant(value)
+    if numeric is None:
+        return []
+    return [(name, numeric) for name in _assigned_names(target)]
+
+
+def _argument_default_pairs(arguments: ast.arguments) -> list[tuple[ast.arg, ast.expr]]:
+    """Pair parameters with their defaults (positional tail + kwonly)."""
+    positional = list(arguments.posonlyargs) + list(arguments.args)
+    pairs: list[tuple[ast.arg, ast.expr]] = []
+    if arguments.defaults:
+        pairs.extend(zip(positional[-len(arguments.defaults):], arguments.defaults))
+    for arg, default in zip(arguments.kwonlyargs, arguments.kw_defaults):
+        if default is not None:
+            pairs.append((arg, default))
+    return pairs
 
 
 def violations_for_source(source: str, *, converted: bool) -> list[str]:
@@ -137,16 +217,30 @@ def violations_for_source(source: str, *, converted: bool) -> list[str]:
                             f"{_numeric_constant(value)!r}; use STRICT_PLACEMENT_TOLERANCE_CM"
                         )
         elif converted and isinstance(node, (ast.Assign, ast.AnnAssign)):
-            value = node.value
-            if _numeric_constant(value) is not None:
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                for target in targets:
-                    for name in _assigned_names(target):
-                        if _is_tolerance_assignment(name):
-                            violations.append(
-                                f"line {node.lineno}: {name} assigned numeric literal "
-                                f"{_numeric_constant(value)!r}; use STRICT_PLACEMENT_TOLERANCE_CM"
-                            )
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for name, numeric in _numeric_assignments(target, node.value):
+                    if _is_tolerance_assignment(name):
+                        violations.append(
+                            f"line {node.lineno}: {name} assigned numeric literal "
+                            f"{numeric!r}; use STRICT_PLACEMENT_TOLERANCE_CM"
+                        )
+        elif converted and isinstance(node, ast.AugAssign):
+            for name in _assigned_names(node.target):
+                numeric = _numeric_constant(node.value)
+                if _is_tolerance_assignment(name) and numeric is not None:
+                    violations.append(
+                        f"line {node.lineno}: {name} assigned numeric literal "
+                        f"{numeric!r}; use STRICT_PLACEMENT_TOLERANCE_CM"
+                    )
+        elif converted and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            for arg, default in _argument_default_pairs(node.args):
+                numeric = _numeric_constant(default)
+                if _is_tolerance_assignment(arg.arg) and numeric is not None:
+                    violations.append(
+                        f"line {default.lineno}: {arg.arg} given numeric literal "
+                        f"{numeric!r}; use STRICT_PLACEMENT_TOLERANCE_CM"
+                    )
         elif converted and isinstance(node, ast.keyword):
             if node.arg in TOLERANCE_NAMES and _numeric_constant(node.value) is not None:
                 violations.append(
@@ -194,6 +288,25 @@ class BenchmarksConstantsTests(unittest.TestCase):
             "tolerance dict literal": ('RESULT = {"max_goal_distance_cm": 3.0}\n', True),
             "tolerance keyword literal": ("check(tolerance_cm=2.5)\n", True),
             "tolerance prose": ('RULE = "released within 3 cm of the goal"\n', True),
+            # #195: signature defaults, AugAssign, composed/tuple RHS.
+            "tolerance function default": ("def f(tolerance_cm=2.5): pass\n", True),
+            "tolerance annotated default": ("def f(tolerance_cm: float = 2.5): pass\n", True),
+            "tolerance async default": ("async def f(tolerance_cm=2.5): pass\n", True),
+            "tolerance lambda default": ("f = lambda tolerance_cm=2.5: tolerance_cm\n", True),
+            "tolerance kwonly default": ("def f(*, tolerance_cm=2.5): pass\n", True),
+            "max-goal function default": ("def f(max_goal_distance_cm=3.0): pass\n", True),
+            "tolerance positional-or-keyword default": ("def f(seed=0, tolerance_cm=2.5): pass\n", True),
+            "renamed tolerance function default": ("def f(goal_tolerance_cm=2.5): pass\n", True),
+            "tolerance augmented assignment": ("tolerance_cm += 1.0\n", True),
+            "renamed tolerance augmented assignment": ("x_tolerance_cm += 1.0\n", True),
+            "tolerance float-wrapped RHS": ("tolerance_cm = float(3.0)\n", True),
+            "tolerance annotated float RHS": ("tolerance_cm: float = float(3.0)\n", True),
+            "tolerance arithmetic RHS": ("tolerance_cm = 2.0 + 1.0\n", True),
+            "tolerance unary-plus RHS": ("tolerance_cm = +3.0\n", True),
+            "tolerance tuple-unpack RHS": ("tolerance_cm, x = 2.5, 1\n", True),
+            "tolerance nested tuple-unpack RHS": ("(tolerance_cm, x), y = (2.5, 1), 2\n", True),
+            "tolerance dict composed literal": ('RESULT = {"tolerance_cm": 2.0 + 1.0}\n', True),
+            "tolerance keyword composed literal": ("check(tolerance_cm=float(3.0))\n", True),
         }
         for label, (source, converted) in cases.items():
             with self.subTest(label=label):
@@ -216,6 +329,24 @@ class BenchmarksConstantsTests(unittest.TestCase):
                 'RULE = f"released within {STRICT_PLACEMENT_TOLERANCE_CM:g} cm"\n',
                 True,
             ),
+            # #195 negative controls: non-tolerance names/defaults and
+            # canonical-derived values stay untouched.
+            "non-tolerance function defaults": ("def f(variation_cm=2.0, seed=1): pass\n", True),
+            "non-tolerance lambda default": ("f = lambda variation_cm=2.0: variation_cm\n", True),
+            "non-tolerance annotated default": ("def f(variation_cm: float = 2.0): pass\n", True),
+            "tolerance canonical function default": (
+                "def f(tolerance_cm=STRICT_PLACEMENT_TOLERANCE_CM): pass\n", True),
+            "tolerance canonical float default": (
+                "def f(tolerance_cm=float(STRICT_PLACEMENT_TOLERANCE_CM)): pass\n", True),
+            "tolerance canonical lambda default": (
+                "f = lambda tolerance_cm=STRICT_PLACEMENT_TOLERANCE_CM: tolerance_cm\n", True),
+            "non-tolerance augmented assignment": ("other += 1.0\nvariation_cm += 1.0\n", True),
+            "non-tolerance composed RHS": ("speed_cm = 2.0 + 1.0\n", True),
+            "non-tolerance tuple unpack": ("a, b = 2.5, 1\n", True),
+            "tolerance canonical tuple unpack": (
+                "tolerance_cm, x = STRICT_PLACEMENT_TOLERANCE_CM, 1\n", True),
+            "tolerance canonical-derived RHS": (
+                "tolerance_cm = STRICT_PLACEMENT_TOLERANCE_CM + offset\n", True),
         }
         for label, (source, converted) in cases.items():
             with self.subTest(label=label):
