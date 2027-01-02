@@ -528,7 +528,15 @@ DONE_PLAN = (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),)
 
 
 class _LegacyLogger:
-    """Pre-critic logger surface: no log_critic_alert method at all."""
+    """Pre-critic logger surface with explicit methods only (#246).
+
+    No ``__getattr__`` fallback: a plain class whose surface is exactly the
+    pre-critic methods, so ``log_critic_alert``/``record_critic_error`` are
+    genuinely absent and the harness callable guards are exercised. (The
+    previous ``__getattr__`` recorder supplied ``log_critic_alert`` too,
+    leaving the guard branch uncovered: mutating it away kept the suite
+    green while a true legacy logger would lose all logging via ``_emit``.)
+    """
 
     is_enabled = True
     directory = None
@@ -536,12 +544,26 @@ class _LegacyLogger:
     def __init__(self):
         self.calls = []
 
-    def __getattr__(self, name):
-        if name.startswith("log_") or name == "finish":
-            def _record(*args, **kwargs):
-                self.calls.append(name)
-            return _record
-        raise AttributeError(name)
+    def _record(self, name):
+        self.calls.append(name)
+
+    def log_observation(self, *args, **kwargs):
+        self._record("log_observation")
+
+    def log_model_call(self, *args, **kwargs):
+        self._record("log_model_call")
+
+    def log_action_result(self, *args, **kwargs):
+        self._record("log_action_result")
+
+    def log_rejection(self, *args, **kwargs):
+        self._record("log_rejection")
+
+    def log_verification(self, *args, **kwargs):
+        self._record("log_verification")
+
+    def finish(self, *args, **kwargs):
+        self._record("finish")
 
     def close(self):
         self.calls.append("close")
@@ -640,6 +662,14 @@ class HarnessIntegrationTests(unittest.TestCase):
         self.assertTrue(outcome.result.success)
         self.assertNotIn("logging failed", outcome.stdout)
         self.assertEqual(outcome.legacy.calls.count("log_action_result"), 4)
+        # #246: the fake truly lacks the critic methods, so the episode
+        # above exercised the harness callable guard. Deleting that guard
+        # would route log_critic_alert through _emit, fail logging, and
+        # drop the later log_action_result calls asserted here.
+        self.assertFalse(hasattr(outcome.legacy, "log_critic_alert"))
+        self.assertFalse(hasattr(outcome.legacy, "record_critic_error"))
+        self.assertNotIn("log_critic_alert", outcome.legacy.calls)
+        self.assertNotIn("record_critic_error", outcome.legacy.calls)
 
     def test_poisoned_diagnostic_episode_completes_unchanged(self):
         # #245: malformed diagnostics degrade to unknown in extraction, so
