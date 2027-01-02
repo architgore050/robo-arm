@@ -267,7 +267,7 @@ everything downstream (lifting → tracking → receipt → prompt) is tested wi
   - top = **95th-percentile z** above table (replaces max-z; audit §3.5 motivation);
   - yaw = principal axis of top-view inlier xy (PCA), reported with a `yaw_confident` flag false
     for near-square footprints (sign/axis ambiguity stated, not hidden);
-  - uncertainties: `pose_uncertainty_cm` from inlier spread + view sliver factor; 
+  - uncertainties: `pose_uncertainty_cm` from inlier spread + view sliver factor;
     `height_uncertainty_cm` from z-spread around top95. These are honest spreads, not calibrated
     probabilities — labelled as such in the schema (§7).
 - **Dominant colour as attribute:** median RGB of mask → nearest of an *extended* colour-name list
@@ -313,7 +313,7 @@ Per turn, in place of today's summary (`roboarm/intent.py:265-290`):
    `geometry_valid`, plus image point `image_xy_1000 [u,v]` in the primary frame (see §6.5).
    Scene-level: `relations[]`, `changes[]`, counts by visibility, `perception_mode`, detector
    latency. Capped: unknowns beyond N=8 are summarised as a count *(inference: prompt-size guard)*.
-3. **Prompt rules rewritten** around uncertainty (R6): do not grasp/done on `occluded`, 
+3. **Prompt rules rewritten** around uncertainty (R6): do not grasp/done on `occluded`,
    low `label_score`, or `pose_uncertainty_cm` above threshold — re-observe instead; ids must be
    `S#` from *this* receipt; the "use metric estimates, do not invent coordinates" rule stays
    (it is correct), but the trap the audit flagged — lock-in to an incomplete summary — is removed
