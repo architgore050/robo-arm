@@ -124,11 +124,15 @@ include personal data.
 
 ### Simulator / engine version dimension
 
-Every result row and manifest carries `sim_backend`, `simulator_version`,
-`physics_engine`, and `remote_api_version` (next to the oracle, schema,
-Python, numpy, and pybullet versions). On `coppeliasim`, `RunLogger` and
-`benchmarks.evaluation.evaluate_matrix` populate `simulator_version` from the
-live application (e.g. `4.10.0 rev0`). The 2026-12-31 baseline below is
+Every result row and manifest must carry the simulator, its version, the
+physics engine, and the remote API client version (none for PyBullet), next to
+the oracle and schema versions; these fields arrived with the backend wiring
+(PR #5, PR #7): every manifest and report records `sim_backend`,
+`simulator_version`, `physics_engine` and `remote_api_version` next to the
+Python, numpy and pybullet versions under `versions`; `simulator_version` is
+the installed pybullet version on the default path and the application version
+(for example `4.10.0 rev0`) on CoppeliaSim, and `null` only in the static
+metadata that contacts no application. The 2026-12-31 baseline below is
 PyBullet 3.2.7 with Bullet. CoppeliaSim runs (4.10.0 rev0 with MuJoCo 3.2.6 or
 Bullet) are a separate baseline and must not be ranked against it without the
 parity caveat. The methodology is in
