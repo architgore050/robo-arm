@@ -834,6 +834,146 @@ class RunArtifactsTests(unittest.TestCase):
                     self.assertLess(time.perf_counter() - start, 1.0)
                     self.assertNotIn(planted, cleaned)
 
+    def test_sanitize_issue214_scheme_word_digit_runs(self):
+        # Issue #214: _scheme_word_shape_ok rejected a long digit run
+        # only when the first non-alpha char was a digit with an
+        # all-digit remainder, so `MAC-123456` / `abc_123456` /
+        # `abc1234x` qualified as scheme words and consumed the
+        # following innocent word on the `=` anchor. Any digit run
+        # of 4+ now disqualifies (genuine short-run schemes and the
+        # known-scheme exemption are unchanged), in both scanners.
+        planted = "planted-value-12345"
+        plain_forms = [
+            "password=MAC-123456 word",
+            "password=abc_123456 word",
+            "api_key=abc1234x word",
+            "password=abc12345678 word",
+            "token" + "a" * 60 + "=MAC-123456 word",
+        ]
+        scheme_forms = [
+            (f"api_key=OAuth2 {planted}", "api_key=OAuth2 [REDACTED]"),
+            (f"api_key=MAC-HMAC {planted}", "api_key=MAC-HMAC [REDACTED]"),
+            (f"api_key=Custom2x {planted}", "api_key=Custom2x [REDACTED]"),
+            (f"api_key=MAC_OAuth {planted}", "api_key=MAC_OAuth [REDACTED]"),
+            (f"api_key=XCustom123 {planted}", "api_key=XCustom123 [REDACTED]"),
+            (f"api_key=oauth2 {planted}", "api_key=oauth2 [REDACTED]"),
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text in plain_forms:
+                with self.subTest(text=text):
+                    expected = text.split("=")[0] + "=[REDACTED] word" \
+                        if "=" in text else text
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text, expected in scheme_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+
+    def test_sanitize_issue215_digest_amp_gating(self):
+        # Issue #215: the #210 `&param=value` extension over-consumed.
+        # The exact-key (Authorization:) folded continuation was
+        # ungated, dropping `&ok=1`/`&state=ok`; the assignment gate
+        # was a substring search, so `&author=` (contains "auth") was
+        # consumed whole. All scanners now gate on the same
+        # whole-component predicate (_digest_param_is_secret):
+        # non-secret `&param=value` boundaries survive verbatim on
+        # every scanner, genuine secret continuations still consume.
+        planted = "planted-value-12345"
+        long_key = "token" + "a" * 60
+        preserved_forms = [
+            ('Authorization: Digest username="u"&ok=1',
+             "Authorization: Digest [REDACTED]&ok=1"),
+            ('Authorization: Digest username="u"&state=ok',
+             "Authorization: Digest [REDACTED]&state=ok"),
+            (f'Authorization: Digest username="u"&author={planted}',
+             f"Authorization: Digest [REDACTED]&author={planted}"),
+            ('token=Digest username="u"&ok=1',
+             "token=Digest [REDACTED]&ok=1"),
+            ('token=Digest username="u"&state=ok',
+             "token=Digest [REDACTED]&state=ok"),
+            (f'token=Digest username="u"&author={planted}',
+             f"token=Digest [REDACTED]&author={planted}"),
+            (f'{long_key}=Digest username="u"&author={planted}',
+             f"{long_key}=Digest [REDACTED]&author={planted}"),
+            # Boundary preserved from Digest consumption; the value
+            # then redacts as its own `token`-substring assignment
+            # (#127 semantics, same as base).
+            (f'token=Digest username="u"&tokenizer={planted}',
+             "token=Digest [REDACTED]&tokenizer=[REDACTED]"),
+        ]
+        consumed_forms = [
+            (f'Authorization: Digest username="u"&nonce={planted}',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest username="u"&nonce="{planted}"',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest username="u"&{planted}',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest username="u"&"{planted}"',
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Digest username="u"&nonce={planted}',
+             "token=Digest [REDACTED]"),
+            (f'token=Digest username="u"&cnonce={planted}',
+             "token=Digest [REDACTED]"),
+            (f'token=Digest username="u"&auth_token={planted}',
+             "token=Digest [REDACTED]"),
+            (f'token=Digest username="u"&authToken={planted}',
+             "token=Digest [REDACTED]"),
+            (f'{long_key}=Digest username="u"&nonce={planted}',
+             f"{long_key}=Digest [REDACTED]"),
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in preserved_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text, expected in consumed_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+
+    def test_sanitize_issue216_pinned_bounds(self):
+        # Issue #216 (PINNED accepted bounds, Refs-not-Fixes): the
+        # #209 shape bounds and the single-`@` userinfo shape are
+        # documented trade-offs, pinned here so any future widening
+        # is a conscious change. (1) Scheme words >12 chars or with
+        # first non-alpha before index 3 still strand their payload
+        # on the `=` anchor (the plain value redacts; the payload
+        # survives) -- the bounds protecting pinned plain values
+        # (`password=abc12345678 word`, #214/#212). Pure-alpha words
+        # of any length still consume. (2) A single-`@` merged-host
+        # colon password redacts the password segment; the merged
+        # `<fake>h.test` remains because syntactically it is the
+        # host, indistinguishable from a real host.
+        planted = "planted-value-12345"
+        stranded = [
+            (f"api_key=CustomScheme1 {planted}",
+             f"api_key=[REDACTED] {planted}"),
+            (f"api_key=Ab1 {planted}", f"api_key=[REDACTED] {planted}"),
+            (f"api_key=OAuth2toolong1 {planted}",
+             f"api_key=[REDACTED] {planted}"),
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in stranded:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            self.assertEqual(
+                sanitize(f"api_key=CustomScheme {planted}"),
+                "api_key=CustomScheme [REDACTED]")
+            merged = sanitize(f"https://user:pa:ss@{planted}h.test/p")
+            self.assertEqual(
+                merged, f"https://user:[REDACTED]@{planted}h.test/p")
+            self.assertEqual(sanitize(merged), merged)
+
     def test_sanitize_issue181_probes_are_linear(self):
         # Issue #181 timing: literal-`@` usernames, digit-heavy schemes,
         # and scheme-word tails must not reintroduce quadratic scans

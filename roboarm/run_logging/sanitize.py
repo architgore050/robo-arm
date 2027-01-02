@@ -76,10 +76,16 @@ _KEY_SUBSTRINGS = (
     "access_key", "signature",
 )
 # Digest parameter names whose `&param=value` continuation extends a
-# scheme tail (#210): `nonce` is credential material there, but the word
-# alone is not a secret key elsewhere, so it is not a `_KEY_SUBSTRINGS`
-# entry.
-_DIGEST_SECRET_PARAM_RE = re.compile(r"(?i)nonce|token|secret|auth|password")
+# scheme tail (#210), matched as whole `-`/`_`/camelCase components of
+# the parameter name by _digest_param_is_secret (#215): `nonce` is
+# credential material there, but the word alone is not a secret key
+# elsewhere, so it is not a `_KEY_SUBSTRINGS` entry. Component matching
+# (not substring) keeps benign boundaries intact: `&author=` /
+# `&tokenizer=` do not qualify, while `&auth_token=` / `&cnonce=` /
+# `&authToken=` do.
+_DIGEST_SECRET_PARAM_WORDS = frozenset({
+    "nonce", "token", "secret", "auth", "password", "authorization",
+})
 _EXACT_SECRET_KEYS = {"headers", "key"}
 # Narrative/benign keys that contain a substring spuriously.
 _BENIGN_KEYS = {"author", "authors", "authority"}
@@ -200,7 +206,10 @@ _DIGEST_PARAMS_TAIL_RE = re.compile(
 # (`user:pass@h.test/p@x`) can never be reached because the password
 # class cannot cross `/`. A port (`user@h:8080/path`, no trailing `@`)
 # or a bare `user@h/` stays preserved because no `@` follows the
-# password within the host segment.
+# password within the host segment. PINNED accepted bound (#216): a
+# single-`@` merged-host form (`user:pa:ss@<fake>h.test/p`) redacts
+# only the password segment -- the merged remainder is syntactically
+# the host and stays (pinned in test_sanitize_issue216_pinned_bounds).
 _URL_USERINFO_RE = re.compile(
     r"([A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s/:\"'<>]+:)([^\s/\"'<>?#]+)(@)"
 )
@@ -327,23 +336,29 @@ def _scheme_word_shape_ok(word: str) -> bool:
     True when the word is short (<= 12 chars, auth-scheme name scale:
     `OAuth2`, `MAC-HMAC`, `Custom2x`, `MAC_OAuth`) and its first
     non-alphabetic character (digit/`-`/`_`) sits at index >= 3, with
-    no long trailing digit run (`abc12345678` stays a plain value).
+    no digit run of 4+ anywhere (`abc12345678`, `MAC-123456`,
+    `abc_123456`, and mid-word `abc1234x` all stay plain values --
+    issue #214: the bound is evaluated regardless of which character
+    is the first non-alpha, not only for an all-digit remainder).
     Purely alphabetic words return True (unchanged path, any length).
     Longer digit/hyphen-bearing values (a planted secret used as the
     value itself) are not scheme words and keep the plain-value path.
+    The length/index bounds are the pinned accepted remainder of
+    issue #216 (`CustomScheme1`, `Ab1` strand their payloads).
     """
     if word.isalpha():
         return True
     if len(word) > 12:
         return False
-    for index, char in enumerate(word):
-        if not char.isalpha():
-            if index < 3:
-                return False
-            if char.isdigit() and word[index:].isdigit() \
-                    and len(word) - index >= 4:
-                return False
-            return True
+    first_non_alpha = next(
+        (i for i, char in enumerate(word) if not char.isalpha()), None)
+    if first_non_alpha is not None and first_non_alpha < 3:
+        return False
+    run = 0
+    for char in word:
+        run = run + 1 if char.isdigit() else 0
+        if run >= 4:
+            return False
     return True
 
 
@@ -410,6 +425,26 @@ def _redact_bare_token(match: re.Match) -> str:
     return match.group(0)
 
 
+def _digest_param_is_secret(name: str) -> bool:
+    """Whole-component secret check for a Digest ``&param`` name (#215).
+
+    The name is split on ``-``/``_`` and lower-to-upper camelCase
+    boundaries, lowercased, and matched component-wise against
+    ``_DIGEST_SECRET_PARAM_WORDS`` -- so ``author``/``tokenizer``
+    (substring lookalikes) do not qualify while ``nonce``,
+    ``auth_token``, ``authToken``, and the Digest-native ``cnonce``
+    do. Used by every scanner that extends over ``&param=value``
+    continuations, so exact-key and assignment forms agree.
+    """
+    if name.lower() == "cnonce":
+        return True
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", name)
+    return any(
+        part.lower() in _DIGEST_SECRET_PARAM_WORDS
+        for part in re.split(r"[-_]", spaced) if part
+    )
+
+
 def _extend_scheme_tail(text: str, end: int) -> int:
     """Extend a scheme payload over immediate ``&segment`` continuations.
 
@@ -424,8 +459,9 @@ def _extend_scheme_tail(text: str, end: int) -> int:
     ``&param=value`` continuations inside a ``Digest`` parameter list
     whose parameter is secret-shaped (``&nonce=<fake>``) are consumed
     whole too (#210): the param name follows the Digest grammar, so
-    only `=`-joined values under a secret-shaped param name extend,
-    keeping ``&ok=1`` boundaries intact elsewhere. A quoted or
+    only `=`-joined values under a whole-component secret param name
+    (``_digest_param_is_secret``, #215) extend, keeping ``&ok=1`` /
+    ``&author=<v>`` boundaries intact elsewhere. A quoted or
     bracketed bare segment (``&"<fake>"``) extends over its quotes,
     like the explicit parameter forms.
     """
@@ -450,7 +486,7 @@ def _extend_scheme_tail(text: str, end: int) -> int:
             )
             if (
                 value_match is None
-                or _DIGEST_SECRET_PARAM_RE.search(segment.group(0)) is None
+                or not _digest_param_is_secret(segment.group(0))
             ):
                 break
             end = value_match.end()
@@ -752,10 +788,58 @@ def _redact_long_credential_assignments(text: str) -> str:
     return "".join(parts)
 
 
+def _digest_amp_cut(text: str, start: int, end: int) -> int | None:
+    """First non-secret ``&param=value`` continuation in a Digest match (#215).
+
+    Mirrors ``_extend_scheme_tail`` over the already-matched exact-key
+    Digest parameters: bare ``&segment`` and quoted continuations and
+    whole-component secret ``&param=value`` forms are payload (skip
+    past their values); the first ``&param`` whose name is not
+    secret-shaped (``&ok=1``, ``&state=ok``, ``&author=<v>``) is the
+    cut point, returned so the caller can preserve it and everything
+    after it verbatim instead of dropping it (the #210 folding regex
+    is ungated by param name). ``None`` when every continuation is
+    payload.
+    """
+    pos = start
+    while pos < end:
+        amp = text.find("&", pos, end)
+        if amp == -1:
+            return None
+        quoted = (
+            _DOUBLE_QUOTED_VALUE_RE.match(text, amp + 1)
+            or _SINGLE_QUOTED_VALUE_RE.match(text, amp + 1)
+        )
+        if quoted is not None:
+            pos = quoted.end()
+            continue
+        segment = _AMP_SEGMENT_RE.match(text, amp + 1)
+        if segment is None:
+            return None
+        if segment.end() < len(text) and text[segment.end()] == "=":
+            if not _digest_param_is_secret(segment.group(0)):
+                return amp
+            value_match = (
+                _DOUBLE_QUOTED_VALUE_RE.match(text, segment.end() + 1)
+                or _SINGLE_QUOTED_VALUE_RE.match(text, segment.end() + 1)
+                or _BRACKETED_VALUE_RE.match(text, segment.end() + 1)
+                or _UNQUOTED_VALUE_RUN_RE.match(text, segment.end() + 1)
+            )
+            if value_match is None:
+                return amp
+            pos = value_match.end()
+            continue
+        pos = segment.end()
+    return None
+
+
 def _redact_authorization(match: re.Match) -> str:
     if match.group("dscheme") is not None:
+        cut = _digest_amp_cut(
+            match.string, match.start("dparams"), match.end("dparams"))
+        suffix = match.string[cut:match.end()] if cut is not None else ""
         return f"{match.group('key')}{match.group('sep')}" \
-            f"{match.group('dscheme')} {_REDACTED}"
+            f"{match.group('dscheme')} {_REDACTED}{suffix}"
     scheme, value = match.group("scheme"), match.group("value")
     if scheme is not None:
         return f"{match.group('key')}{match.group('sep')}{scheme} {_REDACTED}"
