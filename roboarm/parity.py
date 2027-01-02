@@ -414,8 +414,10 @@ def record_trace(scenario: str, *, seed: int, sim_factory: Callable[..., Any], v
         return proxy
 
     with _capturing_placement() as slot:
+        # Explicit oracle pin (§8.3/#227): parity fixtures are invariant under
+        # any future perception_mode default flip.
         outcome = evaluate_scenario(scenario, seed=seed, variation_cm=variation_cm, max_actions=max_actions,
-                                    sim_factory=factory)
+                                    sim_factory=factory, perception_mode="oracle")
     return _assemble(origin="record", recorded_at=recorded_at, variation_cm=variation_cm, max_actions=max_actions,
                      sim=built["sim"], outcome=outcome, placement=slot["placement"], settled=slot["settled"])
 

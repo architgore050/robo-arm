@@ -27,6 +27,7 @@ from .settings import (
     load_local_env,
     model_request_policy,
 )
+from .perception_v2 import ObservationV2
 from .types import Action, Observation, grasp_z_for_height
 
 load_local_env()
@@ -44,6 +45,83 @@ def _summary_median_surface_cm(obj):
     without the field (and for no-valid-point estimates)."""
     median = getattr(obj, "median_surface_height_cm", None)
     return round(median, 1) if median is not None else None
+
+
+def _v1_details(observation):
+    return [{"id": o.object_id, "color": o.color, "workspace_cm": [round(o.x_cm, 1), round(o.y_cm, 1)],
+        "height_cm": round(o.height_cm, 1), "grasp_z_cm": round(grasp_z_for_height(o.height_cm), 1),
+        "width_cm": round(o.width_cm, 1), "depth_valid": o.depth_valid,
+        "segmentation_id": o.segmentation_id, "confidence": round(o.confidence, 2),
+        "source_frame": getattr(o, "source_frame", "primary"),
+        "visible_px": getattr(o, "visible_px", 0),
+        "depth_valid_fraction": round(getattr(o, "depth_valid_fraction", 1.0), 2),
+        "median_surface_cm": _summary_median_surface_cm(o)} for o in observation.objects]
+
+
+def _v2_object_dict(o) -> dict:
+    """One receipt object (§6.4): S# id, label, geometry + uncertainty fields.
+
+    Model-visible only — no simulator body ids / segmentation ids (§7.3 GT
+    barrier). ``grasp_z_cm`` is null unless the §7.1 eligibility rule passed.
+    """
+    return {
+        "id": o.id, "label": o.label, "label_score": round(o.label_score, 2),
+        "color_attr": o.color_attr,
+        "workspace_cm": [round(o.workspace_cm[0], 1), round(o.workspace_cm[1], 1)],
+        "height_cm": round(o.height_cm, 1),
+        "bottom_cm": round(o.bottom_cm, 1) if o.bottom_cm is not None else None,
+        "thickness_cm": round(o.thickness_cm, 1) if o.thickness_cm is not None else None,
+        "size_cm": [round(o.size_cm[0], 1), round(o.size_cm[1], 1)],
+        "yaw_deg": round(o.yaw_deg, 1) if o.yaw_deg is not None else None,
+        "grasp_z_cm": round(o.grasp_z_cm, 1) if o.grasp_z_cm is not None else None,
+        "pose_uncertainty_cm": round(o.pose_uncertainty_cm, 2),
+        "height_uncertainty_cm": round(o.height_uncertainty_cm, 2),
+        "geometry_valid": o.geometry_valid, "visibility": o.visibility,
+        "last_seen_turns_ago": o.last_seen_turns_ago,
+        "source_frame": o.source_frame, "centre_source": o.centre_source,
+        "geometry_quality": round(o.geometry_quality, 2),
+        "image_xy_1000": list(o.image_xy_1000) if o.image_xy_1000 else None,
+        "visible_px": o.visible_px,
+    }
+
+
+def _v2_prompt(force_single: bool) -> str:
+    return "".join([
+        "Choose actions for the simulated Franka Panda using the camera views and the perception receipt. ",
+        "Images follow image_order: clean workspace camera, annotated workspace camera (S# labels drawn on the "
+        "objects they name), then clean auxiliary (wrist) cameras. ",
+        f"Return JSON only: a move, gripper, done, or batch action as in the action schema. ",
+        "Object ids are S# labels from THIS receipt and are drawn on the annotated image; refer to objects by "
+        "their S# id. Do not invent object coordinates: use workspace_cm from the receipt. ",
+        "Only objects with visibility \"visible\" and geometry_valid true may be grasped or named in done; "
+        "occluded/stale objects are remembered, not measured — re-observe instead of acting on them. "
+        "Treat low label_score and high pose_uncertainty_cm as unreliable: re-observe rather than grasp. ",
+        "grasp_z_cm is present only when the geometry supports it (support observed at the table, sufficient "
+        "thickness, low pose uncertainty); when it is null, do not substitute height_cm — re-observe from a "
+        "pose that sees the object's support, or use bottom_cm/thickness_cm to reason about stacking. "
+        "height_cm is the object top above the table; bottom_cm is its support height; thickness_cm is "
+        "height_cm - bottom_cm. Descend and close as separate checked steps near grasp. "
+        "Use the latest receipt and images as the source of truth; changes[] lists what appeared/moved/"
+        "was carried/became occluded since the last turn. If a claim or action was rejected, use its feedback "
+        "and return exactly one action. ",
+        "Recovery mode: return exactly one action for this response. " if force_single else "",
+        "Only when the requested object is visibly released at the requested destination, return "
+        "{\"kind\":\"done\",\"object_id\":\"S#\",\"goal_xy_cm\":[x,y]} with the S# id from this receipt. "
+        "The simulator independently verifies completion claims against physics state.",
+    ])
+
+
+def _v2_image_slots(observation):
+    """(order_name, rgb, ref_frame) slots: clean primary, annotated primary, clean wrist."""
+    frame = observation.frame
+    auxiliaries = list(getattr(frame, "auxiliary_frames", ()) or ())
+    annotated = {af.view: af.rgb for af in observation.annotated_frames}
+    slots = [("workspace_camera_clean", frame.rgb, frame)]
+    if "primary" in annotated:
+        slots.append(("workspace_camera_annotated", annotated["primary"], frame))
+    for index, aux in enumerate(auxiliaries):
+        slots.append((f"auxiliary_camera_{index}_clean", aux.rgb, aux))
+    return slots
 
 
 def _backoff_delay(policy, attempt: int, rng) -> float:
@@ -212,7 +290,14 @@ def _parse_action(result: dict, observation: Observation) -> Action:
     kind = result["kind"]
     if kind == "done":
         object_id = str(result["object_id"])
-        visible_ids = {o.object_id for o in observation.objects if o.depth_valid}
+        visible_ids = set()
+        for o in observation.objects:
+            visibility = getattr(o, "visibility", None)
+            if visibility is not None:  # v2 receipt objects: fresh + geometrically valid only
+                if visibility == "visible" and getattr(o, "geometry_valid", True):
+                    visible_ids.add(o.object_id)
+            elif o.depth_valid:
+                visible_ids.add(o.object_id)
         if object_id not in visible_ids:
             raise ValueError("completion target must be currently visible with valid depth")
         goal_x, goal_y = (float(value) for value in result["goal_xy_cm"])
@@ -262,14 +347,9 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
     sleep_between_attempts = time.sleep if sleep is None else sleep
     rng = random.Random() if retry_rng is None else retry_rng
     frame = observation.frame
-    details = [{"id": o.object_id, "color": o.color, "workspace_cm": [round(o.x_cm, 1), round(o.y_cm, 1)],
-        "height_cm": round(o.height_cm, 1), "grasp_z_cm": round(grasp_z_for_height(o.height_cm), 1),
-        "width_cm": round(o.width_cm, 1), "depth_valid": o.depth_valid,
-        "segmentation_id": o.segmentation_id, "confidence": round(o.confidence, 2),
-        "source_frame": getattr(o, "source_frame", "primary"),
-        "visible_px": getattr(o, "visible_px", 0),
-        "depth_valid_fraction": round(getattr(o, "depth_valid_fraction", 1.0), 2),
-        "median_surface_cm": _summary_median_surface_cm(o)} for o in observation.objects]
+    is_v2 = isinstance(observation, ObservationV2)
+    details = ([_v2_object_dict(o) for o in observation.objects] if is_v2
+               else _v1_details(observation))
     camera = {"frame_id": frame.frame_id, "captured_at": frame.captured_at,
         "width_px": frame.camera.width, "height_px": frame.camera.height,
         "depth_units": "metres camera-space Z", "segmentation_ids": "PyBullet body IDs; -1 background",
@@ -333,19 +413,43 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "{\"kind\":\"done\",\"object_id\":\"body-N\",\"goal_xy_cm\":[x,y]}. ",
         "The simulator independently verifies this completion claim against physics state. Completion claims are single actions.",
     ])
+    if is_v2:
+        # Receipt summary (§6.4): S# objects, relations/changes, mode stamp.
+        # No segmentation/body ids anywhere (§7.3 GT barrier).
+        camera_v2 = {"frame_id": frame.frame_id, "captured_at": frame.captured_at,
+            "width_px": frame.camera.width, "height_px": frame.camera.height,
+            "eye_m": frame.camera.eye_m, "target_m": frame.camera.target_m}
+        slots_v2 = _v2_image_slots(observation)
+        summary = {"task": task, "recent_turns": list(history)[-6:], "camera": camera_v2,
+            "perception_mode": observation.diagnostics.get("perception_mode", "unknown"),
+            "objects": details,
+            "relations": [{"subject_id": r.subject_id, "predicate": r.predicate,
+                           "object_id": r.object_id, "frame": r.frame,
+                           "delta_cm": r.delta_cm, "confidence": r.confidence,
+                           "inferred": r.inferred} for r in observation.relations],
+            "changes": [{"kind": c.kind, "id": c.id, "delta_cm": c.delta_cm}
+                        for c in observation.changes],
+            "image_order": [name for name, _rgb, _ref in slots_v2],
+            "additional_cameras": auxiliary_cameras,
+            "action_limits": {"x_cm": [0, int(WORKSPACE_WIDTH_CM)], "y_cm": [0, int(WORKSPACE_HEIGHT_CM)], "z_cm": [0, int(WORKSPACE_MAX_Z_CM)]}}
+        prompt = _v2_prompt(force_single)
+        image_slots = slots_v2
+    else:
+        image_slots = [(name, item.rgb, item) for name, item in
+                       zip(summary["image_order"], (frame, *auxiliary_frames))]
     image_frames = (frame, *auxiliary_frames)
     summary_text = json.dumps(summary)
     image_payloads = []
     image_refs = []
     if include_image:
-        for order_name, item in zip(summary["image_order"], image_frames):
-            png_data = _png_bytes(item.rgb)
+        for order_name, slot_rgb, item in image_slots:
+            png_data = _png_bytes(slot_rgb)
             image_payloads.append(
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64," +
                     base64.b64encode(png_data).decode("ascii")}})
             # Hash references only (never base64) so artifact loggers can link
             # this exact image to the saved per-turn PNG without duplicating it.
-            shape = getattr(item.rgb, "shape", None)
+            shape = getattr(slot_rgb, "shape", None)
             image_refs.append({
                 "type": "image_url",
                 "image_order": order_name,
@@ -372,9 +476,10 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "model": model_id,
         "prompt_version": PROMPT_VERSION,
         "frame_id": frame.frame_id,
-        "input_mode": ("rgb_multi_view_plus_sensor_summary" if len(image_frames) > 1 else "rgb_plus_sensor_summary")
+        "input_mode": ("rgb_annotated_receipt_v2" if is_v2 else
+                       ("rgb_multi_view_plus_sensor_summary" if len(image_frames) > 1 else "rgb_plus_sensor_summary"))
             if include_image else "sensor_summary_only",
-        "view_count": len(image_frames) if include_image else 0,
+        "view_count": len(image_slots) if include_image else 0,
         "structured_output": structured_output,
         "system_prompt": prompt,
         "user_text": summary_text,
@@ -382,9 +487,10 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "chat_request": {
             "model": model_id,
             "structured_output": structured_output,
-            "input_mode": ("rgb_multi_view_plus_sensor_summary" if len(image_frames) > 1 else "rgb_plus_sensor_summary")
+            "input_mode": ("rgb_annotated_receipt_v2" if is_v2 else
+                           ("rgb_multi_view_plus_sensor_summary" if len(image_frames) > 1 else "rgb_plus_sensor_summary"))
                 if include_image else "sensor_summary_only",
-            "view_count": len(image_frames) if include_image else 0,
+            "view_count": len(image_slots) if include_image else 0,
             "image_order": list(summary["image_order"]) if include_image else [],
             "recent_turns": list(summary["recent_turns"]),
             "messages": chat_messages,
