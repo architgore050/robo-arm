@@ -622,6 +622,20 @@ class RunArtifactsTests(unittest.TestCase):
              "authorization" + "a" * 60 + "=Digest [REDACTED]"),
             (f'token=Basic "ab\\"{planted}"', "token=Basic [REDACTED]"),
             (f'token=Basic "ab\\\n{planted}"', "token=Basic [REDACTED]"),
+            # Issue #231: exact-key Basic quoted payloads with an
+            # escaped quote stranded whole (the AUTHORIZATION_RE
+            # value class could not represent a quoted payload and
+            # the bare-Basic quoted alternatives stopped at the
+            # escaped quote). Both paths are escape-aware now.
+            (f'Authorization: Basic "ab\\"{planted}"',
+             "Authorization: Basic [REDACTED]"),
+            (f"Authorization: Basic 'ab\\'{planted}'",
+             "Authorization: Basic [REDACTED]"),
+            (f'Basic "ab\\"{planted}"', "Basic [REDACTED]"),
+            (f'Authorization=Basic "ab\\"{planted}"',
+             "Authorization=Basic [REDACTED]"),
+            (f'Authorization: Bearer "ab\\"{planted}"',
+             "Authorization: Bearer [REDACTED]"),
         ]
         preserved = [
             "Basic authentication is used here",
@@ -936,6 +950,65 @@ class RunArtifactsTests(unittest.TestCase):
                     cleaned = sanitize(text)
                     self.assertEqual(cleaned, expected)
                     self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+
+    def test_sanitize_issue228_digest_continuation_quotes(self):
+        # Issue #228 (BLOCKING, PR #217 review): Digest `&`-continuation
+        # handling was not quote-aware. Exact-key: an `&<nonsecret>=`
+        # inside a quoted parameter value was taken as the #215 cut
+        # point, stranding the rest of the secret verbatim
+        # (`response="x&ok=<fake>"` leaked; regression vs base).
+        # Assignment scanners: `&param=` values and bare quoted
+        # continuations matched escape-blind helpers, leaking
+        # `&nonce="ab\"<fake>"` tails. Both continuation scanners now
+        # skip escape-aware quoted spans (and bracketed spans) whole;
+        # an `&` inside quotes is payload, never a boundary, while
+        # genuine outside-quote boundaries still survive (#215).
+        planted = "planted-value-12345"
+        long_key = "token" + "a" * 60
+        consumed = [
+            (f'Authorization: Digest response="x&ok={planted}"',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest response="x&state={planted}"',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest response="x&author={planted}"',
+             "Authorization: Digest [REDACTED]"),
+            (f"Authorization: Digest response='x&ok={planted}'",
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest response="ab\\"&ok={planted}"',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest response=[x&ok={planted}]',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest response="ab\\"x"&nonce={planted}',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest username="u"&nonce="ab\\"{planted}"',
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Digest username="u"&nonce="ab\\"{planted}"',
+             "token=Digest [REDACTED]"),
+            (f'{long_key}=Digest username="u"&nonce="ab\\"{planted}"',
+             f"{long_key}=Digest [REDACTED]"),
+            (f'token=Digest username="u"&"ab\\"{planted}"',
+             "token=Digest [REDACTED]"),
+            (f"token=Digest username=\"u\"&nonce='ab\\'{planted}'",
+             "token=Digest [REDACTED]"),
+        ]
+        preserved = [
+            ('Authorization: Digest response="x&nonce=abc123"&ok=1',
+             "Authorization: Digest [REDACTED]&ok=1"),
+            (f'token=Digest username="u"&nonce="ab\\"{planted}"&ok=1',
+             "token=Digest [REDACTED]&ok=1"),
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in consumed:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text, expected in preserved:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
                     self.assertEqual(sanitize(cleaned), cleaned)
 
     def test_sanitize_issue216_pinned_bounds(self):

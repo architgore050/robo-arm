@@ -101,7 +101,7 @@ _BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
 # (see _redact_bare_basic) before anything redacts.
 _BARE_BASIC_RE = re.compile(
     r"(?i)\bBasic(\s+)"
-    r"(\"[^\"]*\"|'[^']*'|\[[^\]]*\]|[^\s\"',;&<>\[\]\)}]+)")
+    r"(\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|\[[^\]]*\]|[^\s\"',;&<>\[\]\)}]+)")
 _SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
 # Bare "token <value>" in free text (e.g. exception messages). Bounded to
 # credential-shaped values (contains a digit, '-'/'_'/'.', or is long) so
@@ -157,6 +157,19 @@ _DOUBLE_QUOTED_VALUE_RE = re.compile(
     r"(?P<open>\\?\")(?P<value>(?:[^\"\\]|\\(?!\"))*)(?P<close>\\?\")")
 _SINGLE_QUOTED_VALUE_RE = re.compile(
     r"(?P<open>\\?')(?P<value>(?:[^'\\]|\\(?!'))*)(?P<close>\\?')")
+# Escape-aware quoted spans for Digest `&`-continuations (#228): the
+# same form the parameter regexes use, so an escaped quote inside a
+# continuation value (`&nonce="ab\"<fake>"`) does not end the value
+# early and strand the tail. The value helpers above stay
+# escape-blind for their (double-encoded JSON) callers.
+_ESCAPED_DOUBLE_QUOTED_RE = re.compile(r'"(?:[^"\\]|\\[\s\S])*"')
+_ESCAPED_SINGLE_QUOTED_RE = re.compile(r"'(?:[^'\\]|\\[\s\S])*'")
+# Bracketed span for Digest parameter values (#228): the parameter
+# regexes accept `\[[^\]]*\]` whole, so a continuation scan must skip
+# to the closing bracket even when the contents carry `&`/`=`
+# (`response=[x&ok=<fake>]`); _BRACKETED_VALUE_RE (assignment values)
+# excludes those characters and would cut mid-value.
+_BRACKETED_SPAN_RE = re.compile(r"\[[^\]]*\]")
 _UNQUOTED_VALUE_RUN_RE = re.compile(r"[^\s\"',;&<>\[\]\)}]+")
 _AUTHORIZATION_RE = re.compile(
     r"(?i)\b(?P<key>authorization)(?P<sep>\s*[:=]\s*)"
@@ -181,7 +194,10 @@ _AUTHORIZATION_RE = re.compile(
     # The [REDACTED] alternative keeps an already-redacted scheme+payload
     # (Authorization=Basic [REDACTED]) a fixed point instead of letting
     # the single-token `=` rule re-redact the scheme word on a re-pass.
-    r"(?P<value>(?:\[REDACTED\]|[^\s,;\"'<>\[\]\)}]+)))"
+    # Quoted payloads are escape-aware (#231, mirroring _SCHEME_TAIL_RE):
+    # `Authorization: Basic "ab\"<fake>"` consumes whole instead of
+    # failing the value alternative and stranding the secret.
+    r"(?P<value>(?:\[REDACTED\]|\"(?:[^\"\\]|\\[\s\S])*\"|'(?:[^'\\]|\\[\s\S])*'|[^\s,;\"'<>\[\]\)}]+)))"
 )
 # Parameter tail after a `Digest` scheme word in a non-exact assignment
 # (padded authorization keys, `token=Digest ...`; issue #181 extends the
@@ -463,12 +479,13 @@ def _extend_scheme_tail(text: str, end: int) -> int:
     (``_digest_param_is_secret``, #215) extend, keeping ``&ok=1`` /
     ``&author=<v>`` boundaries intact elsewhere. A quoted or
     bracketed bare segment (``&"<fake>"``) extends over its quotes,
-    like the explicit parameter forms.
+    like the explicit parameter forms. Quoted continuations match
+    escape-aware (#228), so ``&nonce="ab\\"<fake>"`` consumes whole.
     """
     while end < len(text) and text[end] == "&":
         quoted = (
-            _DOUBLE_QUOTED_VALUE_RE.match(text, end + 1)
-            or _SINGLE_QUOTED_VALUE_RE.match(text, end + 1)
+            _ESCAPED_DOUBLE_QUOTED_RE.match(text, end + 1)
+            or _ESCAPED_SINGLE_QUOTED_RE.match(text, end + 1)
         )
         if quoted is not None:
             end = quoted.end()
@@ -479,9 +496,9 @@ def _extend_scheme_tail(text: str, end: int) -> int:
         if segment.end() < len(text) and text[segment.end()] == "=":
             value_start = segment.end() + 1
             value_match = (
-                _DOUBLE_QUOTED_VALUE_RE.match(text, value_start)
-                or _SINGLE_QUOTED_VALUE_RE.match(text, value_start)
-                or _BRACKETED_VALUE_RE.match(text, value_start)
+                _ESCAPED_DOUBLE_QUOTED_RE.match(text, value_start)
+                or _ESCAPED_SINGLE_QUOTED_RE.match(text, value_start)
+                or _BRACKETED_SPAN_RE.match(text, value_start)
                 or _UNQUOTED_VALUE_RUN_RE.match(text, value_start)
             )
             if (
@@ -800,36 +817,45 @@ def _digest_amp_cut(text: str, start: int, end: int) -> int | None:
     after it verbatim instead of dropping it (the #210 folding regex
     is ungated by param name). ``None`` when every continuation is
     payload.
+
+    Quote-aware (#228): the scan is sequential and skips escape-aware
+    quoted spans and bracketed values whole, so an ``&`` inside a
+    quoted parameter value (``response="x&ok=<fake>"``) is payload,
+    never a cut point -- only an ``&`` outside any span can cut.
     """
     pos = start
     while pos < end:
-        amp = text.find("&", pos, end)
-        if amp == -1:
-            return None
-        quoted = (
-            _DOUBLE_QUOTED_VALUE_RE.match(text, amp + 1)
-            or _SINGLE_QUOTED_VALUE_RE.match(text, amp + 1)
-        )
-        if quoted is not None:
-            pos = quoted.end()
+        char = text[pos]
+        if char in "\"'":
+            quoted_re = (_ESCAPED_DOUBLE_QUOTED_RE if char == '"'
+                         else _ESCAPED_SINGLE_QUOTED_RE)
+            quoted = quoted_re.match(text, pos)
+            pos = quoted.end() if quoted is not None else pos + 1
             continue
-        segment = _AMP_SEGMENT_RE.match(text, amp + 1)
-        if segment is None:
-            return None
-        if segment.end() < len(text) and text[segment.end()] == "=":
-            if not _digest_param_is_secret(segment.group(0)):
-                return amp
-            value_match = (
-                _DOUBLE_QUOTED_VALUE_RE.match(text, segment.end() + 1)
-                or _SINGLE_QUOTED_VALUE_RE.match(text, segment.end() + 1)
-                or _BRACKETED_VALUE_RE.match(text, segment.end() + 1)
-                or _UNQUOTED_VALUE_RUN_RE.match(text, segment.end() + 1)
-            )
-            if value_match is None:
-                return amp
-            pos = value_match.end()
+        if char == "[":
+            bracketed = _BRACKETED_SPAN_RE.match(text, pos)
+            pos = bracketed.end() if bracketed is not None else pos + 1
             continue
-        pos = segment.end()
+        if char == "&":
+            segment = _AMP_SEGMENT_RE.match(text, pos + 1)
+            if segment is None:
+                return None
+            if segment.end() < len(text) and text[segment.end()] == "=":
+                if not _digest_param_is_secret(segment.group(0)):
+                    return pos
+                value_match = (
+                    _ESCAPED_DOUBLE_QUOTED_RE.match(text, segment.end() + 1)
+                    or _ESCAPED_SINGLE_QUOTED_RE.match(text, segment.end() + 1)
+                    or _BRACKETED_SPAN_RE.match(text, segment.end() + 1)
+                    or _UNQUOTED_VALUE_RUN_RE.match(text, segment.end() + 1)
+                )
+                if value_match is None:
+                    return pos
+                pos = value_match.end()
+                continue
+            pos = segment.end()
+            continue
+        pos += 1
     return None
 
 
