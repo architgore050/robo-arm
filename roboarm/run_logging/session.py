@@ -361,6 +361,7 @@ class RunLogger:
         self._cost_backoff_from_records = False
         self._cost_backoff_from_trace = False
         self._synthesized_model_events = 0
+        self._critic_counts: dict[str, int] = {}
         self._events_sync_degraded = False
         self._events = self.events_path.open("w", encoding="utf-8")
         self._append("episode_start", None, {
@@ -794,6 +795,25 @@ class RunLogger:
             "feedback_to_model": feedback,
         }, diagnostic)
 
+    def log_critic_alert(self, turn: int, alert: Any, *,
+                         diagnostic: Mapping[str, Any] | None = None) -> None:
+        """Persist one shadow runtime-critic alert (deep-research delta #3).
+
+        ``alert`` is a plain payload mapping from the caller (the harness
+        converts ``roboarm.critics.CriticAlert``; this package stays
+        domain-independent and never imports the critics module). The event
+        kind is ``critic_alert`` and the payload carries ``critic_kind``
+        (the envelope ``kind`` field names the event type). Alerts are
+        counted per ``critic_kind`` for the conditional ``critics`` summary
+        block; unknown/missing kinds are counted under their own name when
+        they are non-empty strings, else recorded without a count.
+        """
+        payload: dict[str, Any] = dict(alert) if isinstance(alert, Mapping) else {"alert": str(alert)}
+        kind_name = payload.get("critic_kind")
+        if isinstance(kind_name, str) and kind_name:
+            self._critic_counts[kind_name] = self._critic_counts.get(kind_name, 0) + 1
+        self._append("critic_alert", turn, payload, diagnostic)
+
     def log_verification(self, turn: int, action: Any, verification: Any, *,
                          diagnostic: Mapping[str, Any] | None = None) -> None:
         payload: dict[str, Any] = {"verification": verification, "action": action}
@@ -892,6 +912,19 @@ class RunLogger:
             "sensors_dir": "sensors",
             "chat_dir": "chat",
         }
+        # Shadow runtime critics: the block appears only when at least one
+        # alert fired (conditional like console_file/backoff below), so
+        # alert-free summaries are unchanged. All three known kinds are
+        # present with zeros; any other counted kind follows in sorted order.
+        if self._critic_counts:
+            critics: dict[str, Any] = {
+                kind: self._critic_counts.get(kind, 0)
+                for kind in ("no_change", "oscillation", "grasp_retention")
+            }
+            for kind in sorted(self._critic_counts):
+                if kind not in critics:
+                    critics[kind] = self._critic_counts[kind]
+            summary["critics"] = critics
         # #96: surface the harness tee only when console.log was actually
         # created (the harness opens it before finish() and closes it in
         # its finally, so the file exists here exactly when teed).
@@ -998,6 +1031,14 @@ class RunLogger:
                 f"- Post-action image failures (capture/record failed; "
                 f"post_action_image_failed events in events.jsonl): "
                 f"{counts.get('post_action_image_failures')}")
+        critics = summary.get("critics") or {}
+        if critics:
+            lines.append(
+                f"- Runtime critic alerts (shadow only, never model-visible; "
+                f"critic_alert events in events.jsonl): "
+                f"no_change={critics.get('no_change', 0)}  "
+                f"oscillation={critics.get('oscillation', 0)}  "
+                f"grasp_retention={critics.get('grasp_retention', 0)}")
         lines += [
             "",
             "## Cost and usage",
@@ -1072,6 +1113,9 @@ class NullRunLogger:
         return None
 
     def log_verification(self, *args, **kwargs):
+        return None
+
+    def log_critic_alert(self, *args, **kwargs):
         return None
 
     def finish(self, *args, **kwargs):
