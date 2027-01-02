@@ -3,6 +3,7 @@ import contextlib
 import copy
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -748,17 +749,83 @@ class LiveEvaluationTests(unittest.TestCase):
             self.assertIsNone(final["interrupted_by"])
 
     def test_write_summary_fsyncs_file_and_directory(self):
-        # #170.1: summary writes are power-loss durable -- the temp file
-        # is fsynced before the rename and the directory after it.
+        # #170.1/#200: summary writes are power-loss durable -- the temp
+        # file is fsynced before the rename and the directory after it.
+        # Ordering/identity pinned via fstat mode per fd, not just count.
+        import stat as stat_module
         payload = {"episode_count": 1, "complete": False}
+        kinds = []
+        real_fsync = os.fsync
+
+        def recording_fsync(fd):
+            kinds.append("dir" if stat_module.S_ISDIR(os.fstat(fd).st_mode) else "file")
+            return real_fsync(fd)
+
         with tempfile.TemporaryDirectory() as tempdir:
             run_dir = Path(tempdir)
-            with patch("os.fsync") as fsync_mock:
+            with patch("os.fsync", side_effect=recording_fsync):
                 _write_summary(run_dir, payload)
-            self.assertEqual(fsync_mock.call_count, 2)
+            self.assertEqual(kinds, ["file", "dir"])
             self.assertEqual(
                 json.loads((run_dir / "summary.json").read_text()), payload)
             self.assertFalse((run_dir / "summary.json.tmp").exists())
+
+    def test_write_summary_degrades_when_directory_fsync_fails(self):
+        # #200: a directory-fsync OSError (platform/filesystem without
+        # support) must not fail the run — summary.json is already
+        # correctly written via rename; only the best-effort dir fsync
+        # degrades (file fsync stays strict, so the first call succeeds).
+        import stat as stat_module
+        payload = {"episode_count": 1, "complete": True}
+        real_fsync = os.fsync
+
+        def fsync_failing_dirs(fd):
+            if stat_module.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("dir fsync unsupported")
+            return real_fsync(fd)
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            run_dir = Path(tempdir)
+            with patch("os.fsync", side_effect=fsync_failing_dirs):
+                _write_summary(run_dir, payload)  # must not raise
+            self.assertEqual(
+                json.loads((run_dir / "summary.json").read_text()), payload)
+            self.assertFalse((run_dir / "summary.json.tmp").exists())
+
+    def test_pending_interrupt_survives_failing_finish_on_exception_path(self):
+        # #201: ordinary-Exception runner whose outcome_kind property
+        # raises a pending KeyboardInterrupt, plus a failing
+        # EpisodeArtifacts.finish — the pending interrupt must propagate
+        # by identity and the episode must still be recorded.
+        sentinel = KeyboardInterrupt("property interrupt")
+
+        class ErrorBadKindInterrupt(RuntimeError):
+            @property
+            def outcome_kind(self):
+                raise sentinel
+
+        def runner(**kwargs):
+            raise ErrorBadKindInterrupt("bad model response")
+
+        def boom_finish(self, **kwargs):
+            raise RuntimeError("finish boom")
+
+        with tempfile.TemporaryDirectory() as tempdir, \
+                patch.object(EpisodeArtifacts, "finish", boom_finish):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0, 1),
+                    artifact_root=tempdir, episode_runner=runner,
+                    task_factory=lambda s, seed: "task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                )
+            self.assertIs(caught.exception, sentinel)
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["interrupted_by"], "KeyboardInterrupt")
+            self.assertEqual(summary["episode_count"], 1)
+            self.assertEqual(summary["episodes"][0]["error"],
+                             "ErrorBadKindInterrupt: bad model response")
+            self.assertFalse(summary["episodes"][0]["success"])
 
     def test_continue_after_error_false_records_episode_before_raising(self):
         def episode_runner(**kwargs):

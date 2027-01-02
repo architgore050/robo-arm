@@ -77,10 +77,22 @@ def _write_json(path: Path, value: Any, *, fsync: bool = False) -> None:
 
 
 def _fsync_directory(directory: Path) -> None:
-    """Fsync a directory so a rename inside it survives power loss (#170.1)."""
-    dir_fd = os.open(directory, os.O_RDONLY)
+    """Best-effort fsync of a directory so a rename inside it survives power loss (#170.1, #200).
+
+    Some platforms/filesystems reject directory fsync; that must never fail
+    an otherwise successful run whose ``summary.json`` was already written
+    correctly (mirrors the G5 ``_sync_events`` best-effort precedent). The
+    temp-file fsync in ``_write_json`` stays strict — durability of the
+    bytes is the contract; the directory entry is best-effort metadata.
+    """
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
     try:
         os.fsync(dir_fd)
+    except OSError:
+        pass
     finally:
         os.close(dir_fd)
 
@@ -630,15 +642,26 @@ def run_live_matrix(
                         error_outcome = {"outcome_kind": exception_outcome_kind} if exception_outcome_kind else {}
                         success = False
                         error = redact_text(f"{type(exc).__name__}: {exc}")
-                        artifacts.finish(success=False, outcome=error_outcome, error=error,
-                                         wall_seconds=time.perf_counter() - episode_started)
-                        finished = True
                         if pending is not None or not continue_after_error:
+                            # #201: append before finish (mirroring the
+                            # interrupt path) so a finish failure cannot
+                            # mask a #128 pending interrupt or drop the
+                            # episode record.
                             results.append(_episode_result(
                                 model=model, scenario=scenario, seed=seed, modality=modality,
                                 episode_dir=episode_dir, success=success, error=error,
                                 episode_started=episode_started, artifacts=artifacts, outcome=outcome,
                                 exception_outcome_kind=exception_outcome_kind))
+                            try:
+                                artifacts.finish(success=False, outcome=error_outcome, error=error,
+                                                 wall_seconds=time.perf_counter() - episode_started)
+                            except Exception:
+                                if pending is None:
+                                    raise  # no interrupt to protect: surface the finish failure
+                                # finish failed, but the pending interrupt
+                                # wins below — never mask it, never drop
+                                # the (already appended) episode.
+                            finished = True
                             if pending is not None:
                                 # #128: the outcome_kind property raised a
                                 # BaseException (e.g. KeyboardInterrupt);
@@ -646,6 +669,9 @@ def run_live_matrix(
                                 # re-raise it instead of swallowing it.
                                 raise pending
                             raise
+                        artifacts.finish(success=False, outcome=error_outcome, error=error,
+                                         wall_seconds=time.perf_counter() - episode_started)
+                        finished = True
                     except BaseException as exc:
                         # #169: structured precedence applies to interrupts
                         # too, not only the Exception path above. #128: a
