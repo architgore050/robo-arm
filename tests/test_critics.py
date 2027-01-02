@@ -254,6 +254,13 @@ class GraspRetentionTests(unittest.TestCase):
         records.append(_held_move(5, (60.0, 30.0, 13.0), (63.0, 30.0, 12.0)))
         self.assertEqual(len(detect_grasp_retention(records)), 2)
 
+    def test_slip_requires_known_held_state(self):
+        # The slip branch judges measured state like loss/swap/adoption:
+        # an unknown-state record carrying an id+pose never fires (#245 nit).
+        slipped = replace(
+            _held_move(2, (40.0, 30.0, 13.0), (41.5, 30.0, 12.0)), held_known=False)
+        self.assertEqual(detect_grasp_retention([_close(1), slipped]), [])
+
     def test_cumulative_slip_from_grasp_baseline_fires(self):
         records = [_close(1),
                    _held_move(2, (40.0, 30.0, 13.0), (40.6, 30.0, 12.0)),
@@ -336,6 +343,56 @@ class DiagnosticExtractionTests(unittest.TestCase):
         self.assertEqual(held_id_from_diagnostic(None), (False, None))
         self.assertEqual(held_id_from_diagnostic({}), (False, None))
         self.assertEqual(held_id_from_diagnostic({"held_object_id": None}), (True, None))
+
+    def test_non_sequence_objects_degrades_without_raising(self):
+        # #245 probe: objects=12345 raised TypeError in the iterator.
+        for objects in (12345, "blue-cube", {"object_id": "blue-cube"}, 1.5, None):
+            gt = {"held_object_id": "blue-cube", "objects": objects}
+            self.assertIsNone(held_object_cm_from_diagnostic(gt, "blue-cube"), objects)
+        # Missing key degrades the same way; tuple sequences still work.
+        self.assertIsNone(
+            held_object_cm_from_diagnostic({"held_object_id": "blue-cube"}, "blue-cube"))
+        gt = dict(self.GT, objects=tuple(self.GT["objects"]))
+        self.assertEqual(held_object_cm_from_diagnostic(gt, "blue-cube"), (30.0, 31.0, 12.0))
+        # Non-dict entries are skipped, a later valid entry still matches.
+        gt = {"objects": [12345, "x", self.GT["objects"][0]]}
+        self.assertEqual(held_object_cm_from_diagnostic(gt, "blue-cube"), (30.0, 31.0, 12.0))
+
+    def test_huge_int_poses_degrade_without_raising(self):
+        # #245 probe: 10**400 raised OverflowError in float().
+        huge = 10**400
+        for gt in (
+            {"end_effector": {"workspace_cm": [huge, 1], "z_above_table_cm": 1.0}},
+            {"end_effector": {"workspace_cm": [1, huge], "z_above_table_cm": 1.0}},
+            {"end_effector": {"workspace_cm": [1, 2], "z_above_table_cm": huge}},
+        ):
+            self.assertIsNone(ee_cm_from_diagnostic(gt), gt)
+        for entry in (
+            {"object_id": "blue-cube", "workspace_cm": [huge, 1], "z_above_table_cm": 1.0},
+            {"object_id": "blue-cube", "workspace_cm": [1, 2], "z_above_table_cm": huge},
+        ):
+            self.assertIsNone(
+                held_object_cm_from_diagnostic({"objects": [entry]}, "blue-cube"), entry)
+
+    def test_string_bool_and_nonfinite_numbers_degrade(self):
+        # String numbers are malformed measured values, not values to parse.
+        for gt in (
+            {"end_effector": {"workspace_cm": ["30", 31], "z_above_table_cm": 13.0}},
+            {"end_effector": {"workspace_cm": [30, 31], "z_above_table_cm": "13"}},
+            {"end_effector": {"workspace_cm": [True, 31], "z_above_table_cm": 13.0}},
+            {"end_effector": {"workspace_cm": [float("nan"), 31], "z_above_table_cm": 13.0}},
+            {"end_effector": {"workspace_cm": [30, 31], "z_above_table_cm": float("inf")}},
+            {"end_effector": {"workspace_cm": [30, 31], "z_above_table_cm": float("-inf")}},
+            None,
+            {},
+            {"end_effector": None},
+            {"end_effector": {"workspace_cm": None, "z_above_table_cm": 13.0}},
+            {"end_effector": {"workspace_cm": [30], "z_above_table_cm": 13.0}},
+        ):
+            self.assertIsNone(ee_cm_from_diagnostic(gt), gt)
+        entry = {"object_id": "blue-cube", "workspace_cm": ["30", 31],
+                 "z_above_table_cm": 12.0}
+        self.assertIsNone(held_object_cm_from_diagnostic({"objects": [entry]}, "blue-cube"))
 
 
 class EvaluateCriticsTests(unittest.TestCase):
@@ -583,6 +640,115 @@ class HarnessIntegrationTests(unittest.TestCase):
         self.assertTrue(outcome.result.success)
         self.assertNotIn("logging failed", outcome.stdout)
         self.assertEqual(outcome.legacy.calls.count("log_action_result"), 4)
+
+    def test_poisoned_diagnostic_episode_completes_unchanged(self):
+        # #245: malformed diagnostics degrade to unknown in extraction, so
+        # the episode outcome is identical to the clean control, no alert
+        # or critic_error is emitted, and logging is never tripped.
+        plans = [(Action("move", 30, 30, 15),), DONE_PLAN]
+        control = self._run(plans)
+        self.assertTrue(control.result.success)
+        huge = 10**400
+        poisons = {
+            "objects_int": {"objects": 12345, "held_object_id": "blue-cube",
+                            "end_effector": {"workspace_cm": [30.0, 30.0],
+                                             "z_above_table_cm": 13.0}},
+            "huge_int_ee": {"objects": [], "held_object_id": "blue-cube",
+                            "end_effector": {"workspace_cm": [huge, 30.0],
+                                             "z_above_table_cm": 13.0}},
+            "huge_int_object": {
+                "objects": [{"object_id": "blue-cube", "workspace_cm": [30.0, 30.0],
+                             "z_above_table_cm": huge}],
+                "held_object_id": "blue-cube",
+                "end_effector": {"workspace_cm": [30.0, 30.0], "z_above_table_cm": 13.0}},
+            "none": None,
+            "missing_keys": {},
+            "string_numbers": {
+                "objects": [{"object_id": "blue-cube", "workspace_cm": ["30", "30"],
+                             "z_above_table_cm": "12"}],
+                "held_object_id": "blue-cube",
+                "end_effector": {"workspace_cm": ["30", "30"], "z_above_table_cm": "13"}},
+        }
+        for name, poison in poisons.items():
+            with self.subTest(poison=name), \
+                    patch.object(harness, "capture_diagnostic_ground_truth",
+                                 return_value=poison):
+                outcome = self._run(plans)
+            self.assertEqual(outcome.result.success, control.result.success)
+            self.assertEqual(outcome.summary.get("outcome_kind"),
+                             control.summary.get("outcome_kind"), name)
+            self.assertEqual(self._critic_events(outcome), [], name)
+            self.assertNotIn("critics", outcome.summary, name)
+            self.assertNotIn("critic_errors", outcome.summary, name)
+            self.assertNotIn("runtime critic failed", outcome.stdout, name)
+            self.assertNotIn("logging failed", outcome.stdout, name)
+
+    def test_critic_failure_is_guarded_recorded_once_and_episode_continues(self):
+        # Last-resort harness guard (#245): even if evaluation itself
+        # raises, the episode succeeds unchanged, exactly one
+        # critic_error event/summary count is recorded, critics latch
+        # off, and the artifact logger stays enabled (action_results
+        # keep being recorded after the failure).
+        plans = [(Action("move", 20, 20, 15),), (Action("move", 40, 20, 15),),
+                 (Action("move", 20, 20, 15),), (Action("move", 40, 20, 15),), DONE_PLAN]
+        with patch.object(harness, "evaluate_critics",
+                          side_effect=RuntimeError("detector boom")):
+            outcome = self._run(plans)
+        self.assertTrue(outcome.result.success)
+        self.assertEqual(self._critic_events(outcome), [])
+        errors = [e for e in outcome.events if e["kind"] == "critic_error"]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["error_type"], "RuntimeError")
+        self.assertIn("detector boom", errors[0]["error"])
+        self.assertTrue(errors[0]["shadow_only"])
+        self.assertFalse(errors[0]["model_visible"])
+        self.assertEqual(outcome.summary["critic_errors"], 1)
+        self.assertNotIn("critics", outcome.summary)
+        self.assertIn("Runtime critic errors", outcome.markdown)
+        self.assertEqual(outcome.stdout.count("runtime critic failed"), 1)
+        self.assertNotIn("logging failed", outcome.stdout)
+        self.assertEqual(
+            len([e for e in outcome.events if e["kind"] == "action_result"]), 4)
+        for history in outcome.histories:
+            self.assertNotIn("critic", "\n".join(history).lower())
+
+    def test_critic_error_recording_failure_never_crashes_episode(self):
+        # The guard's own recording call is best-effort too: if
+        # record_critic_error raises, warn once more and continue with
+        # logging for the remaining actions intact.
+        from roboarm.run_logging.session import RunLogger
+
+        plans = [(Action("move", 20, 20, 15),), (Action("move", 40, 20, 15),),
+                 (Action("move", 20, 20, 15),), (Action("move", 40, 20, 15),), DONE_PLAN]
+        with patch.object(harness, "evaluate_critics",
+                          side_effect=RuntimeError("detector boom")), \
+                patch.object(RunLogger, "record_critic_error",
+                             side_effect=RuntimeError("disk full")):
+            outcome = self._run(plans)
+        self.assertTrue(outcome.result.success)
+        self.assertEqual(outcome.stdout.count("runtime critic failed"), 1)
+        self.assertEqual(outcome.stdout.count("critic error recording failed"), 1)
+        self.assertIn("disk full", outcome.stdout)
+        self.assertNotIn("logging failed", outcome.stdout)
+        self.assertEqual([e for e in outcome.events if e["kind"] == "critic_error"], [])
+        self.assertNotIn("critic_errors", outcome.summary)
+        self.assertEqual(
+            len([e for e in outcome.events if e["kind"] == "action_result"]), 4)
+
+    def test_critic_failure_with_legacy_logger_warns_once_and_continues(self):
+        # The guard's recording call is itself optional: a pre-critic
+        # logger (no record_critic_error) still gets the once-only
+        # warning and an unchanged, successful episode (#245/#246).
+        plans = [(Action("move", 20, 20, 15),), (Action("move", 40, 20, 15),),
+                 (Action("move", 20, 20, 15),), (Action("move", 40, 20, 15),), DONE_PLAN]
+        with patch.object(harness, "evaluate_critics",
+                          side_effect=RuntimeError("detector boom")):
+            outcome = self._run(plans, logger_description="legacy")
+        self.assertTrue(outcome.result.success)
+        self.assertEqual(outcome.stdout.count("runtime critic failed"), 1)
+        self.assertNotIn("logging failed", outcome.stdout)
+        self.assertEqual(outcome.legacy.calls.count("log_action_result"), 4)
+        self.assertNotIn("log_critic_alert", outcome.legacy.calls)
 
 
 class RealTableSimCalibrationTests(unittest.TestCase):
