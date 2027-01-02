@@ -132,17 +132,28 @@ def _termination_category(error: str | None, success: bool, *, outcome_kind=None
     return "episode_error"
 
 
-def _safe_outcome_kind(exc: BaseException) -> str | None:
-    """Structured ``outcome_kind`` on ``exc``, or ``None``.
+def _read_outcome_kind(exc: BaseException) -> tuple[str | None, BaseException | None]:
+    """Structured ``outcome_kind`` on ``exc`` plus any property failure.
 
     Guarded (#169/#128): a raising ``outcome_kind`` property must not mask
-    the terminal exception or drop the episode being recorded.
+    the terminal exception or drop the episode being recorded. An ordinary
+    ``Exception`` from the property degrades to the string fallback
+    (#169). A ``BaseException`` failure (``KeyboardInterrupt`` /
+    ``SystemExit`` / custom subclass) is returned as ``pending`` rather
+    than swallowed: callers classify via the string fallback, record the
+    episode, then re-raise — the original terminal exception on the
+    ``BaseException`` path, or ``pending`` on the ``Exception`` path — so
+    an interrupt is never converted into a tolerated episode failure.
     """
     try:
         raw_outcome_kind = getattr(exc, "outcome_kind", None)
     except Exception:
-        return None
-    return raw_outcome_kind if isinstance(raw_outcome_kind, str) else None
+        return None, None
+    except BaseException as property_exc:
+        return None, property_exc
+    if not isinstance(raw_outcome_kind, str):
+        return None, None
+    return raw_outcome_kind, None
 
 
 def _observation_summary(observation: Any) -> dict[str, Any]:
@@ -579,24 +590,33 @@ def run_live_matrix(
                                          wall_seconds=time.perf_counter() - episode_started)
                         finished = True
                     except Exception as exc:
-                        exception_outcome_kind = _safe_outcome_kind(exc)
+                        exception_outcome_kind, pending = _read_outcome_kind(exc)
                         error_outcome = {"outcome_kind": exception_outcome_kind} if exception_outcome_kind else {}
                         success = False
                         error = redact_text(f"{type(exc).__name__}: {exc}")
                         artifacts.finish(success=False, outcome=error_outcome, error=error,
                                          wall_seconds=time.perf_counter() - episode_started)
                         finished = True
-                        if not continue_after_error:
+                        if pending is not None or not continue_after_error:
                             results.append(_episode_result(
                                 model=model, scenario=scenario, seed=seed, modality=modality,
                                 episode_dir=episode_dir, success=success, error=error,
                                 episode_started=episode_started, artifacts=artifacts, outcome=outcome,
                                 exception_outcome_kind=exception_outcome_kind))
+                            if pending is not None:
+                                # #128: the outcome_kind property raised a
+                                # BaseException (e.g. KeyboardInterrupt);
+                                # the episode is recorded above, so
+                                # re-raise it instead of swallowing it.
+                                raise pending
                             raise
                     except BaseException as exc:
                         # #169: structured precedence applies to interrupts
-                        # too, not only the Exception path above.
-                        exception_outcome_kind = _safe_outcome_kind(exc)
+                        # too, not only the Exception path above. #128: a
+                        # property-raised BaseException is discarded in
+                        # favour of the original interrupt, which the bare
+                        # ``raise`` below re-raises after recording.
+                        exception_outcome_kind, _property_exc = _read_outcome_kind(exc)
                         success = False
                         error = redact_text(f"{type(exc).__name__}: {exc}")
                         # #170.3: append before finish -- the Exception

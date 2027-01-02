@@ -605,6 +605,89 @@ class LiveEvaluationTests(unittest.TestCase):
             result = json.loads((Path(episode.artifact_dir) / "result.json").read_text())
             self.assertEqual(result["outcome"], {})
 
+    def test_baseexception_outcome_kind_property_cannot_mask_terminal_exception(self):
+        # #128: a property raising BaseException (KeyboardInterrupt or a
+        # custom BaseException subclass) must not mask the terminal
+        # exception or drop the episode -- classify via the string
+        # fallback, record the episode, then re-raise: the pending
+        # property interrupt on the Exception path, the original
+        # interrupt on the BaseException path.
+        class CustomBase(BaseException):
+            pass
+
+        class ErrorBadKindInterrupt(RuntimeError):
+            @property
+            def outcome_kind(self):
+                raise KeyboardInterrupt("property interrupt")
+
+        class ErrorBadKindCustomBase(RuntimeError):
+            @property
+            def outcome_kind(self):
+                raise CustomBase("property base-boom")
+
+        class InterruptBadKind(KeyboardInterrupt):
+            @property
+            def outcome_kind(self):
+                raise KeyboardInterrupt("property interrupt")
+
+        def error_interrupt_runner(**kwargs):
+            raise ErrorBadKindInterrupt("bad model response")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with self.assertRaises(KeyboardInterrupt):
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0,),
+                    artifact_root=tempdir, episode_runner=error_interrupt_runner,
+                    task_factory=lambda s, seed: "task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                )
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["interrupted_by"], "KeyboardInterrupt")
+            self.assertEqual(summary["episode_count"], 1)
+            episode = summary["episodes"][0]
+            self.assertEqual(episode["error"], "ErrorBadKindInterrupt: bad model response")
+            self.assertEqual(episode["termination"], "episode_error")
+            result = json.loads((Path(episode["artifact_dir"]) / "result.json").read_text())
+            self.assertEqual(result["outcome"], {})
+
+        def error_custom_base_runner(**kwargs):
+            raise ErrorBadKindCustomBase("bad model response")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with self.assertRaises(CustomBase):
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0,),
+                    artifact_root=tempdir, episode_runner=error_custom_base_runner,
+                    task_factory=lambda s, seed: "task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                )
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["interrupted_by"], "CustomBase")
+            self.assertEqual(summary["episode_count"], 1)
+            self.assertEqual(summary["episodes"][0]["termination"], "episode_error")
+
+        def interrupt_runner(**kwargs):
+            raise InterruptBadKind("deadline exceeded")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            # The original InterruptBadKind propagates, not the property's
+            # plain KeyboardInterrupt.
+            with self.assertRaises(InterruptBadKind):
+                run_live_matrix(
+                    models=("vision",), scenarios=("two_object_sort",), seeds=(0,),
+                    artifact_root=tempdir, episode_runner=interrupt_runner,
+                    task_factory=lambda s, seed: "task",
+                    modality_by_model={"vision": "rgb+sensor_summary"},
+                )
+            summary = json.loads(next(Path(tempdir).glob("*/summary.json")).read_text())
+            self.assertEqual(summary["interrupted_by"], "InterruptBadKind")
+            self.assertEqual(summary["episode_count"], 1)
+            episode = summary["episodes"][0]
+            self.assertEqual(episode["error"], "InterruptBadKind: deadline exceeded")
+            self.assertEqual(episode["termination"], "episode_error")
+            result = json.loads((Path(episode["artifact_dir"]) / "result.json").read_text())
+            self.assertEqual(result["outcome"], {"aborted": True})
+
     def test_second_interrupt_during_aborted_finish_still_records_episode(self):
         # #170.3: a second KeyboardInterrupt inside artifacts.finish
         # (unguarded by the handler's except Exception) propagates, but
