@@ -2,20 +2,24 @@
 # Build or install a local Python wheelhouse for RoboArm Docker deployments.
 #
 # Examples:
-#   # Builder stage (needs compiler for pybullet sdist on Python 3.12):
+#   # Build full wheelhouse including optional perception stack (torch, transformers, pillow):
+#   scripts/install_wheelhouse.sh --mode build --backend all --wheelhouse wheelhouse
+#
+#   # Builder stage for a single backend (optionally including perception):
+#   scripts/install_wheelhouse.sh --mode build --backend coppelia --include-optional --wheelhouse /wheelhouse
 #   scripts/install_wheelhouse.sh --mode build --backend pybullet --wheelhouse /wheelhouse
-#   scripts/install_wheelhouse.sh --mode build --backend coppelia --wheelhouse /wheelhouse
 #
 #   # Runtime stage (offline, zero compiler needed):
-#   scripts/install_wheelhouse.sh --mode install --backend pybullet --wheelhouse /wheelhouse
 #   scripts/install_wheelhouse.sh --mode install --backend coppelia --wheelhouse /wheelhouse
+#   scripts/install_wheelhouse.sh --mode install --backend all --wheelhouse /wheelhouse
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 MODE="install"
-BACKEND="pybullet"
+BACKEND="all"
+INCLUDE_OPTIONAL=0
 WHEELHOUSE="${REPO_ROOT}/wheelhouse"
 PYTHON_BIN="${PYTHON_BIN:-}"
 DRY_RUN=0
@@ -25,12 +29,16 @@ usage() {
 Usage: scripts/install_wheelhouse.sh [OPTIONS]
 
 Build or install RoboArm dependencies from a local wheelhouse directory for
-offline / multi-stage Docker deployments.
+offline / Docker deployments.
 
 Options:
   --mode <install|build>              Operation mode (default: install)
-  --backend <pybullet|coppelia|common|all>
-                                      Dependency profile (default: pybullet)
+  --backend <all|pybullet|coppelia|common|perception>
+                                      Dependency profile (default: all, which
+                                      includes pybullet, coppelia, and optional
+                                      perception requirements)
+  --include-optional                  Also include optional requirements-perception.txt
+                                      when using pybullet, coppelia, or common
   --wheelhouse <dir>                  Wheelhouse directory (default: <repo>/wheelhouse)
   --python <bin>                      Python interpreter to invoke (default: python3 or python)
   --dry-run                           Print commands without executing them
@@ -54,6 +62,10 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || die "--backend requires a value"
       BACKEND="$2"
       shift 2
+      ;;
+    --include-optional)
+      INCLUDE_OPTIONAL=1
+      shift
       ;;
     --wheelhouse)
       [[ $# -ge 2 ]] || die "--wheelhouse requires a value"
@@ -95,16 +107,24 @@ case "${BACKEND}" in
   common)
     REQ_FILES=("${REPO_ROOT}/requirements-common.txt")
     ;;
+  perception)
+    REQ_FILES=("${REPO_ROOT}/requirements-perception.txt")
+    ;;
   all)
     REQ_FILES=(
       "${REPO_ROOT}/requirements-pybullet.txt"
       "${REPO_ROOT}/requirements-coppelia.txt"
+      "${REPO_ROOT}/requirements-perception.txt"
     )
     ;;
   *)
-    die "invalid --backend '${BACKEND}'; expected pybullet, coppelia, common, or all"
+    die "invalid --backend '${BACKEND}'; expected all, pybullet, coppelia, common, or perception"
     ;;
 esac
+
+if [[ "${INCLUDE_OPTIONAL}" -eq 1 && "${BACKEND}" != "all" && "${BACKEND}" != "perception" ]]; then
+  REQ_FILES+=("${REPO_ROOT}/requirements-perception.txt")
+fi
 
 if [[ -z "${PYTHON_BIN}" ]]; then
   if command -v python3 >/dev/null 2>&1; then
