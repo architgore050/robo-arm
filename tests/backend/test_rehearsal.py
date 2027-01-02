@@ -4,7 +4,7 @@ Covers the PyBullet ``preview_move`` verdict (side-effect-free, accuracy
 against real ``execute`` outcomes), the shadow harness integration
 (verdict + ghost overlay in run artifacts, model-visible details and
 acceptance unchanged), and the projection helpers. Coppelia preview
-coverage lives in ``tests/test_coppelia_sim.py`` (MoveTests), where the
+coverage lives in ``tests/backend/test_coppelia_sim.py`` (MoveTests), where the
 fake IK orientation-bias knob can force a predicted orientation failure
 the PyBullet IK never produces on the probe grid.
 """

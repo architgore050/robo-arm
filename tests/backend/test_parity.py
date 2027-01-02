@@ -1,6 +1,6 @@
 """Cross-backend parity harness: recording proxy, replay, comparison, serialization, CLI.
 
-The committed PyBullet fixtures under ``tests/fixtures/parity`` are the
+The committed PyBullet fixtures under ``tests/backend/fixtures/parity`` are the
 reference: every run re-records and replays them on the default backend and
 fails with the exact deltas when it drifts.  They were recorded with
 ``--variation-cm 2``, so each seed is a distinct seeded scene and the set keeps
@@ -44,7 +44,7 @@ from roboarm.settings import (
 from roboarm.state import ObjectState, SimState
 from roboarm.types import Action, ActionResult, CameraFrame, ObjectEstimate
 
-_REPOSITORY = Path(__file__).resolve().parents[1]
+_REPOSITORY = Path(__file__).resolve().parents[2]
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "parity"
 FIXTURE_SEEDS = (0, 1, 2)
 # The committed set is recorded with ``catalog --variation-cm 2``: at variation 0
@@ -988,7 +988,7 @@ class CoppeliaFactoryTests(unittest.TestCase):
             "print('lazy-import-ok')\n"
         )
         completed = subprocess.run([sys.executable, "-c", script], cwd=_REPOSITORY, env={
-            "PYTHONPATH": str(_REPOSITORY), "PYTHONUTF8": "1"}, capture_output=True, text=True, timeout=120)
+            "PYTHONPATH": str(_REPOSITORY / "src" / "backend"), "PYTHONUTF8": "1"}, capture_output=True, text=True, timeout=120)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("lazy-import-ok", completed.stdout)
 
@@ -1117,7 +1117,7 @@ class ParityCliTests(unittest.TestCase):
                                (["catalog"], "--out-dir")):
             with self.subTest(argv=argv):
                 completed = subprocess.run([sys.executable, "-m", "roboarm.parity", *argv, "--help"], cwd=_REPOSITORY,
-                                           env={"PYTHONPATH": str(_REPOSITORY), "PYTHONUTF8": "1"},
+                                           env={"PYTHONPATH": str(_REPOSITORY / "src" / "backend"), "PYTHONUTF8": "1"},
                                            capture_output=True, text=True, timeout=120)
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 self.assertIn(expected, completed.stdout)
@@ -1125,7 +1125,7 @@ class ParityCliTests(unittest.TestCase):
                     self.assertIn("--sim-backend {pybullet,coppeliasim}", completed.stdout)
                     self.assertIn("--engine {mujoco,bullet}", completed.stdout)
         completed = subprocess.run([sys.executable, "-m", "roboarm.parity"], cwd=_REPOSITORY, env={
-            "PYTHONPATH": str(_REPOSITORY), "PYTHONUTF8": "1"}, capture_output=True, text=True, timeout=120)
+            "PYTHONPATH": str(_REPOSITORY / "src" / "backend"), "PYTHONUTF8": "1"}, capture_output=True, text=True, timeout=120)
         self.assertEqual(completed.returncode, 2)
 
     def test_usage_and_data_errors_exit_2(self):

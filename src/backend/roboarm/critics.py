@@ -15,7 +15,7 @@ oracle (the harness already has that oracle in ``verify_placement``).
 
 Alert ``confidence`` values are deterministic detector-strength scores
 (direct measured held-state loss ranks highest, inferred slip lowest), not
-measured probabilities; calibration evidence lives in ``tests/test_critics.py``
+measured probabilities; calibration evidence lives in ``tests/backend/test_critics.py``
 (framework-level synthetic sequences plus real-``TableSim`` probes).
 
 When no logger is active the harness captures no diagnostic ground truth, so
@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 # --- no-change ---------------------------------------------------------------
 # A no-change step is an accepted move whose measured end-effector (EE)
 # displacement is at most NO_CHANGE_EPSILON_CM despite the command calling
-# for change. Real-TableSim probe (tests/test_critics.py): re-commanding the
+# for change. Real-TableSim probe (tests/backend/test_critics.py): re-commanding the
 # same target moved the EE by <= 0.002 cm, so 0.5 cm sits ~250x above repeat
 # jitter and well below the simulator's 2.0 cm move-acceptance tolerance
 # (TableSim.move_tolerance_m).

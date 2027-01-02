@@ -13,7 +13,7 @@ conversion happens anywhere.
   a coded-handle pass (``segmentation_scheme="coded_handle"``) whose ids are the
   CoppeliaSim object handles, so ``body_id``s, ``body-N`` ids and mask values agree.
 * Every remote call lives in :class:`_CoppeliaSession`; everything else is pure Python
-  and is unit-tested against a fake client (``tests/test_coppelia_sim.py``).
+  and is unit-tested against a fake client (``tests/backend/test_coppelia_sim.py``).
 * The remote client package is imported lazily inside :meth:`_CoppeliaSession.connect`,
   so ``import roboarm.coppelia_sim`` succeeds without it (CI installs neither the
   package nor the application).  The PyBullet backend remains the default.

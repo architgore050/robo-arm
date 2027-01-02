@@ -2,7 +2,7 @@
 
 These small probes route benchmark-shaped task instructions through RoboArm's
 LLM action loop and physics oracle. The upstream VLA policy code under
-`benchmarks/upstream/` is preserved unchanged and is not imported. The task
+`src/backend/benchmarks/upstream/` is preserved unchanged and is not imported. The task
 prompts, robot, scene assets, and success predicates are translated to RoboArm;
 these runs are not official LIBERO, CALVIN, or SIMPLER scores.
 
@@ -24,7 +24,7 @@ credential in `.env`):
 Run offline adapter checks without credentials:
 
 ```sh
-.venv/bin/python -m unittest tests.test_converted_libero tests.test_converted_calvin tests.test_converted_simpler -v
+.venv/bin/python -m unittest tests.backend.test_converted_libero tests.backend.test_converted_calvin tests.backend.test_converted_simpler -v
 ```
 
 ## Initial Live Smoke Results
