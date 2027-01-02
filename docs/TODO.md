@@ -70,3 +70,18 @@ comment.
 - [x] #96 — priority: minor-nit; assignee: architgore050; doc_ref: `docs/audits/2027-01-01/02-agent-loop-logging.md` R6 + #96; summary: (a) tee harness stdout into run artifacts (console.log via redirect_stdout/_Tee per PR #76 snippet; turn prints at harness.py:626,651,679,719-723,767-771); (b) record per-capture diagnostic times (list/count/max alongside the episode total) instead of only the scalar diagnostic_s.
 - [x] #99 — priority: minor-nit; assignee: architgore050; doc_ref: `docs/audits/2027-01-01/04-tests-ci-hygiene.md` RESIDUAL bullet 5 + #99; summary: .editorconfig sets trim_trailing_whitespace=false for *.md while CI runs unconditional `git diff --check` (flags even intentional Markdown hard breaks; tracked scan shows 0 intentional breaks, 1 stray) — set trim=true for *.md or document a deliberate exception and make CI Markdown-aware.
 - [x] #102 — priority: minor-nit; assignee: architgore050; doc_ref: `docs/audits/2027-01-01/04-tests-ci-hygiene.md` RESIDUAL bullet 8 + #102; summary: .gitignore `*.swp` doesn't cover backup-suffixed swap files (`x.swp.backup`, `.x.swp.backup`, subdirs) — add `*.swp.backup` (optionally symmetric `*.swo.backup`) after line 33.
+
+## Deferred — scheduled for later (owner decision 2027-01-02)
+
+The following review-filed follow-ups are **intentionally deferred**: not
+fixed in the 2027-01-01/02 fix programme and not blocking anything.
+Revisit only if the trigger occurs or time allows. Details and evidence
+live on each GitHub issue.
+
+- [ ] #127 — scheduled deferred (accepted scrubber bounds: short-colon preservation, delimiter tails, Digest multi-param, exact-segment paths, inherited substring false-positives). Revisit only on a real leak sighting.
+- [ ] #128 — scheduled deferred (exotic BaseException-raising `outcome_kind` property could mask an episode error; no current producer triggers it).
+- [ ] #129 — scheduled deferred (termination string-fallback heuristics can mislabel exotic mixed-token error strings; structured paths classify correctly).
+- [ ] #154 — scheduled deferred (sanitizer recursion parity for cyclic/deep structures unreachable from provider JSON; name-keyed usage-detail roots accepted by design).
+- [ ] #170 — scheduled deferred in part (summary.json power-loss fsync accepted won't-fix per #15; golden.json key order cosmetic). The dropping-episode sub-item was fixed separately.
+- [ ] #176 — scheduled deferred (benchmarks constant-drift guard is review/grep only; CATALOG_URL unpinned; all values correct today).
+- [ ] #181 — scheduled deferred (exotic credential shapes: literal-@ userinfo, digit-heavy >32-char schemes, scheme-word tails; confirmed pre-existing and unchanged).
