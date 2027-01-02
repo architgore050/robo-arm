@@ -62,8 +62,8 @@ fast-follow.
 
 | # | Requirement | Level |
 |---|---|---|
-| R1 | **Open-vocab discovery:** objects named only in the task ("mug", "tape measure") are found without a scene-specific class list; objects named nowhere are still retained as *unknown* regions, never silently dropped for being unclassifiable. | MUST |
-| R2 | **Referring expressions:** "the mug behind the book", "the leftmost cube", "the tall one" resolve to a specific object id, using geometry + relations, with the resolution inspectable in logs. | MUST (resolution), detected via R3 |
+| R1 | **Open-vocab discovery:** objects named only in the task ("mug", "tape measure") are found without a scene-specific class list; objects named nowhere are still retained as *unknown* regions, never silently dropped from tracking/logging for being unclassifiable (model-visible display cap N=8 with overflow ids/count in §6.4 — the one scoped downgrade). | MUST |
+| R2 | **Referring expressions:** "the mug behind the book", "the leftmost cube", "the tall one" resolve to a specific object id via the deterministic session resolver (§6.3, P0), with rule fired + candidates inspectable in diagnostics/logs. Expressions outside the resolver grammar resolve to `unresolved` (logged) and fall back to the model picking an S# visually from the receipt — never silently to a guess. | MUST for the §6.3 grammar (superlatives + single-relation forms); beyond-grammar SHOULD (model-resolved) |
 | R3 | **Relations:** pairwise spatial relations (left/right/near/far/behind-in-camera-frame), support (`on_top_of`), and containment (`inside`, inferred and flagged) between tracked objects. | MUST for spatial/support; containment SHOULD |
 | R4 | **Pose/shape/parts:** per-object size (AABB extents), top height (robust), yaw/p principal axis where estimable, dominant-colour *attribute* (not identity). Parts (handle, rim) SHOULD via part-prompted segmentation. | MUST size/height/yaw-estimate; parts SHOULD |
 | R5 | **Change detection:** per-turn diff — appeared / moved (Δcm) / disappeared / now-occluded — so the model need not diff raw numbers across history. | MUST |
@@ -98,7 +98,7 @@ loop" — the identification argument, in decreasing strength:
    summary+images → action → fresh capture, `roboarm/harness.py:829-857`), but its perception is
    pushed wholesale into the prompt each turn with no query step — exactly the gap K1 fills.
 3. **Spatial failure diagnosis matches RoboArm's observed failure mode.** K1's RGB-only Gemini
-   baseline names the right objects semantically yet sweeps the gripper ±14 cm in six consecutive
+   baseline names the right objects semantically yet sweeps the gripper across 14 cm in six consecutive
    calls trying to centre over a bowl, reaching 5% on Spatial tasks and falsely declaring completion
    in a third of failures. The paper's thesis — "the model understands the scene in 2D but cannot
    recover the 3D relations that motion requires" — is precisely what RoboArm's body-N/colour
@@ -106,7 +106,8 @@ loop" — the identification argument, in decreasing strength:
 4. **Completion is a claim the harness checks and lets the agent correct within budget** — RoboArm
    already implements this pattern (`verify_placement` after a `done` claim,
    `roboarm/harness.py:881-918`); K1's ablation shows perception tools + completion feedback are
-   synergistic (LIBERO-PRO 10% → 30% perception-only, 70% both; RoboTwin 0% → 30%), which validates
+   synergistic (K1 Table S17, 30 matched episodes each: LIBERO-PRO perception-only 10% → 30%,
+   both-on 70%; RoboTwin perception-only 0% → 6.7%, both-on 30%), which validates
    keeping RoboArm's verifier authoritative while replacing the perception feeding it.
 
 #### K1 extraction (what v2 borrows, specifically)
@@ -116,8 +117,8 @@ loop" — the identification argument, in decreasing strength:
 | Perception inputs actually used | RGB views to the VLM; harness-side RGB-D + camera calibration + TCP pose + gripper opening. Depth is consumed by tools, not shown as an image modality to the model. | Same split: `CameraFrame` RGB-D stays harness-side; the model receives RGB + text receipts. No new input modality for the hosted model (which also preserves RoboArm's REQUIRE_IMAGE_INPUT policy). |
 | Scene-state representation to the LLM | Tool *receipts*: grounded region ids (S-labels) with masks overlaid on RGB, point measurements (P-labels) tied to the image, principal axes, TCP-to-surface lines, grasp schematics; plus a short decision note per call. | Persistent `S#` region ids drawn on annotated copies of the same RGB frames + a structured JSON receipt per object (§6.4). Ids in image and JSON are the same ids — the model can *see* the id it is about to name in `done`. |
 | Grounding mechanism | `find_regions(text query)` → SAM 3 concept masks with persistent identifiers; model picks among candidates visually. `measure_depth(pixel)` → calibrated world point via intrinsics+extrinsics. `inspect_region(box)` refines; `check_region_view` cross-checks a region in a second camera by depth consistency. | `perceive(frame, query)` returns candidate regions the same way (text-prompted masks + ids); cross-view association replaces K1's single-session tracking check with RoboArm's two-camera geometry (§6.2). Pixel→world uses RoboArm's existing unprojection (kept, §8.1). |
-| Loop/tool structure | Query tools and action tools are distinct; queries don't move the robot and can be chained. Motion granularity is adaptive: ≤3 cm/axis local corrections vs bounded absolute transits; every action reports achieved motion + residual error. Context: instruction + current evidence + last 8 text exchanges + previous decision's images; full history retrievable on demand. | RoboArm today has no intra-turn query step: one model call per turn, last-6 history text (`roboarm/intent.py:265-290`). v2 phases this: Phase 1 keeps one call/turn but pre-computes the receipt proactively; Phase 2 (owner decision D6) adds intra-turn query tools. The adaptive-granularity idea maps to a prompt/harness rule (local correction moves near grasp), not a new action kind in v2a. |
-| Tracking/identity | TAPNext++ point anchors tracked across frames, lifted with current depth+pose; each anchor keeps its id and a live validity flag; uncertain correspondence invalidates the *current* measurement while the historical reference stays retrievable. Ablation: removing tracking is the largest LIBERO-PRO drop, and the useful component is the *automatic* anchor refresh between calls, not explicit track calls. | Tracker-owned ids with visible/occluded/stale states (R8); refresh happens automatically every turn inside `perceive`, not as a model tool call. Point-anchor tracking (TAP-class) is a Phase-2 candidate; v2a tracks at object level (§6.3). |
+| Loop/tool structure | Query tools and action tools are distinct; queries don't move the robot and can be chained. Motion granularity is adaptive: ≤3 cm/axis local corrections vs bounded absolute transits; every action reports achieved motion + residual error. Context: instruction + current evidence + last 8 text exchanges + previous decision's images; full history retrievable on demand. | RoboArm today has no intra-turn query step: one model call per turn, last-6 history text (`roboarm/intent.py:265-290`). v2 phases this: P1 (the "v2a" receipt slice in what follows) keeps one call/turn but pre-computes the receipt proactively; P3 (owner decision D6) adds intra-turn query tools. The adaptive-granularity idea maps to a prompt/harness rule (local correction moves near grasp), not a new action kind in v2a. |
+| Tracking/identity | TAPNext++ point anchors tracked across frames, lifted with current depth+pose; each anchor keeps its id and a live validity flag; uncertain correspondence invalidates the *current* measurement while the historical reference stays retrievable. Ablation: removing tracking is the largest LIBERO-PRO drop, and the useful component is the *automatic* anchor refresh between calls, not explicit track calls. | Tracker-owned ids with visible/occluded/stale states (R8); refresh happens automatically every turn inside `perceive`, not as a model tool call. Point-anchor tracking (TAP-class) is a P3 candidate; v2a tracks at object level (§6.3). |
 | Failure/retry handling | Completion claims are checked; a failed check returns feedback and execution continues within the step budget (1,200 steps in LIBERO-PRO). Residual bottleneck documented honestly: the agent sometimes sees a 6.7 cm residual error yet repeats local corrections instead of regrasping — measurement without recovery planning. | RoboArm already rejects invalid `done`, feeds the reason back, forces single-action recovery (`roboarm/harness.py:881-918`). v2 adds: `done`/grasp gated in code on fresh-visibility + uncertainty (R6), and change-detection receipts (R5) so "still adjusting" loops are visible as *no-change* turns. |
 | Latency/cost | LIBERO-PRO: Gemini+K1 mean 5.16 min/episode (3.42 success-only), 34.9 calls/episode, 7.07 s mean request; model requests = 77% of episode time (Astra+K1: 83%, 7.31 min, 45.9 calls). Perception queries are 25.5% of decisions; motion 67.5%. | RoboArm's binding constraint is the hosted-model turn (60 s × 3 attempts policy in `roboarm/settings.py`), not local perception. v2 budget: local perception ≪ one model turn (target §6.6), and *fewer, richer* turns preferred over K1-style query chatter in v2a. |
 | Evaluation | LIBERO-PRO primary: Gemini 16.7%→71.7%, Astra 63.3%→93.3% (60 matched configs; spatial gains largest, +45 pts for Astra). Transfer without fine-tuning: RoboSuite (3 arms), RoboTwin dual-arm, RoboCasa mobile. Real Piper arm: 8 of 9 concluded trials, 3 tasks. Student distillation (Qwen3.5-9B agent SFT) is beyond RoboArm's scope. | Evaluation *pattern* transfers (paired same-seed RGB-only vs perception-tools, per-suite breakdown, failure taxonomy); numbers do not transfer to RoboArm's sim/tasks and are not claimed to. |
@@ -140,7 +141,8 @@ loop" — the identification argument, in decreasing strength:
 
 | System | Fetched | Perception really used | Why it is not the primary match (but what v2 still borrows) |
 |---|---|---|---|
-| **RoboHarness** — Qu et al., "RoboHarness: Minimal Coding Harness, General Robot Agents", arXiv:2610.14018 (<https://arxiv.org/abs/2610.14018>, <https://arxiv.org/html/2610.14018v3>) | The other literal "harness" paper: a *coding* agent (Claude Code/Codex-class) given a workspace of editable tools, sensor streams on disk, and freedom to write its own perceptors/controllers/IK. | RoboArm's agent is a hosted chat VLM returning bounded JSON actions per turn; it cannot write or edit tools. RoboHarness is the right contrast for a future coding-agent track, and its "sensor stream lives on disk / offload context" idea informs v2 logging (§8). K1's own related-work section makes the same cut: RoboHarness orchestrates at the coding-agent level, K1 queries perception step-by-step. |
+| **RoboHarness (Qu et al.)** — "RoboHarness: Minimal Coding Harness, General Robot Agents", arXiv:2610.14018 (<https://arxiv.org/abs/2610.14018>, <https://arxiv.org/html/2610.14018v3>) | A *coding* agent (Claude Code/Codex-class) given a workspace of editable tools, sensor streams on disk, and freedom to write its own perceptors/controllers/IK. | RoboArm's agent is a hosted chat VLM returning bounded JSON actions per turn; it cannot write or edit tools. Qu et al. is the right contrast for a future coding-agent track, and its "sensor stream lives on disk / offload context" idea informs v2 logging (§8). This contrast stands on Qu et al. alone — K1 does not discuss it (see disambiguation note below). |
+| **RoboHarness (Jinbang Huang et al.)** — "RoboHarness: Memory-Driven Orchestration of Heterogeneous Robot Policies for Long-Horizon Planning", arXiv:2607.18060 (<https://arxiv.org/abs/2607.18060>) | A framework encapsulating heterogeneous policies (VLAs, world-action models, RL policies, TAMP) as agentic skills, with memory-driven capability-aware decomposition/routing and a "Memory Bridge" for policy handoffs (abstract as fetched). | This is the *RoboHarness* K1 actually cites. K1's related work says only: "RoboHarness and Harness-VLA work at a different level, orchestrating heterogeneous policies through memory and planning" (K1 §2, fetched). That is an orchestration-level contrast, not a coding-agent contrast — the two same-named papers must not be conflated (review #219). Nothing in v2 depends on Huang et al. beyond this disambiguation. |
 | **Code as Policies** — Liang et al., arXiv:2209.07753 (<https://arxiv.org/abs/2209.07753>) | LLM writes Python policy code calling perception APIs (detectors) and control primitives; loops live *inside generated code*; LLM does not see images iteratively. Real robots, multiple platforms. | The historical origin of "perception functions as tools," and the design ancestor of K1's tools. Not the match because the loop owner is generated code, not the model's per-step decisions — RoboArm has no code-execution surface for the model. Borrowed: the API shapes (`find`, `measure`) as pure functions behind v2's provider interface. |
 | **MOKA** — Liu et al., arXiv:2403.03174 (<https://arxiv.org/abs/2403.03174>) | GPT-4V sees mark-annotated RGB (candidate points/grids/labels from segmentation) and predicts point affordances + gripper orientation; motion primitives execute; tabletop tool-use/deformable/rearrangement tasks. | Closest sibling on *representation*: marks-on-image beat free-form pixel coordinates for grounding. Not the match because there is no persistent tracked scene state or query/receipt loop — each step is a fresh VQA. Borrowed: numbered marks + id-on-image convention (§6.5 coordinate decision). |
 | **VoxPoser** — Huang et al., arXiv:2307.05973 (<https://arxiv.org/abs/2307.05973>); **Inner Monologue** — Huang et al., arXiv:2207.05608 (<https://arxiv.org/abs/2207.05608>) | VoxPoser: LLM code composes 3D voxel affordance/avoidance value maps from VLM+detector+depth, planner synthesizes trajectories, replans on perturbation. Inner Monologue: text-only LLM planner with natural-language scene/success feedback injected each step. | Both are ancestors of the closed-loop idea, neither has images+tools in the loop the way RoboArm/K1 do. Borrowed: Inner Monologue's lesson that *feedback text quality* bounds replanning (→ R5/R6 receipts); VoxPoser's maps are explicitly **not** adopted — a voxel dump violates R7 for a hosted chat model. |
@@ -158,17 +160,17 @@ All rows fetched; model sizes/licences were **not** in the fetched abstracts and
 
 | Component | Fetched source | What it gives v2 | Fit / risk on this machine |
 |---|---|---|---|
-| **SAM 3** (Carion et al. 2025/26) | <https://arxiv.org/abs/2511.16719> — concept-prompted detection+segmentation+tracking in images/video; noun-phrase prompts ("yellow school bus"); presence head; SA-Co benchmark. This is the exact model behind K1's `find_regions`. | Primary candidate: text-prompted masks + ids from RGB only, matching K1's proven interface. | Newest/biggest risk: checkpoint size, licence, VRAM, and TinyRenderer-RGB quality all *unverified* — Phase-1 spike must measure them before defaulting (§11 D1). GPU here is ample (§5) if the model fits a laptop 16 GB card. |
+| **SAM 3** (Carion et al. 2025/26) | <https://arxiv.org/abs/2511.16719> — concept-prompted detection+segmentation+tracking in images/video; noun-phrase prompts ("yellow school bus"); presence head; SA-Co benchmark. This is the exact model behind K1's `find_regions`. | Primary candidate: text-prompted masks + ids from RGB only, matching K1's proven interface. | Newest/biggest risk: checkpoint size, licence, VRAM, and TinyRenderer-RGB quality all *unverified* — P1 spike must measure them before defaulting (§11 D1). GPU here is ample (§5) if the model fits a laptop 16 GB card. |
 | **Grounding DINO + SAM 2** | GDINO <https://arxiv.org/abs/2303.05499> (open-set detection from category names/referring expressions; boxes+scores); SAM 2 <https://arxiv.org/abs/2408.00714> (promptable image/video segmentation, streaming memory, real-time video processing). | Fallback tier: boxes from GDINO, masks from SAM 2 box/point prompts; SAM 2 video memory is a natural tracker substrate. Slightly more moving parts than SAM 3, more mature pieces. | Same spike obligations. Two-model latency adds up per turn (§6.6 budget covers both tiers). |
 | **OWLv2** | <https://arxiv.org/abs/2306.09683> (scaling open-vocab detection; L/14 variant reported). | Box-only fast tier for CPU-ish demo fallback; no masks — masks would come from box-as-mask or SAM 2. | Weaker grounding for referring expressions than GDINO/SAM 3 *(inference from abstracts)*. Only a fallback. |
 | **YOLO-World** | <https://arxiv.org/abs/2401.17270> (real-time open-vocab detection; 52 FPS on V100 reported for its LVIS config). | Fastest box tier; good when latency dominates and SAM-class masks are unaffordable. | Speed is its selling point; grounding precision on small/cluttered tabletop objects *unverified* for our renders — measure in spike. |
-| **RoboPoint** (pointing VLM) | <https://arxiv.org/abs/2406.10721> (instruction-tuned to predict image keypoint affordances; beats GPT-4o/PIVOT by 21.8% affordance accuracy, 30.5% downstream success, per abstract). | Phase-2 option for grasp-point/part-point queries ("where to grasp the mug") as a *tool*, à la K1's grasp candidates without GraspGen. | Requires hosting a second VLM locally — cost/latency spike needed; not in v2a critical path. Molmo pointing is in the same class but was **not fetched**; not relied on. |
+| **RoboPoint** (pointing VLM) | <https://arxiv.org/abs/2406.10721> (instruction-tuned to predict image keypoint affordances; beats GPT-4o/PIVOT by 21.8% affordance accuracy, 30.5% downstream success, per abstract). | P3 option for grasp-point/part-point queries ("where to grasp the mug") as a *tool*, à la K1's grasp candidates without GraspGen. | Requires hosting a second VLM locally — cost/latency spike needed; not in v2a critical path. Molmo pointing is in the same class but was **not fetched**; not relied on. |
 | **ByteTrack-class association** | <https://arxiv.org/abs/2110.06864> (two-stage association: high-score then low-score detections; identities via tracklets). | Association *discipline* for v2's tracker (don't throw away low-score detections at association time), adapted from 2D boxes to fused 3D estimates (§6.3). | The algorithm is cheap; the adaptation (3D gating) is ours to write and test with fakes. |
 | **Depth Anything V2** (monocular depth) | <https://arxiv.org/abs/2406.09414> (25M–1.3B variants; metric fine-tunes; >10× faster than Stable-Diffusion-based models per abstract). | Only if depth is absent/invalid (real-camera path with RGB-only sensor, R11): relative depth for lifting *shape*, never trusted for metric grasp_z without calibration. | Not needed for either sim backend (both supply metric depth). Listed so the RGB-only decision (D2) has a concrete fallback. |
 
 **Cross-cutting honesty caveat (inference, must be spiked):** published detectors are trained on
 photographs; PyBullet TinyRenderer renders flat-shaded, textureless frames. Detector recall on
-*our renders* — not benchmark AP — is the gating measurement for Phase 1. Coppelia's renderer may
+*our renders* — not benchmark AP — is the gating measurement for P1. Coppelia's renderer may
 differ; perception v2 is backend-neutral by contract, but per-backend detector scores must be
 reported separately. Mitigations if sim renders underperform: textured/material-rich scene assets,
 render-time noise/Lighting variation in test scenes, and keeping the oracle tier (§6.1) legal for
@@ -227,7 +229,7 @@ who produces instance masks: a detector provider in v2, the renderer only in ora
 
 ### 6.1 Providers (the interface that keeps CI honest)
 
-One protocol, five implementations, selected in `settings.py` (call-time resolved, like the
+One protocol, six implementations (table below), selected in `settings.py` (call-time resolved, like the
 existing model/sim policies), recorded in every run manifest as `perception_mode`:
 
 | Provider | Masks from | Used by | CI? |
@@ -251,20 +253,56 @@ everything downstream (lifting → tracking → receipt → prompt) is tested wi
 ### 6.2 Detection and per-view lifting
 
 - **Prompts (`query`):** `perceive(frame, query)` takes `task_text` + optional focus phrases.
-  Phase 1 prompt construction *(design decision)*: nouns/phrases extracted from the task string by
+  P1 prompt construction *(design decision)*: nouns/phrases extracted from the task string by
   a deterministic parser (no extra model call) **plus** a configurable generic prompt set
-  (`"object"`, scene nouns from settings) so unnamed objects are still proposed. If the generic
-  pass yields nothing, class-agnostic proposals (SAM "everything" mode / SAM 3 presence) retain
-  regions as `label="unknown"` — R1's "never silently dropped."
+  (`"object"`, scene nouns from settings) so unnamed objects are still proposed. There is **no**
+  claimed class-agnostic "everything mode" (SAM 3 PCS is concept-prompted; its presence head scores
+  prompted concepts, it does not propose unprompted regions) — unknown retention is per-tier:
+  - *SAM 3 tier:* generic-concept prompts (`"object"`, settings scene nouns) run every turn;
+    regions whose best label score falls below the settings threshold are retained as
+    `label="unknown"` with their score, not discarded.
+  - *Grounding DINO + SAM 2 tier:* GDINO runs the same prompt sets; sub-threshold generic-prompt
+    boxes are retained as unknowns and still get SAM 2 masks.
+  - *OWL/YOLO box tier:* generic-prompt boxes retained as unknowns; mask = box interior trimmed
+    by depth discontinuity where available, else the box — flagged `mask_quality="box"` in
+    diagnostics (lower geometry confidence downstream).
+  - *fake/recorded/oracle tiers:* whatever the fixture/oracle emits, unchanged.
+  Every tier therefore always has a defined unknown path; none silently drops a proposed region
+  for being unlabelled (R1, as reconciled with the display cap in §6.4).
+- **Arm/table false positives (dominant sim FP class, §6.7):** the robot arm/gripper and tabletop
+  are the most likely generic-prompt regions and must not mint moving S# tracks. Layered
+  mitigation, in order: (1) prompt-set design — robot/table nouns are never in the generic set;
+  (2) **known-robot suppression:** the harness passes the session the EE/TCP pose it already knows
+  (harness-side state, as in K1 — kinematics, never renderer seg); regions whose mask overlaps the
+  projected gripper/EE neighbourhood beyond a settings fraction are labelled
+  `label="robot_suspect"` and excluded from the receipt (counted in diagnostics). A fuller
+  FK-projected link-mask exclusion is P1 work if layer (2) proves insufficient at the spike;
+  renderer seg is never used for this in detector mode (that would reintroduce GT, §7.3 barrier);
+  (3) **table-plane filter:** regions with `bottom_cm ≈ 0`, height < 1 cm, and span > settings
+  threshold (default 30 cm) are `table_suspect`, excluded likewise. Suspect regions are logged
+  with counts so suppression failures are visible in Stage A precision, not hidden.
 - **Depth is for lifting only.** Masks come from RGB; depth (simulator metric, or Depth Anything
   metric fallback on a real RGB-only camera, D2) unprojects mask pixels to workspace cm with the
   existing inverse-projection math (kept, §8.1), hardened:
   - valid = finite, strictly inside (near, far) — existing rule kept;
-  - outlier trim: points beyond median ± 3·MAD per axis dropped before statistics (new);
-  - centre = median xy of inliers (existing) **plus** AABB centre from 5–95th percentile bounds;
-    both reported, `centre_cm` = AABB centre when the mask is a full-object view, else median
-    *(inference: reduces the audit's visible-surface bias for oblique wrist views; pinned by tests)*;
-  - top = **95th-percentile z** above table (replaces max-z; audit §3.5 motivation);
+  - outlier trim (decision rule, #225): per axis, `scale = 1.4826 * MAD`; threshold =
+    `max(3 * scale, 0.5 cm)`; drop points outside median ± threshold, one pass. **MAD = 0 case:**
+    the 0.5 cm floor keeps the trim defined (constant-depth masks lose nothing — pinned by a
+    fake-provider test); **< 20 valid points:** trim is skipped entirely (spread unestimable on
+    slivers — the ≥5 px emission floor still applies, geometry flagged by `geometry_quality`);
+  - centre choice (decision rule, #225): `full_view` iff `bbox_aspect ≥ 0.5` AND
+    `depth_valid_fraction ≥ 0.9` AND `valid_px ≥ 100` (the existing healthy-view constants,
+    `roboarm/perception.py:180-208`, reused); `workspace_cm` = AABB centre (5–95th percentile
+    bounds) when `full_view`, else median xy of inliers. The choice is recorded per object as
+    `centre_source: "aabb" | "median"` in the schema (§7.1) so it is inspectable/testable
+    *(inference retained from v1 draft: AABB centre reduces visible-surface bias for oblique
+    wrist views; P0 tests pin both branches)*;
+  - top = **95th-percentile z** above table (replaces max-z as the *estimator*; audit §3.5
+    motivation). `height_cm` keeps its v1 **semantics** — top above table — so
+    `grasp_z_for_height(height_cm)` (`roboarm/types.py:70-79`) and the scripted placement descent
+    (`roboarm/evaluation.py:110`, which consumes `height_cm` as top-above-table) keep their
+    contract unchanged (§7.1, #220). The object's own thickness on a support is reported
+    separately as `thickness_cm = height_cm - bottom_cm`, never substituted into the grasp recipe;
   - yaw = principal axis of top-view inlier xy (PCA), reported with a `yaw_confident` flag false
     for near-square footprints (sign/axis ambiguity stated, not hidden);
   - uncertainties: `pose_uncertainty_cm` from inlier spread + view sliver factor;
@@ -281,12 +319,31 @@ everything downstream (lifting → tracking → receipt → prompt) is tested wi
   (`roboarm/harness.py:829` seam).
 - **Track ids:** `S1, S2, …` minted by the tracker, persistent for the episode, drawn on the
   annotated image (§6.5). No sim id (body/handle) is ever exposed to the model.
-- **Association:** per-view estimates → fused estimate (3D distance gating between primary and
-  wrist lifts of the same physical region; primary preferred when its geometry quality is high —
-  the current healthy-primary rule at `roboarm/perception.py:180-208` generalised from pixel
-  counts to geometry quality) → tracks, using ByteTrack-style two-stage matching (confident
-  detections first, then low-score detections against remaining tracks) with 3D-distance + label
-  agreement costs. Unmatched tracks become `occluded` (retained with last pose, age in turns,
+- **Association (decision rules, #225):** per-view estimates → fused estimate → tracks, using
+  ByteTrack-style two-stage matching (confident detections first, then low-score detections
+  against remaining tracks) with 3D-distance + label-agreement costs. Gates and motion model:
+  - *Static gate:* a detection may associate to a track iff centre distance ≤
+    `max(4.0 cm, 0.6 * track footprint diagonal)`, capped at 7.5 cm — deliberately below the
+    5 cm centre spacing's identity-swap danger zone in `dense_cluster` when labels also agree,
+    and label disagreement adds a settings penalty rather than a hard veto (detector labels are
+    noisy; distance dominates).
+  - *Held-object motion (the large-motion case):* the harness passes the session the EE delta
+    since last turn (`session.update_ego_motion(ee_delta_cm, gripper_closed)` — harness-side
+    kinematics, like K1's TCP input). A track last seen within the gripper neighbourhood while
+    `gripper_closed` is *predicted* at `last_centre + ee_delta` before gating, so a carried cube
+    moving ≫1 cm/turn keeps its S# instead of minting a new one per move; its change kind is
+    `carried`, not `moved`. Fallback if no EE delta is supplied: gate expands to 15 cm for such
+    tracks only. A gripping track is also exempt from `robot_suspect` suppression (§6.2).
+  - *Cross-view fusion:* primary/wrist lifts of the same region associate by the same 3D gate;
+    the fused estimate prefers primary iff primary is *healthy* under the defined metric below
+    (generalising `roboarm/perception.py:180-208`), else the higher-`geometry_quality` view.
+  - *`geometry_quality` (defined):* `inlier_fraction * depth_valid_fraction *
+    min(1, bbox_aspect/0.5) * (1 - min(0.5, pose_uncertainty_cm/10))`, each factor in [0,1] —
+    unlike v1's pixel-count confidence it does not saturate at 100 px and it discounts spread.
+    Primary-healthy := `geometry_valid AND geometry_quality ≥ 0.7 AND pose_uncertainty_cm ≤ 2.0`
+    (settings values). All thresholds above are settings and are pinned by fake-provider tests in
+    P0 (held-cube 10 cm/turn keeps id; `dense_cluster` static shows no switch; MAD=0 mask intact).
+  Unmatched tracks become `occluded` (retained with last pose, age in turns,
   growing uncertainty); unmatched detections mint new tracks.
 - **Visibility states:** `visible` (fresh this turn) / `occluded` (track alive, not seen this
   turn) / `stale` (age > configured turns, pose frozen and flagged). Only `visible` tracks may be
@@ -295,6 +352,16 @@ everything downstream (lifting → tracking → receipt → prompt) is tested wi
 - **Change detection:** session diffs consecutive fused sets: `appeared`, `moved {id, delta_cm}`,
   `disappeared`, `occluded_now` — emitted in the receipt (R5). Thresholds in settings (default
   move > 1 cm).
+- **Referring-expression resolver (R2 owner, P0):** `PerceptionSession.resolve(expr)` is a
+  deterministic function over the current scene graph — the perception layer owns resolution, the
+  model does not. Grammar v1 (pinned by fake-provider tests in P0): label/colour-attribute match
+  (`mug`, `blue cube`) optionally narrowed by one relation (`behind|in front of|left of|right of|
+  next to|on top of <label>`) or one superlative (`leftmost|rightmost|tallest|nearest|farthest`).
+  Returns `{id | None, rule_fired, candidates[], unresolved_reason?}`; the result is emitted into
+  observation diagnostics and run logs (inspectable), and when the harness extracts a target noun
+  phrase from the task it may include the resolved id in the receipt as advisory context. Outside
+  the grammar (nested relations, comparatives) ⇒ `unresolved`, logged, model picks visually.
+  Stage A3 (§9) scores this resolver directly with no LLM — which is what makes A3 runnable.
 
 ### 6.4 What the model receives (the receipt)
 
@@ -305,14 +372,22 @@ Per turn, in place of today's summary (`roboarm/intent.py:265-290`):
    image-left vs workspace direction is legible. Clean (unannotated) primary is also sent —
    overlays can occlude small objects (K1 overlays on the same views; MOKA marks). Default image
    budget: clean-primary + annotated-primary + clean-wrist (3 images); annotated wrist on demand
-   in Phase 2. *(Token/latency cost is D5.)*
+   in P3. *(Token/latency cost is D5.)*
 2. **Structured receipt (JSON):** per object — `id` (S#), `label` (open string or `"unknown"`),
-   `label_score`, `color_attr`, `workspace_cm [x,y]`, `top_cm`, `height_cm` (top95-based),
-   `size_cm [dx,dy]`, `yaw_deg|null`, `grasp_z_cm` (v2a only, cube-recipe retained for compat,
-   §7.1), `pose_uncertainty_cm`, `visibility`, `last_seen_turns_ago`, `source_frame`,
+   `label_score`, `color_attr`, `workspace_cm [x,y]`, `height_cm` (v1 semantics: top above
+   table, top95 estimator, §7.1), `bottom_cm`, `thickness_cm`,
+   `size_cm [dx,dy]`, `yaw_deg|null`, `grasp_z_cm` (v2a/P1 only, geometry-eligibility-gated
+   per §7.1 — `None` when ineligible), `pose_uncertainty_cm`, `visibility`, `last_seen_turns_ago`, `source_frame`,
    `geometry_valid`, plus image point `image_xy_1000 [u,v]` in the primary frame (see §6.5).
    Scene-level: `relations[]`, `changes[]`, counts by visibility, `perception_mode`, detector
-   latency. Capped: unknowns beyond N=8 are summarised as a count *(inference: prompt-size guard)*.
+   latency. **Display cap (reconciles R1, #224):** the receipt's object list is capped at
+   N=8 *unknowns* (settings) for prompt size, but tracks are never dropped — overflow unknowns
+   remain tracker-owned, are listed by id in diagnostics/logs, and are counted in the receipt
+   (`unknown_overflow_count` + first overflow ids). Ordering is task-relevance first (label matches
+   a task noun or resolver target, then `label_score`), and query-matching unknowns bypass the
+   cap, so the cap cannot hide the object the task is about. R1's "never silently dropped" is
+   thus scoped: never dropped from tracking/logging; above the cap, model-visible identity
+   collapses to count+ids *(explicit downgrade for >N, as #224 asks)*.
 3. **Prompt rules rewritten** around uncertainty (R6): do not grasp/done on `occluded`,
    low `label_score`, or `pose_uncertainty_cm` above threshold — re-observe instead; ids must be
    `S#` from *this* receipt; the "use metric estimates, do not invent coordinates" rule stays
@@ -329,7 +404,7 @@ and the `done`-visibility check change (§7.3).
 |---|---|---|
 | Free pixel coordinates from the VLM | MOKA's premise and RoboPoint's motivation: VLMs are imprecise at raw coordinates; RoboPoint needs instruction-tuning to point well. | **Rejected** as an action input in v2a. |
 | Mark/region ids on the image (model answers with an id) | MOKA (marks → affordance points); K1 (S-labels picked visually). Both keep grounding in the image the model actually sees. | **Adopted primary.** Model references `S#`; harness owns all geometry. |
-| Normalized image points (0–1000) | RoboPoint-style pointing; useful as a *checkable* reference tied to a region. | **Adopted secondary:** receipt includes each region's `image_xy_1000`; Phase-2 point queries answer in this space and the harness lifts. |
+| Normalized image points (0–1000) | RoboPoint-style pointing; useful as a *checkable* reference tied to a region. | **Adopted secondary:** receipt includes each region's `image_xy_1000`; P3 point queries answer in this space and the harness lifts. |
 | Workspace cm (metric receipts) | K1 (`measure_depth` → world point; TCP-relative displacements); RoboArm actions are already workspace cm. | **Adopted for actions.** Model never converts; receipts carry cm + uncertainty. |
 
 ### 6.6 Latency/cost budget (targets, to be spiked — not measurements)
@@ -344,8 +419,13 @@ and the `done`-visibility check change (§7.3).
 ### 6.7 Failure modes (designed-for, with receipts making them visible)
 
 Hallucinated region → low `label_score` + model instructed not to grasp unknowns blindly; harness
-`done` gate requires fresh visibility. Missed object → generic-prompt pass + `unknown` retention;
-annotated-vs-clean image pair lets the model spot a missed object and (Phase 2) query it. Split/
+`done` gate requires fresh visibility. **Arm/gripper/table false positives** (expected dominant FP
+class on sim renders): prompt-set exclusion + EE-neighbourhood `robot_suspect` suppression +
+table-plane `table_suspect` filter (§6.2); suspects are counted in diagnostics and hit Stage-A
+precision if suppression fails — and a held object near the gripper is the known false-suppression
+risk, guarded by the §6.3 held-track EE-delta rule (a gripping track is never suspect-suppressed).
+Missed object → generic-prompt pass + `unknown` retention (§6.2 per-tier paths);
+annotated-vs-clean image pair lets the model spot a missed object and (P3) query it. Split/
 merged masks → AABB/uncertainty spreads widen; relations flagged inferred. Depth noise → top95 +
 MAD trim (§6.2). Detector failure on TinyRenderer frames → spike gate (§4 caveat); oracle tier is
 the labelled fallback, never silent. Tracker swap in clutter → label+distance costs, identity-switch
@@ -362,13 +442,17 @@ ObjectEstimateV2
   label_score: float           # detector/VLM score in [0,1]; 0 for oracle/fake unless supplied
   detector: str                # provider+masks source tag (diagnostics)
   color_attr: str | None       # display attribute only; never identity, never a gate
-  workspace_cm: [x, y]         # fused centre (AABB centre preferring, §6.2), workspace cm
-  top_cm: float                # 95th-percentile top above table
-  height_cm: float             # top_cm - bottom_est (bottom = table unless support inferred)
+  workspace_cm: [x, y]         # fused centre (§6.2 rule), workspace cm
+  centre_source: "aabb"|"median"  # which centre estimator won (§6.2 full_view test, #225)
+  geometry_quality: float      # defined metric (§6.3); replaces v1 pixel-count confidence
+  height_cm: float             # V1 SEMANTICS KEPT: visible top ABOVE TABLE (top95 estimator, #220)
+  bottom_cm: float             # lowest inlier surface above table (5th-percentile z; ~0 on table)
+  thickness_cm: float          # height_cm - bottom_cm (informational; NEVER the grasp_z input)
   size_cm: [dx, dy]            # percentile AABB extents
   yaw_deg: float | None        # principal axis; None when footprint ~square / unreliable
-  grasp_z_cm: float | None     # v2a compat only: grasp_z_for_height(height) for box-like labels;
-                               # None for non-box/unknown (prompt must not invent it, §6.4)
+  grasp_z_cm: float | None     # grasp_z_for_height(height_cm) — unchanged formula (types.py:70-79) —
+                               # emitted ONLY when the geometry-derived eligibility rule in §7.1
+                               # passes; else None (prompt must not invent it, §6.4)
   pose_uncertainty_cm: float   # spread-derived, documented as uncalibrated
   height_uncertainty_cm: float
   geometry_valid: bool         # successor of depth_valid (≥5 inliers, ≥50% valid depth, §6.2)
@@ -382,19 +466,51 @@ ObjectEstimateV2
 RelationV2  {subject_id, predicate, object_id, frame, delta_cm?, confidence, inferred: bool}
             # predicates: left_of/right_of (camera u), behind/front_of (camera depth order),
             # near/far_of, on_top_of (support), inside (inferred containment)
-ChangeV2    {kind: appeared|moved|disappeared|occluded_now, id, delta_cm?}
+ChangeV2    {kind: appeared|moved|carried|disappeared|occluded_now, id, delta_cm?}
+            # carried = held track following EE delta (§6.3); exempt from plain moved>1cm rule
 
 ObservationV2 { frame: CameraFrame,               # contract KEPT (§8.1)
                 objects: tuple[ObjectEstimateV2],
                 relations, changes,
                 annotated_frames: tuple[AnnotatedFrame],  # rgb + overlays per view sent
                 diagnostics: {perception_mode, detector_latency_s, prompt_set, region_count} }
+
+# Scoring-side split (#221) — NOT part of the model-visible ObservationV2 above:
+ScoringView { internal_masks: {track_id: {view_name: bool[RLE] mask}},   # per-track, per-view,
+              # retained by PerceptionSession for the CURRENT turn only; never serialised
+              # into intent payloads or model-visible logs (barrier, §7.3)
+              oracle_seg: {view_name: segmentation_ids array},           # scoring input only
+              sim_objects: tuple[body_id, centre_cm, ...] }              # scoring input only
+AssociationResult { track_id -> body_id | None, method: mask_iou|centre|unresolved,
+                    score: float, margin: float }   # accept/reject + reason ONLY crosses
+                                                    # into episode control (§7.3 barrier)
 ```
 
-Percentile-based `height_cm` changes numeric values vs the max-z v1 on identical scenes (by
-design; audit §3.5). Fixtures that pin heights must be updated deliberately in the flip PR (§8.2),
-and the intent summary keeps the field *name* so downstream consumers (`evaluation.py` scripted
-baseline in oracle mode, benchmark adapters) keep working during migration.
+**`height_cm` semantics are preserved, not redefined (#220).** v1 contract
+(`roboarm/types.py:90-98`): `height_cm` = estimated object top above the table, and
+`grasp_z_for_height(height_cm) = max(height_cm, height_cm/2 + 3.1)` is a descend-to z *above the
+table*. v2 keeps exactly that meaning (estimator changes max-z → 95th-percentile z, §6.2) and adds
+`bottom_cm`/`thickness_cm` as separate fields. The earlier draft's `height = top - bottom`
+redefinition is withdrawn: for a supported/stacked object it would feed the object's thickness
+into `grasp_z_for_height` and drive the tips into the support. Worked check: cube stacked with
+its base 5 cm above the table and top at 12 cm ⇒ `height_cm=12`, `grasp_z=max(12, 9.1)=12`
+(tips ≈8.9 cm, inside the object's 5–12 cm span); the withdrawn formula would have given
+`height=7 ⇒ grasp_z=7` (tips ≈3.9 cm, below the base, into the support).
+
+**`grasp_z_cm` eligibility is geometry-derived, not a label classifier** (review question under
+#220): emitted iff `geometry_valid` AND `visibility="visible"` AND `bottom_cm ≤ 1.0` (object rests
+on/near the table, so the table-relative recipe is the right one) AND `thickness_cm ≥ 2.0` AND
+`pose_uncertainty_cm ≤ 2.0`; thresholds are settings values pinned by fake-provider tests in P0.
+All other objects (supported/stacked, unknown-thin, uncertain) get `None` — the prompt already
+forbids substituting `height_cm` for `grasp_z_cm`, and P3 grasp candidates are the eventual
+replacement for the `None` cases. No label list is consulted, so a novel label never changes
+whether the recipe is offered.
+
+Numeric values vs max-z v1 on identical clean scenes differ slightly (top95 ≤ max-z); that is an
+estimator change, not a semantic one. Consumers that keep working *because semantics are kept*:
+intent summary `grasp_z_cm` (same derivation), scripted baseline grasp + placement descents
+(`roboarm/evaluation.py:102,110`). Fixtures that pin exact heights are re-pinned deliberately in
+P2 with the delta quoted (§8.2).
 
 ### 7.2 API change
 
@@ -414,10 +530,49 @@ because lifting math is kept (§8.1) with percentile/MAD changes explicitly re-p
 | Consumer | Today | v2 |
 |---|---|---|
 | Model summary (`intent.py`) | `id=body-N`, `color`, `segmentation_id`, pixel-count confidence | `id=S#`, `label`, `label_score`, uncertainty/visibility (§6.4). `segmentation_id` and palette colour **removed** from the model API. |
-| `done` verification (`harness.py:890`) | expects `body-{body_id}` | Model claims `S#`; harness resolves S#→sim body via a **scoring-side association** (3D proximity / mask overlap vs oracle seg for that turn — scoring code may use GT, the model never sees it) and verifies placement as today. Unresolvable S# ⇒ rejected claim with reason, episode continues. |
-| Scripted baseline (`evaluation.py:95`) | matches `segmentation_id == body_id` | Two labelled variants: `oracle` (current behaviour, for parity repro) and detector-track (honest number). Reports must state which ran. |
+| `done` verification (`harness.py:890`) | expects `body-{body_id}` | Model claims `S#`; scoring-side association (§7.3 mechanism below) resolves S#→sim body and verifies placement as today. Unresolvable/ambiguous S# ⇒ rejected claim, episode continues. The association result never enters any model-visible payload. |
+| Scripted baseline (`evaluation.py:95`) | matches `segmentation_id == body_id` | Three labelled variants (#226): `scripted-oracle-identity` (current GT-id matching; parity repro only — identity is oracle-assisted, geometry-only delta), `scripted-receipt-identity` (**honest end-to-end**: target S# selected from the receipt alone by task label/colour-attr via the §6.3 resolver; GT association (§7.3) used afterwards *only to score* whether the selected S# is the target body — wrong identity ⇒ episode scored identity-failed, never silently corrected), and `scripted-detector-geometry` (detector geometry with GT identity — labelled geometry-only, kept for isolating lifting error). Reports must state which ran; only receipt-identity may be called detector end-to-end. |
 | Run logging | observation payloads with v1 fields | Categories kept (§8.1); payload gains `perception_mode`, per-object V2 fields, detector latency. Old logs remain readable (additive). |
 | Evaluation reports / manifest | sim backend+version recorded | Add `perception_mode` (+ detector id when real) alongside simulator metadata (`roboarm/backends.py` keys pattern). |
+| Direct `perceive()` callers: `benchmarks/smoke.py:24`, `benchmarks/coppelia_smoke.py:49-56` | Stateless `perceive(sim.capture())`; coppelia_smoke matches estimates by `segmentation_id` | Both migrate to a session with an explicitly pinned provider (P0: `oracle`, preserving today's smoke semantics under CI coverage; coppelia_smoke's body matching moves to the §7.3 scoring association). Neither smoke may silently inherit the P2 detector default. |
+| Harness observation payload + console print (`harness.py:481-510`, `:841`) | `_observation_payload` embeds per-view `segmentation_ids`; turn print shows `color id=<seg_id>@…` | Model-visible payload drops `segmentation_ids` (internal/scoring log stream only, §7.3 barrier test); print becomes `S# label@…`. Payload schema otherwise additive. |
+| Intent annotated-image plumbing (`intent.py:336-345`, `_png_bytes(frame.rgb)`) | Encodes `frame.rgb` for every sent view | `choose_actions` consumes `ObservationV2.annotated_frames`: clean slots encode `frame.rgb` as today, annotated slots encode the annotated array; `image_refs` hashes must hash the bytes actually sent per slot (existing hash-linking invariant preserved). Clean/annotated slot order declared in `image_order` as today. |
+| Tests beyond `test_perception` (`test_simulation`, `test_coppelia_sim`, `test_evaluation_suite` call `perceive()`) | Stateless function | Migrate to a shared session-construction test helper pinned to `fake`/`oracle` per test intent; listed per-phase in §8.2 so no caller is missed at P2's `perceive()` removal. |
+| Parity record/replay (`parity.py:396-417` records via `evaluate_scenario`, which today has **no** perception-mode parameter) | Default perception (v1) | Explicit pin threaded as below (§8.3); replay/record both pass `perception_mode="oracle"` regardless of the settings default, preserving `harness.TableSim`/`evaluation.TableSim` patch globals (session construction goes through the existing sim factories, never around them). |
+
+**Scoring-side association mechanism (#221) — owner, thresholds, barrier.** The tracker owns S#
+ids; association to sim bodies is owned by a scoring-side function in the harness/verification
+layer (new `associate_tracks_to_bodies(scoring_view) -> AssociationResult`, called by
+`run_episode` only when scoring a `done` claim, and by evaluation Stage A — never by
+`PerceptionSession`, never by `intent`). It consumes the current turn's `ScoringView`
+(retained internal masks per track per view + oracle seg + sim object centres) and applies, in
+order:
+
+1. **Mask IoU (primary):** per view where both the track mask and a body's oracle-seg mask exist,
+   IoU(track, body); a track's score for a body is the area-weighted mean over views. Accept the
+   best body iff IoU ≥ 0.30 **and** margin over the second-best body ≥ 0.10.
+2. **Centre fallback (box-tier / mask-missing):** accept iff workspace-centre distance to a sim
+   body ≤ 3.0 cm **and** strictly nearest by ≥ 2.0 cm. Recorded as `method="centre"` (weaker
+   evidence, surfaced in diagnostics counts).
+3. **One-to-one:** greedy assignment by descending IoU (then ascending centre distance); a body
+   is assigned to at most one track.
+4. **Occluded/stale tracks** have no fresh mask ⇒ `unresolved` by construction (the visibility
+   gate already forbids `done` for them; association is the second lock).
+5. **Ambiguous/unmatched ⇒ `unresolved`:** a `done` claim naming it is rejected with the existing
+   feedback channel ("completion claim could not be resolved; re-observe/re-identify"), the
+   episode continues within budget — the same failure shape as today's wrong-id rejection
+   (`harness.py:891-905`), with no GT detail leaked into the reason.
+
+**GT barrier (the AGENTS.md seam):** `AssociationResult` crosses into episode control as
+accept/reject + generic reason only. Internal masks, oracle seg, and body ids must not appear in
+`choose_actions` payloads, the model summary, or model-visible log payloads — enforced by a P0/P1
+test asserting their absence from the serialised intent payload and `_observation_payload`'s
+model-visible portion (the logging payload at `roboarm/harness.py:481-510` currently embeds
+`segmentation_ids` per view; in v2 that field moves to the internal/scoring log stream only,
+§7.3 consumer row updates below). Stage A1 (§9) uses this same function and the same retained
+masks — which is what makes IoU matching well-defined. Thresholds (0.30 / 0.10 / 3.0 cm / 2.0 cm)
+are settings values, pinned by fake-provider association tests in P0 including the ambiguous,
+unmatched, occluded, and two-tracks-one-body cases.
 
 ## 8. Migration plan
 
@@ -426,24 +581,26 @@ because lifting math is kept (§8.1) with percentile/MAD changes explicitly re-p
 **Keep:** `CameraFrame` array contract (`roboarm/types.py:59-67`) incl. carrying
 `segmentation_ids` for the oracle/scoring side; multi-view estimate-then-fuse structure; unprojection
 math; per-frame diagnostic fields (visible_px, bbox, depth fraction, median surface); harness loop,
-rejection/recovery, physics verifier; run-logging categories; `grasp_z_for_height` as a *labelled
-compat helper* for box-like objects in v2a (removal is a later decision once grasp candidates exist).
+rejection/recovery, physics verifier; run-logging categories; `grasp_z_for_height` unchanged,
+fed by `height_cm` with v1 semantics and gated by the geometry-derived eligibility rule (§7.1;
+removal/replacement is a later decision once grasp candidates exist in P3).
 
 **Delete (staged, §8.2):** `COLORS` palette gate and `COLOR_MATCH_MAX_SQDIST` from perception
 (`constants.py` keeps the tuples for *sim spawning* — perception must stop importing scene
 materials, audit §5); `Color = Literal[4]` as object identity; seg-id grouping as identity;
 `body-N`/`segmentation_id` in the model API; coded-handle label mapping as a perception input
 (Coppelia `instance_colors` becomes scoring-side only; the `types.py:53-55` palette validation is
-relaxed/deprecated); max-z height; pixel-count confidence; scripted-baseline GT-id matching in the
-honest (non-oracle) track.
+relaxed/deprecated); max-z height; pixel-count confidence; scripted-baseline GT-id matching in
+any track labelled end-to-end (it survives only in the explicitly-labelled
+`scripted-oracle-identity`/`scripted-detector-geometry` variants, §7.3/#226).
 
 ### 8.2 Phases (each lands as its own PR through the AGENTS.md review loop)
 
 | Phase | Content | Default changes | Tests/fixtures that pin it | Effort/risk *(estimate)* |
 |---|---|---|---|---|
-| **P0 — Schema & providers** | `ObjectEstimateV2`/`ObservationV2`, `DetectorProvider` protocol, `fake`+`oracle` providers, `PerceptionSession` skeleton with oracle masks feeding existing lifting (percentile top + MAD trim behind the new schema). v1 path untouched. | None (additive) | New unit tests (fake provider) for schema/tracker/lifting; existing 46 perception tests still green on v1. | 3–5 days. Low risk: no behaviour change. |
-| **P1 — Detector receipt (opt-in)** | `recorded` provider + real tier (SAM 3 first choice, GDINO+SAM2 fallback) behind settings flag; annotated-frame renderer; intent summary v2 + prompt rewrite; harness done-resolution via scoring-side association; run-logging/manifest fields. Spike gate: detector recall/latency on TinyRenderer frames must pass §9 detector metrics before P1 merges as *available* (merge is still fine behind flag-off if spike fails — decision D1). | `perception_mode` default stays `oracle` until P2 | Recorded-fixture tests (deterministic detector replay); novel-colour/texture/shape probe scenes from the audit (§9) as tests; intent summary snapshot tests. | 1–2 weeks. **Highest risk phase** (sim-render detector quality, checkpoint size/licence, latency). |
-| **P2 — Flip default** | Settings default `perception_mode=sam3` (or winning tier); oracle demoted to explicit flag; palette gate deleted; `perceive()` v1 removed; Coppelia path verified detector-only (its `capture()` already returns pixel-aligned RGB/depth, `coppelia_sim.py:1196-1211` — seg becomes scoring-only; `instance_colors` no longer feeds perception). Parity fixtures: **no regeneration expected** if parity replay pins oracle mode (§8.3) — regenerated only if the flip PR deliberately changes scripted-baseline inputs, with the diff quoted per AGENTS.md. | Detector default | Full suite + parity gate in oracle-pinned mode; new detector-mode characterisation (recorded, not CI-live). | 2–4 days. Medium risk: prompt behaviour shift for live model. |
+| **P0 — Schema & providers** | `ObjectEstimateV2`/`ObservationV2`, `DetectorProvider` protocol, `fake`+`oracle` providers, `PerceptionSession` skeleton with oracle masks feeding existing lifting (percentile top + MAD trim behind the new schema); §6.3 resolver v1; §7.3 scoring association function; settings `perception_mode()` resolution + `evaluate_scenario(perception_mode=…)` threading with parity oracle pin (§8.3). v1 path untouched. | None (additive) | New unit tests (fake provider) pinning every §6.2/§6.3 decision rule (#225: MAD=0, <20px trim skip, `centre_source` both branches, held-cube EE-delta id retention, dense-cluster no-switch, `geometry_quality` ordering), resolver grammar, association thresholds incl. ambiguous/unmatched/occluded, and the GT-barrier absence test (§7.3); existing 46 perception tests still green on v1. | 3–5 days. Low risk: no behaviour change. |
+| **P1 — Detector receipt (opt-in)** | `recorded` provider + real tier (SAM 3 first choice, GDINO+SAM2 fallback) behind settings flag; annotated-frame renderer; intent summary v2 + prompt rewrite; harness done-resolution via scoring-side association; run-logging/manifest fields. Spike gate: detector must pass the §9 numeric threshold table on TinyRenderer/Coppelia frames (or carry recorded owner sign-off for named misses) before P1 merges as *available* (merge behind flag-off is still fine if the spike fails — decision D1; spike report records checkpoint ids/versions + peak VRAM). | `perception_mode` default stays `oracle` until P2 | Recorded-fixture tests (deterministic detector replay); novel-colour/texture/shape probe scenes from the audit (§9) as tests; intent summary snapshot tests. | 1–2 weeks. **Highest risk phase** (sim-render detector quality, checkpoint size/licence, latency). |
+| **P2 — Flip default** | Settings default `perception_mode=sam3` (or winning tier); oracle demoted to explicit flag; palette gate deleted; `perceive()` v1 removed **only after** every §7.3 consumer is migrated (smokes, harness payload/print, intent plumbing, `test_simulation`/`test_coppelia_sim`/`test_evaluation_suite` session helper); Coppelia path verified detector-only (its `capture()` already returns pixel-aligned RGB/depth, `coppelia_sim.py:1196-1211` — seg becomes scoring-only; `instance_colors` no longer feeds perception). Parity fixtures: **no regeneration expected** because record/replay pass the explicit oracle pin (§8.3) — regenerated only if the flip PR deliberately changes scripted-baseline inputs, with the diff quoted per AGENTS.md. | Detector default | Full suite + parity gate in oracle-pinned mode; new detector-mode characterisation (recorded, not CI-live). | 2–4 days. Medium risk: prompt behaviour shift for live model. |
 | **P3 — Query tools & parts (K1-faithful)** | Intra-turn tools: `find_regions`, `inspect_region`, `measure_depth(point)`, optional grasp-point/part queries (RoboPoint-class or SAM part prompts); model may query before acting. Requires harness/intent loop change (multi-step per turn) — separate design review. | Opt-in per episode config | Fake-provider tool-loop tests; recorded tool traces. | 1–2 weeks. Medium-high risk: turn-budget/latency model changes. |
 | **P4 — Evaluation campaign** | §9 metrics at scale + paired live A/B (oracle vs detector, same seeds/models), cost/success reporting. | — | Campaign artifacts, not CI. | 3–5 days + live-model cost. |
 
@@ -452,9 +609,17 @@ honest (non-oracle) track.
 - **Parity fixtures** (`tests/fixtures/parity/*.json`, PR #75 Coppelia merge lineage): traces record
   *actions and sim object states* keyed by sim `object_id` (`roboarm/parity.py:33-34,641-673`), not
   perception estimates. The coupling is indirect, through the scripted baseline's `perceive()` call
-  (`roboarm/evaluation.py:94-95`). Pinning parity replay to `perception_mode="oracle"` isolates
-  fixtures from the P2 flip; detector-mode parity is a separate, recorded characterisation. If a
-  flip PR ever needs regeneration, AGENTS.md rules apply (`--variation-cm 2`, quote the diff).
+  (`roboarm/evaluation.py:94-95`). **Pin mechanics (#227)** — selection is settings-resolved with an
+  explicit override, mirroring `sim_backend`: `settings.perception_mode()` resolves
+  `ROBOARM_PERCEPTION_MODE` at call time (default `oracle` until P2, detector tier after);
+  `evaluate_scenario(..., perception_mode=None)` gains the parameter (None ⇒ settings resolution)
+  and threads it to its session construction; `parity.record_trace` (via
+  `parity.py:396-417`'s `evaluate_scenario` call) and `test_parity` record/replay both pass
+  `perception_mode="oracle"` **explicitly**, so fixtures are invariant under the P2 default flip.
+  The pin must thread through the existing `sim_factory` seam so `harness.TableSim` /
+  `evaluation.TableSim` patch globals keep working (AGENTS.md). Detector-mode parity is a separate,
+  recorded characterisation, never the CI gate. If a flip PR ever needs regeneration, AGENTS.md
+  rules apply (`--variation-cm 2`, quote the diff).
 - **Coppelia (PR #75):** `CoppeliaTableSim.capture()` returns the same `CameraFrame` contract
   (RGB + metric depth + coded-handle seg, wrist as auxiliary). Perception v2 consumes only
   rgb/depth/`CameraInfo` from it — backend-neutral by construction (R9), with per-backend detector
@@ -470,11 +635,34 @@ honest (non-oracle) track.
 2. *Noise robustness:* injected depth noise σ ∈ {0, 0.5, 1, 2} cm on recorded frames — top95 must
    degrade gracefully where max-z failed (audit §3.5 numbers are the acceptance bar).
 3. *Referring expressions:* synthetic scenes ("mug behind the book" analogues with cubes/meshes)
-   scored by resolved S# correctness.
+   scored by calling `PerceptionSession.resolve` (§6.3) directly — no LLM — against the S# ground
+   truth from scoring-side association; mis-resolution (wrong id) and unresolved are reported
+   separately (gate in the §9 threshold table).
 4. *Recorded replay:* `recorded` provider fixtures pin end-to-end receipt JSON.
 
-**Stage B — scripted agent (deterministic, no LLM cost):** detector-mode scripted baseline
-(target resolved via receipt + scoring association) on catalog seeds; success delta vs oracle mode.
+**P1 spike gate — numeric thresholds (#223).** The spike (real detector tier on captured sim
+frames, local GPU, no model calls) passes iff **all** rows pass; any miss may still proceed only
+with explicit owner sign-off recorded in the spike report naming the missed row — the gate is the
+table, sign-off is the recorded exception, never an implicit pass. The spike report must record
+candidate checkpoint ids/versions (and available integrity hashes), peak VRAM, and per-backend
+(PyBullet/Coppelia) splits.
+
+| Metric (Stage-A slices) | Pass threshold |
+|---|---|
+| Recall, catalog scenes (objects ≥5 cm, ≥100 oracle-visible px) | ≥ 0.90 |
+| Recall, audit probe slices (novel colour / two-tone / sphere / touching) | ≥ 0.80 per slice |
+| Precision (after §6.2 arm/table suppression), catalog + probes | ≥ 0.85 |
+| Centre error | median ≤ 1.0 cm, p90 ≤ 2.5 cm |
+| Top-height error, clean depth | median ≤ 0.7 cm, p90 ≤ 1.5 cm |
+| Top-height error, injected σ=1 cm depth noise | p90 ≤ 2.5 cm (v1 max-z probe failed at 8.39 cm on a 5 cm cube) |
+| Identity switches | 0 in ≥ 80% of episodes; no episode > 2 |
+| Referring-expression resolver (Stage A3 grammar set) | ≥ 0.90 resolved-correct; 0 silently-wrong (unresolved is allowed, mis-resolution is not) |
+| Detector latency, frame pair on RTX 5080 | p95 ≤ 2.0 s (§6.6) |
+| Peak VRAM (checkpoint + runtime) | ≤ 12 GiB target on the 16 GiB card (busy-machine headroom, §5); spike reports the number either way |
+
+**Stage B — scripted agent (deterministic, no LLM cost):** receipt-identity scripted baseline
+(§7.3/#226: target selected from the receipt by label, GT association used only to score identity
+correctness) on catalog seeds; success + identity-error rate vs the oracle-identity baseline.
 
 **Stage C — live agent (paired, costly, last):** same seeds/models, `perception_mode ∈ {oracle,
 detector}` arms; report success with denominators, turns, wall time, detector latency share, and
@@ -491,7 +679,7 @@ decision (D8), not a perception prerequisite.
 |---|---|---|
 | Detectors fail on flat TinyRenderer RGB (photo-trained models) | P1 spike fails; v2a undemonstratable on PyBullet | Spike gate before flip; recorded/oracle tiers keep suite green; textured assets + Coppelia scores as alternate evidence; never silently fall back to oracle inside a "detector" run (§6.1 rule c). |
 | Checkpoint size/licence/VRAM unknown (SAM 3 / GDINO) | Cannot default, or licence forbids use | *Verify at spike* — nothing asserted here; tiered fallback (OWLv2/YOLO-World) if primary is unusable. |
-| Hallucinated detection → bad `grasp_z`/done | False grasps, false completions | `geometry_valid`+visibility gates in harness code (not prompt-only); `grasp_z_cm=None` for unknown/non-box; done requires fresh visible S# resolved scoring-side. |
+| Hallucinated detection → bad `grasp_z`/done | False grasps, false completions | `geometry_valid`+visibility gates in harness code (not prompt-only); `grasp_z_cm=None` whenever the §7.1 geometry eligibility rule fails (incl. supported/thin/uncertain objects); done requires fresh visible S# resolved scoring-side (§7.3). |
 | GPU nondeterminism breaks replay | Flaky characterisation | CI never runs real detectors; recorded fixtures pin behaviour; live runs log detector id + latency. |
 | 27 GiB-resident machine: local detector OOM/slowdown | Demo stalls | Latency budget §6.6 with tier-down path; detector runs once per turn, not per retry. |
 | Coverage floor (85%, CI) pressured by untestable real-provider code | Red CI | Real providers lazy/thin; all shared logic covered via fake/recorded/oracle (§6.1). If needed, `# pragma: no cover` on the thin adapter with justification in that PR — owner-visible decision, not silent. |
@@ -514,14 +702,14 @@ Recommendations are the design's; each is yours to override.
   episode (age + uncertainty grow; >3 unseen turns ⇒ `stale`, still listed, never graspable).
   Alternative: expire after N turns (configurable either way).
 - **D5 — Annotated-image budget.** *Recommend:* 3 images/turn default (clean primary, annotated
-  primary, clean wrist). 4 (both annotated) costs vision tokens every turn; Phase-2 query tools
+  primary, clean wrist). 4 (both annotated) costs vision tokens every turn; P3 query tools
   can request annotated wrist on demand.
-- **D6 — Intra-turn query tools now or Phase 3?** *Recommend:* Phase 3 (P3). v2a's proactive
+- **D6 — Intra-turn query tools now or in P3?** *Recommend:* P3. v2a's proactive
   receipt fits the existing harness loop with no loop redesign; K1-faithful querying is the
   follow-up once receipts prove out.
 - **D7 — Parts & grasp candidates scope.** *Recommend:* defer (no GraspGen-class proposer, no
   part segmentation in v2a); `yaw`/size/`unknown` cover the intelligence tasks in §2. Part-prompted
-  masks are the cheapest Phase-3 addition.
+  masks are the cheapest P3 addition.
 - **D8 — Scene content for genuine tasks.** Perception v2 can detect novel objects, but current
   sims only spawn palette boxes. *Recommend:* test-probe scenes (recolour/shape) for Stage A now;
   mesh/texture asset work as its own proposal tied to scenario design.
@@ -532,7 +720,8 @@ Recommendations are the design's; each is yours to override.
 
 **Primary / adjacent systems**
 - Li et al., *Robo-Harness K1: Harnessing Robot-Use Agents via Perception Augmentation* (2026), arXiv:2609.29389 — <https://arxiv.org/abs/2609.29389>, <https://arxiv.org/html/2609.29389v2>
-- Qu et al., *RoboHarness: Minimal Coding Harness, General Robot Agents* (2026), arXiv:2610.14018 — <https://arxiv.org/abs/2610.14018>, <https://arxiv.org/html/2610.14018v3>
+- Qu et al., *RoboHarness: Minimal Coding Harness, General Robot Agents* (2026), arXiv:2610.14018 — <https://arxiv.org/abs/2610.14018>, <https://arxiv.org/html/2610.14018v3> (same-named, distinct from the Huang et al. paper K1 cites; see §3.2)
+- Jinbang Huang et al., *RoboHarness: Memory-Driven Orchestration of Heterogeneous Robot Policies for Long-Horizon Planning* (2026), arXiv:2607.18060 — <https://arxiv.org/abs/2607.18060> (the RoboHarness cited by K1 §2)
 - Liang et al., *Code as Policies: Language Model Programs for Embodied Control* (2023), arXiv:2209.07753 — <https://arxiv.org/abs/2209.07753>
 - Liu et al., *MOKA: Open-World Robotic Manipulation through Mark-Based Visual Prompting* (2024), arXiv:2403.03174 — <https://arxiv.org/abs/2403.03174>
 - Huang et al., *VoxPoser: Composable 3D Value Maps for Robotic Manipulation with Language Models* (2023), arXiv:2307.05973 — <https://arxiv.org/abs/2307.05973>
